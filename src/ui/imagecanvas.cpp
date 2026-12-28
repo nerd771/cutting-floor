@@ -41,6 +41,10 @@ ImageCanvas::ImageCanvas(QWidget* parent)
 void ImageCanvas::setImage(const QImage& image)
 {
     m_image = image;
+    if (m_image.isNull()) {
+        m_scaledBackdrop = QPixmap();
+        m_scaledBackdropValid = false;
+    }
     if (!m_image.isNull()) {
         if (m_fitMode) {
             m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
@@ -546,8 +550,35 @@ void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
     }
 
     const QRectF ir = imageRect();
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    p.drawImage(ir, m_image);
+    if (m_fitMode && ir.width() >= 1.0 && ir.height() >= 1.0) {
+        const qreal dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
+        const QSize physical(std::max(1, static_cast<int>(std::lround(ir.width() * dpr))),
+                             std::max(1, static_cast<int>(std::lround(ir.height() * dpr))));
+        const qint64 key = m_image.cacheKey();
+        if (!m_scaledBackdropValid || m_scaledBackdropKey != key || m_scaledBackdropSize != physical) {
+            QImage scaled = m_image.scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            if (!scaled.isNull()) {
+                scaled.setDevicePixelRatio(dpr);
+                m_scaledBackdrop = QPixmap::fromImage(scaled);
+                if (!m_scaledBackdrop.isNull()) {
+                    m_scaledBackdrop.setDevicePixelRatio(dpr);
+                    m_scaledBackdropKey = key;
+                    m_scaledBackdropSize = physical;
+                    m_scaledBackdropValid = true;
+                }
+            }
+        }
+        if (m_scaledBackdropValid) {
+            p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            p.drawPixmap(ir.topLeft(), m_scaledBackdrop);
+        } else {
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            p.drawImage(ir, m_image);
+        }
+    } else {
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawImage(ir, m_image);
+    }
 
     if (m_pickMode == PickMode::Level && m_levelDragging) {
         auto toWidget = [&ir](const QPointF& n) {

@@ -57,9 +57,17 @@
 #include <algorithm>
 #include <cmath>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace {
 
 constexpr int kUndoLimit = 60;
+constexpr int kIdleTrimMs = 10000;
+constexpr int kRenderIntervalMs = 16;
+constexpr int kFolderTreeInitDelayMs = 60;
+constexpr quint64 kTightMemoryThresholdBytes = 20ULL * 1024ULL * 1024ULL * 1024ULL;
 
 QString signedInt(int v)
 {
@@ -287,10 +295,20 @@ MainWindow::MainWindow(QWidget* parent)
     setMinimumSize(1140, 720);
     resize(1800, 1000);
 
+    // Adaptive memory profile from /proc/meminfo: <=16 GiB laptops keep a
+    // tight active + nearby-neighbours proxy cache; >=20 GiB systems get ±3.
+    const quint64 memBytes = cf::ImageIO::physicalMemoryBytes();
+    m_memoryTight = (memBytes == 0 || memBytes < kTightMemoryThresholdBytes);
+    m_preloadRadius = m_memoryTight ? 2 : 3;
+    m_frameCache.setCapacity(static_cast<size_t>(m_preloadRadius * 2 + 1));
+
     m_ioPool = new QThreadPool(this);
-    m_ioPool->setMaxThreadCount(std::max(2, QThread::idealThreadCount() - 2));
+    const int idealThreads = std::max(1, QThread::idealThreadCount());
+    m_ioPool->setMaxThreadCount(std::clamp(idealThreads / 2, 2, 6));
+    m_ioPool->setExpiryTimeout(15000);
     m_exportPool = new QThreadPool(this);
     m_exportPool->setMaxThreadCount(1);
+    m_exportPool->setExpiryTimeout(15000);
 
     m_undoTimer = new QTimer(this);
     m_undoTimer->setSingleShot(true);
@@ -303,6 +321,12 @@ MainWindow::MainWindow(QWidget* parent)
     m_thumbTimer = new QTimer(this);
     m_thumbTimer->setSingleShot(true);
     m_thumbTimer->setInterval(110);
+    m_renderTimer = new QTimer(this);
+    m_renderTimer->setSingleShot(true);
+    m_renderTimer->setInterval(kRenderIntervalMs);
+    m_idleTrimTimer = new QTimer(this);
+    m_idleTrimTimer->setSingleShot(true);
+    m_idleTrimTimer->setInterval(kIdleTrimMs);
 
     m_exportWatcher = new QFutureWatcher<cf::SaveResult>(this);
     m_picksStore.load();
@@ -311,55 +335,30 @@ MainWindow::MainWindow(QWidget* parent)
     connectSignals();
     qApp->installEventFilter(this);
     loadSettings();
-    refreshFilmstripPicks();
-
-    // Table preferences: density, filter and sheet style.
-    {
-        QSettings s;
-        int cols = s.value(QStringLiteral("tableColumns"), 5).toInt();
-        if (cols != 4 && cols != 5 && cols != 6 && cols != 8)
-            cols = 5;
-        m_contactSheet->setColumns(cols);
-        if (QPushButton* b = m_densityButtons.value(cols))
-            b->setChecked(true);
-        const int filt = s.value(QStringLiteral("tableFilter"), 0).toInt();
-        setTableFilter(filt == 1 ? ContactSheetWidget::FilterMode::Picks : ContactSheetWidget::FilterMode::All);
-        const bool bw = s.value(QStringLiteral("tableSheetBw"), false).toBool();
-        setTableSheetMode(bw ? ContactSheetWidget::SheetMode::BlackWhite : ContactSheetWidget::SheetMode::Color);
-    }
-
-    clearFrame(QStringLiteral("Open a folder to begin"));
-    m_contactSheet->setItems({}, -1);
-    if (m_tablePathLabel)
-        m_tablePathLabel->setText(QStringLiteral("Open a folder in the tree"));
+    m_placeholderText = QStringLiteral("Open a folder to begin");
+    updateInfoBar();
     updatePicksUi();
     updateTableHeader();
     updateTableSideInfo();
-
-    // Give the splitters sensible initial proportions once the layout exists.
-    QTimer::singleShot(0, this, [this]() {
-        if (m_mainSplitter && m_mainSplitter->width() > 0) {
-            const int total = m_mainSplitter->width();
-            const int left = std::clamp(356, 344, std::max(344, total - 480));
-            m_mainSplitter->setSizes({left, std::max(400, total - left)});
-        }
-        if (m_tableSplitter && m_tableSplitter->width() > 0) {
-            const int total = m_tableSplitter->width();
-            const int side = std::clamp(286, 250, std::max(250, total - 520));
-            m_tableSplitter->setSizes({side, std::max(400, total - side)});
-        }
-    });
+    updateActionStates();
+    noteActivity();
 }
 
 MainWindow::~MainWindow()
 {
     qApp->removeEventFilter(this);
+    m_preloadsAllowed.store(false, std::memory_order_relaxed);
+    m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
     if (m_undoTimer)
         m_undoTimer->stop();
     if (m_gridTimer)
         m_gridTimer->stop();
     if (m_toastTimer)
         m_toastTimer->stop();
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    if (m_idleTrimTimer)
+        m_idleTrimTimer->stop();
     // Workers touch m_frameCache / m_inflightPreloads, so drain before members die.
     if (m_ioPool)
         m_ioPool->waitForDone();
@@ -375,14 +374,54 @@ void MainWindow::loadSettings()
     if (!ok)
         q = 92;
     q = std::clamp(q, 70, 100);
-    const QSignalBlocker blocker(m_qualitySpin);
-    m_qualitySpin->setValue(q);
+    m_qualityValue = q;
+    if (m_qualitySpin) {
+        const QSignalBlocker blocker(m_qualitySpin);
+        m_qualitySpin->setValue(q);
+    }
 }
 
 void MainWindow::saveQualitySetting()
 {
+    if (m_qualitySpin)
+        m_qualityValue = m_qualitySpin->value();
     QSettings s;
-    s.setValue(QStringLiteral("jpegQuality"), m_qualitySpin->value());
+    s.setValue(QStringLiteral("jpegQuality"), m_qualityValue);
+}
+
+void MainWindow::noteActivity()
+{
+    if (m_idleTrimTimer)
+        m_idleTrimTimer->start(kIdleTrimMs);
+}
+
+void MainWindow::trimMemory()
+{
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+void MainWindow::onIdleTrim()
+{
+    // Never trim while background I/O/decodes or exports are still running;
+    // re-check shortly after they settle. Single-shot only: no periodic wakeup.
+    if (m_loadingFrame || m_exporting
+        || (m_ioPool && m_ioPool->activeThreadCount() > 0)
+        || (m_exportPool && m_exportPool->activeThreadCount() > 0)) {
+        m_idleTrimTimer->start(2000);
+        return;
+    }
+    trimMemory();
+}
+
+void MainWindow::updatePreloadState()
+{
+    const bool allow = m_mode == AppMode::Develop && isVisible() && !isMinimized()
+        && isActiveWindow();
+    m_preloadsAllowed.store(allow, std::memory_order_relaxed);
+    if (!allow)
+        m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
@@ -408,26 +447,12 @@ void MainWindow::buildUi()
     m_contentStack->setObjectName(QStringLiteral("contentStack"));
     m_contentStack->setFrameShape(QFrame::NoFrame);
 
-    m_tablePage = buildTablePage();
-
+    // Both pages start as lightweight placeholders; only the page needed for
+    // the current mode is populated (the other is built lazily on first use).
+    m_tablePage = new QWidget(m_contentStack);
+    m_tablePage->setObjectName(QStringLiteral("tablePage"));
     m_developPage = new QWidget(m_contentStack);
     m_developPage->setObjectName(QStringLiteral("developPage"));
-    auto* dl = new QVBoxLayout(m_developPage);
-    dl->setContentsMargins(0, 0, 0, 0);
-    dl->setSpacing(0);
-    m_mainSplitter = new QSplitter(Qt::Horizontal, m_developPage);
-    m_mainSplitter->setObjectName(QStringLiteral("mainSplitter"));
-    m_mainSplitter->setHandleWidth(1);
-    m_mainSplitter->setChildrenCollapsible(false);
-    m_leftPanel = buildLeftPanel();
-    m_leftPanel->setMinimumWidth(346);
-    m_leftPanel->setMaximumWidth(470);
-    m_mainSplitter->addWidget(m_leftPanel);
-    m_mainSplitter->addWidget(buildRightPanel());
-    m_mainSplitter->setStretchFactor(0, 0);
-    m_mainSplitter->setStretchFactor(1, 1);
-    dl->addWidget(m_mainSplitter, 1);
-
     m_contentStack->addWidget(m_tablePage);    // 0 - TABLE
     m_contentStack->addWidget(m_developPage);  // 1 - DEVELOP
     outer->addWidget(m_contentStack, 1);
@@ -461,7 +486,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.5"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.6"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -681,8 +706,7 @@ QWidget* MainWindow::buildRightPanel()
 
 QWidget* MainWindow::buildTablePage()
 {
-    auto* page = new QWidget;
-    page->setObjectName(QStringLiteral("tablePage"));
+    QWidget* page = m_tablePage ? m_tablePage : new QWidget;
     auto* l = new QHBoxLayout(page);
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(0);
@@ -709,6 +733,139 @@ QWidget* MainWindow::buildTablePage()
     return page;
 }
 
+void MainWindow::ensureTablePage()
+{
+    if (m_tableBuilt)
+        return;
+    buildTablePage();
+    m_tableBuilt = true;
+    applyTablePreferences();
+    m_contactSheet->setPicks(m_picksStore.picks());
+    recomputeTableEditedPaths();
+    m_contactSheet->setItems(buildContactSheetItems(), m_currentIndex);
+    if (m_currentIndex >= 0)
+        m_contactSheet->setCurrentRow(m_currentIndex, false);
+    updatePicksUi();
+    updateTableHeader();
+    updateTableSideInfo();
+
+    // Defer QFileSystemModel + home directory scan until after the first paint:
+    // the contact sheet's first rows are far more important than the folder tree.
+    QTimer::singleShot(kFolderTreeInitDelayMs, this, [this]() { initFolderTreeModel(); });
+
+    QTimer::singleShot(0, this, [this]() {
+        if (m_tableSplitter && m_tableSplitter->width() > 0) {
+            const int total = m_tableSplitter->width();
+            const int side = std::clamp(286, 250, std::max(250, total - 520));
+            m_tableSplitter->setSizes({side, std::max(400, total - side)});
+        }
+    });
+}
+
+void MainWindow::applyTablePreferences()
+{
+    if (!m_contactSheet)
+        return;
+    QSettings s;
+    int cols = s.value(QStringLiteral("tableColumns"), 5).toInt();
+    if (cols != 4 && cols != 5 && cols != 6 && cols != 8)
+        cols = 5;
+    m_contactSheet->setColumns(cols);
+    if (QPushButton* b = m_densityButtons.value(cols))
+        b->setChecked(true);
+    const int filt = s.value(QStringLiteral("tableFilter"), 0).toInt();
+    setTableFilter(filt == 1 ? ContactSheetWidget::FilterMode::Picks : ContactSheetWidget::FilterMode::All);
+    const bool bw = s.value(QStringLiteral("tableSheetBw"), false).toBool();
+    setTableSheetMode(bw ? ContactSheetWidget::SheetMode::BlackWhite : ContactSheetWidget::SheetMode::Color);
+}
+
+void MainWindow::initFolderTreeModel()
+{
+    if (m_folderTreeInit || !m_folderTree)
+        return;
+    m_folderTreeInit = true;
+    m_fsModel = new QFileSystemModel(this);
+    m_fsModel->setFilter(QDir::AllDirs | QDir::NoDotAndDotDot);
+    m_fsModel->setReadOnly(true);
+    m_fsModel->setIconProvider(new MonoIconProvider);
+    const QString home = QDir::homePath();
+    m_fsModel->setRootPath(home);
+    m_folderTree->setModel(m_fsModel);
+    m_folderTree->setRootIndex(m_fsModel->index(home));
+    m_folderTree->setColumnHidden(1, true);
+    m_folderTree->setColumnHidden(2, true);
+    m_folderTree->setColumnHidden(3, true);
+    const QString target = !m_pendingTreeSelect.isEmpty() ? m_pendingTreeSelect : m_currentFolder;
+    if (!target.isEmpty())
+        selectFolderInTree(target);
+}
+
+void MainWindow::ensureDevelopPage()
+{
+    if (m_developBuilt)
+        return;
+    m_developBuilt = true;
+
+    auto* dl = new QVBoxLayout(m_developPage);
+    dl->setContentsMargins(0, 0, 0, 0);
+    dl->setSpacing(0);
+    m_mainSplitter = new QSplitter(Qt::Horizontal, m_developPage);
+    m_mainSplitter->setObjectName(QStringLiteral("mainSplitter"));
+    m_mainSplitter->setHandleWidth(1);
+    m_mainSplitter->setChildrenCollapsible(false);
+    m_leftPanel = buildLeftPanel();
+    m_leftPanel->setMinimumWidth(346);
+    m_leftPanel->setMaximumWidth(470);
+    m_mainSplitter->addWidget(m_leftPanel);
+    m_mainSplitter->addWidget(buildRightPanel());
+    m_mainSplitter->setStretchFactor(0, 0);
+    m_mainSplitter->setStretchFactor(1, 1);
+    dl->addWidget(m_mainSplitter, 1);
+
+    connectDevelopSignals();
+    if (m_qualitySpin) {
+        const QSignalBlocker blocker(m_qualitySpin);
+        m_qualitySpin->setValue(m_qualityValue);
+    }
+    m_syncingUi = true;
+    syncControlsFromParams();
+    m_syncingUi = false;
+    if (m_filmstrip) {
+        m_filmstrip->setFiles(m_files, m_currentIndex);
+        refreshFilmstripPicks();
+        // Recreate edited-preview overrides for rows edited in TABLE before
+        // the filmstrip existed (lazy page construction).
+        for (const QString& raw : m_files) {
+            const QString key = QFileInfo(raw).absoluteFilePath();
+            const auto it = m_sessions.constFind(key);
+            if (it != m_sessions.constEnd() && !(it->params == cf::EditParams{}))
+                refreshThumbnailForPath(key);
+        }
+    }
+    if (m_canvas) {
+        if (m_frame.ok && m_hasPreview)
+            m_canvas->setImage(m_preview);
+        else if (m_frame.ok)
+            m_canvas->setImage(m_frame.proxy);
+        else {
+            m_canvas->setImage(QImage());
+            m_canvas->setPlaceholderText(m_placeholderText);
+            m_canvas->resetView();
+        }
+        m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo ? m_cropRatioCombo->currentIndex() : 0));
+    }
+    updateInfoBar();
+    updateActionStates();
+
+    QTimer::singleShot(0, this, [this]() {
+        if (m_mainSplitter && m_mainSplitter->width() > 0) {
+            const int total = m_mainSplitter->width();
+            const int left = std::clamp(356, 344, std::max(344, total - 480));
+            m_mainSplitter->setSizes({left, std::max(400, total - left)});
+        }
+    });
+}
+
 QWidget* MainWindow::buildTableSidePanel()
 {
     auto* panel = new QWidget;
@@ -726,21 +883,9 @@ QWidget* MainWindow::buildTableSidePanel()
     folderHead->addWidget(folderHint);
     l->addLayout(folderHead);
 
-    m_fsModel = new QFileSystemModel(this);
-    m_fsModel->setFilter(QDir::AllDirs | QDir::NoDotAndDotDot);
-    m_fsModel->setReadOnly(true);
-    m_fsModel->setIconProvider(new MonoIconProvider);
-    const QString home = QDir::homePath();
-    m_fsModel->setRootPath(home);
-
     m_folderTree = new QTreeView(panel);
     m_folderTree->setObjectName(QStringLiteral("folderTree"));
-    m_folderTree->setModel(m_fsModel);
-    m_folderTree->setRootIndex(m_fsModel->index(home));
     m_folderTree->setHeaderHidden(true);
-    m_folderTree->setColumnHidden(1, true);
-    m_folderTree->setColumnHidden(2, true);
-    m_folderTree->setColumnHidden(3, true);
     m_folderTree->setIndentation(14);
     m_folderTree->setUniformRowHeights(true);
     m_folderTree->setAnimated(false);
@@ -1174,10 +1319,10 @@ void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::Ed
                 if (!m_straightenDragging)
                     m_gridTimer->start();
             }
-            rebuildImage(true);
+            scheduleRender(true);
         } else {
             scheduleUndoCommit();
-            rebuildImage(geometry);
+            scheduleRender(geometry);
             if (geometry)
                 updateInfoBar();
         }
@@ -1209,7 +1354,10 @@ void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::Ed
             updateInfoBar();
         updateActionStates();
     });
-    connect(slider, &ParamSlider::sliderReleased, this, [this]() { commitPendingUndo(); });
+    connect(slider, &ParamSlider::sliderReleased, this, [this]() {
+        commitPendingUndo();
+        flushPendingRender();
+    });
     if (isStraighten) {
         connect(slider, &ParamSlider::sliderPressed, this, [this]() {
             m_straightenDragging = true;
@@ -1223,6 +1371,33 @@ void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::Ed
                 m_gridTimer->start();
         });
     }
+}
+
+void MainWindow::scheduleRender(bool geometryDirty)
+{
+    if (!m_frame.ok)
+        return;
+    m_renderPending = true;
+    if (geometryDirty)
+        m_pendingGeometryDirty = true;
+    if (!m_renderTimer) {
+        flushPendingRender();
+        return;
+    }
+    // Coalesce bursts of slider events into at most one rebuild per frame tick.
+    if (!m_renderTimer->isActive())
+        m_renderTimer->start();
+}
+
+void MainWindow::flushPendingRender()
+{
+    if (!m_renderTimer || !m_renderPending)
+        return;
+    m_renderTimer->stop();
+    const bool geometryDirty = m_pendingGeometryDirty;
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
+    rebuildImage(geometryDirty);
 }
 
 // ===========================================================================
@@ -1250,12 +1425,36 @@ void MainWindow::connectTableSignals()
         if (m_mode == AppMode::Table)
             rotateTableRow(row, direction);
     });
+    connect(m_contactSheet, &ContactSheetWidget::currentRowChanged, this, [this](int row) {
+        if (m_mode == AppMode::Table && row >= 0 && row < m_files.size())
+            m_currentIndex = row;
+    });
     connect(m_contactSheet, &ContactSheetWidget::contextMenuRequested, this, &MainWindow::showContactSheetMenu);
     connect(m_contactSheet, &ContactSheetWidget::columnsChanged, this, [this](int cols) {
         for (auto it = m_densityButtons.constBegin(); it != m_densityButtons.constEnd(); ++it)
             it.value()->setChecked(it.key() == cols);
         QSettings().setValue(QStringLiteral("tableColumns"), cols);
     });
+    if (m_folderTree) {
+        connect(m_folderTree, &QTreeView::clicked, this, [this](const QModelIndex& idx) {
+            if (!idx.isValid() || !m_fsModel)
+                return;
+            const QString folder = m_fsModel->filePath(idx);
+            if (QFileInfo(folder).isDir()) {
+                m_startInDevelop = false;
+                openFolder(folder);
+            }
+        });
+        connect(m_folderTree, &QTreeView::activated, this, [this](const QModelIndex& idx) {
+            if (!idx.isValid() || !m_fsModel)
+                return;
+            const QString folder = m_fsModel->filePath(idx);
+            if (QFileInfo(folder).isDir()) {
+                m_startInDevelop = false;
+                openFolder(folder);
+            }
+        });
+    }
 }
 
 void MainWindow::setMode(AppMode mode)
@@ -1263,8 +1462,11 @@ void MainWindow::setMode(AppMode mode)
     if (m_contactSheet)
         m_contactSheet->stopPreview();
     if (mode == m_mode) {
-        if (mode == AppMode::Table && m_contactSheet)
-            m_contactSheet->setFocus(Qt::OtherFocusReason);
+        if (mode == AppMode::Table) {
+            ensureTablePage();
+            if (m_contactSheet)
+                m_contactSheet->setFocus(Qt::OtherFocusReason);
+        }
         return;
     }
     if (mode == AppMode::Table) {
@@ -1275,22 +1477,28 @@ void MainWindow::setMode(AppMode mode)
                 exitCropMode(false);
             if (m_pickMode != ImageCanvas::PickMode::None) {
                 m_pickMode = ImageCanvas::PickMode::None;
-                m_canvas->setPickMode(ImageCanvas::PickMode::None);
+                if (m_canvas)
+                    m_canvas->setPickMode(ImageCanvas::PickMode::None);
             }
             if (m_compareHeld || m_compareToggled) {
                 m_compareHeld = false;
                 m_compareToggled = false;
                 updateCompareView();
             }
+            flushPendingRender();
             commitPendingUndo();
             updateActiveThumbnailNow();
             saveCurrentSession();
         }
         applyMode(AppMode::Table);
+        if (m_developBuilt)
+            releaseDevelopFrame();
+        noteActivity();
         return;
     }
 
     // Switching to DEVELOP.
+    ensureDevelopPage();
     applyMode(AppMode::Develop);
     if (m_mode == AppMode::Develop) {
         int row = m_contactSheet ? m_contactSheet->currentRow() : -1;
@@ -1303,10 +1511,15 @@ void MainWindow::setMode(AppMode mode)
         if (m_canvas)
             m_canvas->setFocus(Qt::OtherFocusReason);
     }
+    noteActivity();
 }
 
 void MainWindow::applyMode(AppMode mode)
 {
+    if (mode == AppMode::Table)
+        ensureTablePage();
+    else
+        ensureDevelopPage();
     m_mode = mode;
     if (m_contentStack)
         m_contentStack->setCurrentWidget(mode == AppMode::Table ? m_tablePage : m_developPage);
@@ -1318,6 +1531,7 @@ void MainWindow::applyMode(AppMode mode)
         m_developTabBtn->setChecked(mode == AppMode::Develop);
 
     if (mode == AppMode::Table) {
+        updatePreloadState();
         // Keep the active Develop frame visible when returning to the table.
         if (m_contactSheet->filterMode() == ContactSheetWidget::FilterMode::Picks
             && m_currentIndex >= 0 && m_currentIndex < m_files.size()) {
@@ -1334,6 +1548,7 @@ void MainWindow::applyMode(AppMode mode)
         if (m_contactSheet)
             m_contactSheet->setFocus(Qt::OtherFocusReason);
     } else {
+        updatePreloadState();
         updateInfoBar();
         updateActionStates();
         if (m_pickBadge)
@@ -1341,6 +1556,7 @@ void MainWindow::applyMode(AppMode mode)
         if (m_canvas)
             m_canvas->setFocus(Qt::OtherFocusReason);
     }
+    noteActivity();
 }
 
 void MainWindow::openInDevelop(int row)
@@ -1657,7 +1873,7 @@ void MainWindow::connectSignals()
 {
     connect(m_undoTimer, &QTimer::timeout, this, &MainWindow::commitPendingUndo);
     connect(m_gridTimer, &QTimer::timeout, this, [this]() {
-        if (!m_straightenDragging && !m_cropMode)
+        if (m_canvas && !m_straightenDragging && !m_cropMode)
             m_canvas->setGridVisible(false);
     });
     connect(m_toastTimer, &QTimer::timeout, this, [this]() {
@@ -1667,9 +1883,27 @@ void MainWindow::connectSignals()
             m_tableToastLabel->clear();
     });
     connect(m_thumbTimer, &QTimer::timeout, this, &MainWindow::updateActiveThumbnailNow);
+    connect(m_renderTimer, &QTimer::timeout, this, [this]() { flushPendingRender(); });
+    connect(m_idleTrimTimer, &QTimer::timeout, this, &MainWindow::onIdleTrim);
 
     connect(m_exportWatcher, &QFutureWatcher<cf::SaveResult>::finished, this, &MainWindow::onExportFinished);
 
+    // info bar (header controls always exist)
+    connect(m_fitBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_cropMode && m_canvas)
+            m_canvas->setFitMode();
+    });
+    connect(m_actualBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_cropMode && m_canvas)
+            m_canvas->setActualSize();
+    });
+    connect(m_minBtn, &QAbstractButton::clicked, this, [this]() { showMinimized(); });
+    connect(m_maxBtn, &QAbstractButton::clicked, this, &MainWindow::toggleMaximized);
+    connect(m_closeBtn, &QAbstractButton::clicked, this, [this]() { close(); });
+}
+
+void MainWindow::connectDevelopSignals()
+{
     connect(m_canvas, &ImageCanvas::zoomChanged, this, &MainWindow::updateZoomLabel);
     connect(m_canvas, &ImageCanvas::colorPicked, this, &MainWindow::onColorPicked);
     connect(m_canvas, &ImageCanvas::levelLinePicked, this, &MainWindow::onLevelPicked);
@@ -1683,38 +1917,6 @@ void MainWindow::connectSignals()
             showFrame(row);
     });
     connect(m_filmstrip, &FilmstripWidget::contextMenuRequested, this, &MainWindow::showPhotoContextMenu);
-
-    connect(m_folderTree, &QTreeView::clicked, this, [this](const QModelIndex& idx) {
-        if (!idx.isValid() || !m_fsModel)
-            return;
-        const QString folder = m_fsModel->filePath(idx);
-        if (QFileInfo(folder).isDir()) {
-            m_startInDevelop = false;
-            openFolder(folder);
-        }
-    });
-    connect(m_folderTree, &QTreeView::activated, this, [this](const QModelIndex& idx) {
-        if (!idx.isValid() || !m_fsModel)
-            return;
-        const QString folder = m_fsModel->filePath(idx);
-        if (QFileInfo(folder).isDir()) {
-            m_startInDevelop = false;
-            openFolder(folder);
-        }
-    });
-
-    // info bar
-    connect(m_fitBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_cropMode)
-            m_canvas->setFitMode();
-    });
-    connect(m_actualBtn, &QPushButton::clicked, this, [this]() {
-        if (!m_cropMode)
-            m_canvas->setActualSize();
-    });
-    connect(m_minBtn, &QAbstractButton::clicked, this, [this]() { showMinimized(); });
-    connect(m_maxBtn, &QAbstractButton::clicked, this, &MainWindow::toggleMaximized);
-    connect(m_closeBtn, &QAbstractButton::clicked, this, [this]() { close(); });
 
     // levels / WB
     connect(m_autoLevelsBtn, &QPushButton::clicked, this, &MainWindow::autoLevels);
@@ -1765,10 +1967,29 @@ void MainWindow::connectSignals()
 void MainWindow::openStartup(const QString& pathArg)
 {
     m_startInDevelop = false;
+    // Build only the page the launch mode actually needs; the other page is
+    // created lazily on the first tab switch.
+    const QString trimmedArg = pathArg.trimmed();
+    bool startWithFile = false;
+    if (!trimmedArg.isEmpty()) {
+        const QFileInfo argInfo(trimmedArg);
+        if (argInfo.exists() && argInfo.isFile()) {
+            const QString suffix = argInfo.suffix().toLower();
+            startWithFile = cf::ImageIO::supportedSuffixes().contains(suffix);
+        }
+    }
+    if (startWithFile) {
+        ensureDevelopPage();
+        // Show the darkroom page immediately while the folder scan runs.
+        applyMode(AppMode::Develop);
+    } else {
+        ensureTablePage();
+    }
+
     QSettings s;
     const QString last = s.value(QStringLiteral("lastFolder")).toString();
-    if (!pathArg.trimmed().isEmpty()) {
-        openPath(pathArg.trimmed());
+    if (!trimmedArg.isEmpty()) {
+        openPath(trimmedArg);
         return;
     }
     if (!last.isEmpty() && QFileInfo(last).isDir()) {
@@ -1826,9 +2047,14 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     // Keep unsaved edits of the outgoing photo and its filmstrip preview.
     m_thumbTimer->stop();
     if (m_frame.ok) {
+        flushPendingRender();
         updateActiveThumbnailNow();
         saveCurrentSession();
     }
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
 
     m_compareHeld = false;
     m_compareToggled = false;
@@ -1838,17 +2064,30 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     m_undoTimer->stop();
     m_gridTimer->stop();
     m_undoStack.clear();
-    m_canvas->setPickMode(ImageCanvas::PickMode::None);
-    m_canvas->setGridVisible(false);
-    m_canvas->setCropMode(false);
+    if (m_canvas) {
+        m_canvas->setPickMode(ImageCanvas::PickMode::None);
+        m_canvas->setGridVisible(false);
+        m_canvas->setCropMode(false);
+    }
     if (m_beforeBadge)
         m_beforeBadge->hide();
-    m_pickBlackBtn->setChecked(false);
-    m_pickWhiteBtn->setChecked(false);
-    m_pickWbBtn->setChecked(false);
+    if (m_pickBlackBtn)
+        m_pickBlackBtn->setChecked(false);
+    if (m_pickWhiteBtn)
+        m_pickWhiteBtn->setChecked(false);
+    if (m_pickWbBtn)
+        m_pickWbBtn->setChecked(false);
 
     ++m_loadSerial; // invalidate any pending frame load
     m_loadingFrame = false;
+    // Drop the previous folder's decoded proxies and pending preloads.
+    m_preloadsAllowed.store(false, std::memory_order_relaxed);
+    m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
+    m_frameCache.clear();
+    {
+        QMutexLocker lock(&m_inflightMutex);
+        m_inflightPreloads.clear();
+    }
     m_currentFolder = absFolder;
     m_pendingSelectFile = selectFile.isEmpty() ? QString() : QFileInfo(selectFile).absoluteFilePath();
     QSettings().setValue(QStringLiteral("lastFolder"), absFolder);
@@ -1864,9 +2103,12 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     m_params = cf::EditParams{};
     m_lastCommittedParams = m_params;
     m_tableEditedPaths.clear();
-    m_filmstrip->setFiles({}, -1);
-    m_contactSheet->setItems({}, -1);
-    m_histogram->clear();
+    if (m_filmstrip)
+        m_filmstrip->setFiles({}, -1);
+    if (m_contactSheet)
+        m_contactSheet->setItems({}, -1);
+    if (m_histogram)
+        m_histogram->clear();
     updateClipLabel(cf::HistogramData{});
     const QString folderName = QFileInfo(absFolder).fileName().isEmpty() ? absFolder : QFileInfo(absFolder).fileName();
     m_infoTitle->setText(folderName);
@@ -1891,11 +2133,16 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
         m_clearPicksBtn->setEnabled(false);
     if (m_pickBadge)
         m_pickBadge->hide();
-    m_canvas->setImage(QImage());
-    m_canvas->setPlaceholderText(QStringLiteral("Reading folder…"));
-    m_canvas->resetView();
+    m_placeholderText = QStringLiteral("Reading folder…");
+    if (m_canvas) {
+        m_canvas->setImage(QImage());
+        m_canvas->setPlaceholderText(m_placeholderText);
+        m_canvas->resetView();
+    }
     setWindowTitle(QStringLiteral("Cutting Floor"));
     updateActionStates();
+    trimMemory();
+    noteActivity();
 
     // Abort any previous folder scan still running in the background.
     if (m_folderScanCancel)
@@ -1930,13 +2177,17 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
         m_currentIndex = -1;
         m_tableEditedPaths.clear();
         m_startInDevelop = false;
-        m_filmstrip->setFiles({}, -1);
-        m_contactSheet->setItems({}, -1);
+        if (m_filmstrip)
+            m_filmstrip->setFiles({}, -1);
+        if (m_contactSheet)
+            m_contactSheet->setItems({}, -1);
         clearFrame(QStringLiteral("Could not read folder\n%1").arg(res.error));
         updatePicksUi();
         updateTableHeader();
         updateTableSideInfo();
         showToast(res.error, 5000);
+        trimMemory();
+        noteActivity();
         return;
     }
 
@@ -1960,9 +2211,12 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
         target = 0;
 
     recomputeTableEditedPaths();
-    m_contactSheet->setPicks(m_picksStore.picks());
-    m_contactSheet->setItems(buildContactSheetItems(), target);
-    m_filmstrip->setFiles(m_files, target);
+    if (m_contactSheet) {
+        m_contactSheet->setPicks(m_picksStore.picks());
+        m_contactSheet->setItems(buildContactSheetItems(), target);
+    }
+    if (m_filmstrip)
+        m_filmstrip->setFiles(m_files, target);
     refreshFilmstripPicks();
 
     if (m_files.isEmpty()) {
@@ -1972,28 +2226,35 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
         updatePicksUi();
         updateTableHeader();
         updateTableSideInfo();
+        trimMemory();
+        noteActivity();
         return;
     }
 
     if (m_startInDevelop) {
         // Launched with a file argument: go straight to the darkroom.
         m_startInDevelop = false;
+        ensureDevelopPage();
         applyMode(AppMode::Develop);
     } else if (m_mode != AppMode::Table) {
         applyMode(AppMode::Table);
     }
     showFrame(target);
-    if (m_mode == AppMode::Table) {
+    if (m_mode == AppMode::Table && m_contactSheet) {
         m_contactSheet->setCurrentRow(target, true);
         m_contactSheet->setFocus(Qt::OtherFocusReason);
     }
     updatePicksUi();
     updateTableHeader();
     updateTableSideInfo();
+    if (m_mode == AppMode::Table)
+        trimMemory();
+    noteActivity();
 }
 
 void MainWindow::selectFolderInTree(const QString& folder)
 {
+    m_pendingTreeSelect = folder;
     if (!m_fsModel || !m_folderTree)
         return;
     const QModelIndex idx = m_fsModel->index(folder);
@@ -2006,6 +2267,7 @@ void MainWindow::selectFolderInTree(const QString& folder)
     }
     m_folderTree->setCurrentIndex(idx);
     m_folderTree->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+    m_pendingTreeSelect.clear();
 }
 
 void MainWindow::clearFrame(const QString& placeholder)
@@ -2027,23 +2289,31 @@ void MainWindow::clearFrame(const QString& placeholder)
     m_undoTimer->stop();
     m_gridTimer->stop();
     m_thumbTimer->stop();
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
     m_undoStack.clear();
 
     m_syncingUi = true;
     syncControlsFromParams();
     m_syncingUi = false;
 
-    m_canvas->setPickMode(ImageCanvas::PickMode::None);
-    m_canvas->setGridVisible(false);
-    m_canvas->setCropMode(false);
-    m_canvas->setImage(QImage());
-    m_canvas->setPlaceholderText(placeholder);
-    m_canvas->resetView();
+    m_placeholderText = placeholder;
+    if (m_canvas) {
+        m_canvas->setPickMode(ImageCanvas::PickMode::None);
+        m_canvas->setGridVisible(false);
+        m_canvas->setCropMode(false);
+        m_canvas->setImage(QImage());
+        m_canvas->setPlaceholderText(placeholder);
+        m_canvas->resetView();
+    }
     if (m_beforeBadge)
         m_beforeBadge->hide();
     if (m_pickBadge)
         m_pickBadge->hide();
-    m_histogram->clear();
+    if (m_histogram)
+        m_histogram->clear();
     updateClipLabel(cf::HistogramData{});
     m_infoTitle->setText(m_currentFolder.isEmpty() ? QStringLiteral("Cutting Floor") : QFileInfo(m_currentFolder).fileName());
     m_infoDetails->setText(QStringLiteral("No photo"));
@@ -2064,13 +2334,20 @@ void MainWindow::showFrame(int index, bool forceReload)
         return;
     }
 
+    const bool tableOnly = (m_mode == AppMode::Table);
+
     // Remember the outgoing photo: commit pending slider changes, refresh its
     // filmstrip preview and snapshot the full edit session (params + undo).
     m_thumbTimer->stop();
     if (m_frame.ok) {
+        flushPendingRender();
         updateActiveThumbnailNow();
         saveCurrentSession();
     }
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
 
     // Discard transient UI state from the previous frame (crop mode, pickers,
     // compare view). Edit parameters and undo history are restored below.
@@ -2083,19 +2360,25 @@ void MainWindow::showFrame(int index, bool forceReload)
     m_compareToggled = false;
     if (m_beforeBadge)
         m_beforeBadge->hide();
-    m_canvas->setPickMode(ImageCanvas::PickMode::None);
-    m_canvas->setGridVisible(false);
-    m_canvas->setCropMode(false);
-    m_pickBlackBtn->setChecked(false);
-    m_pickWhiteBtn->setChecked(false);
-    m_pickWbBtn->setChecked(false);
+    if (m_canvas) {
+        m_canvas->setPickMode(ImageCanvas::PickMode::None);
+        m_canvas->setGridVisible(false);
+        m_canvas->setCropMode(false);
+    }
+    if (m_pickBlackBtn)
+        m_pickBlackBtn->setChecked(false);
+    if (m_pickWhiteBtn)
+        m_pickWhiteBtn->setChecked(false);
+    if (m_pickWbBtn)
+        m_pickWbBtn->setChecked(false);
 
     m_currentIndex = index;
     const QString path = m_files.at(index);
     m_syncingUi = true;
     restoreSession(path);
     m_syncingUi = false;
-    m_filmstrip->setCurrentRow(index, true);
+    if (m_filmstrip)
+        m_filmstrip->setCurrentRow(index, true);
     if (m_contactSheet)
         m_contactSheet->setCurrentRow(index, m_mode == AppMode::Table);
     const QFileInfo fi(path);
@@ -2103,8 +2386,25 @@ void MainWindow::showFrame(int index, bool forceReload)
         m_pickBadge->setVisible(m_picksStore.isPicked(fi.absoluteFilePath()));
     m_infoTitle->setText(fi.fileName());
     m_infoTitle->setToolTip(fi.absoluteFilePath());
-    m_infoDetails->setText(QStringLiteral("Loading…"));
     setWindowTitle(QStringLiteral("%1 — Cutting Floor").arg(fi.fileName()));
+
+    if (tableOnly) {
+        // TABLE only needs the active row/label: leave the proxy undecoded so
+        // startup and folder browsing stay light. The frame is loaded on demand
+        // when the user actually switches to DEVELOP; Quick Look uses the
+        // contact sheet's own preview cache.
+        m_infoDetails->setText(QStringLiteral("No photo"));
+        m_placeholderText = QStringLiteral("Press D or Return in TABLE to develop");
+        if (m_canvas) {
+            m_canvas->setImage(QImage());
+            m_canvas->setPlaceholderText(m_placeholderText);
+            m_canvas->resetView();
+        }
+        noteActivity();
+        return;
+    }
+
+    m_infoDetails->setText(QStringLiteral("Loading…"));
 
     const int serial = ++m_loadSerial;
     m_loadingFrame = true;
@@ -2123,12 +2423,17 @@ void MainWindow::showFrame(int index, bool forceReload)
     m_geometryRaw = QImage();
     m_preview = QImage();
     m_hasPreview = false;
-    m_canvas->setImage(QImage());
-    m_canvas->setPlaceholderText(QStringLiteral("Loading photo…"));
-    m_canvas->resetView();
-    m_histogram->clear();
+    m_placeholderText = QStringLiteral("Loading photo…");
+    if (m_canvas) {
+        m_canvas->setImage(QImage());
+        m_canvas->setPlaceholderText(m_placeholderText);
+        m_canvas->resetView();
+    }
+    if (m_histogram)
+        m_histogram->clear();
     updateClipLabel(cf::HistogramData{});
     updateActionStates();
+    noteActivity();
 
     startFrameLoad(path, serial);
 }
@@ -2153,32 +2458,38 @@ void MainWindow::startFrameLoad(const QString& path, int serial)
             return res;
         }
         cf::LoadedFrame f = cf::ImageIO::loadProxy(path);
-        if (f.ok)
-            m_frameCache.put(path, f);
-        res.frame = f;
+        res.frame = std::move(f);
         return res;
     }));
 }
 
 void MainWindow::applyLoadedFrame(const cf::LoadedFrame& frame, int serial)
 {
-    if (serial != m_loadSerial)
+    if (serial != m_loadSerial || m_mode != AppMode::Develop)
         return;
     if (!frame.ok) {
         m_frame = cf::LoadedFrame{};
         if (m_currentIndex >= 0 && m_currentIndex < m_files.size())
             setWindowTitle(QStringLiteral("%1 — Cutting Floor").arg(QFileInfo(m_files.at(m_currentIndex)).fileName()));
         m_infoDetails->setText(QStringLiteral("Could not open photo"));
-        m_canvas->setImage(QImage());
-        m_canvas->setPlaceholderText(QStringLiteral("Could not open photo\n%1").arg(frame.error));
-        m_canvas->resetView();
-        m_histogram->clear();
+        m_placeholderText = QStringLiteral("Could not open photo\n%1").arg(frame.error);
+        if (m_canvas) {
+            m_canvas->setImage(QImage());
+            m_canvas->setPlaceholderText(m_placeholderText);
+            m_canvas->resetView();
+        }
+        if (m_histogram)
+            m_histogram->clear();
         updateClipLabel(cf::HistogramData{});
         updateActionStates();
         showToast(QStringLiteral("Could not open %1: %2").arg(QFileInfo(m_files.value(m_currentIndex)).fileName(), frame.error), 6000);
+        noteActivity();
         return;
     }
 
+    // Cache only frames that are still current (a stale worker result must not
+    // repopulate the cache after leaving DEVELOP or switching folders).
+    m_frameCache.put(frame.path, frame);
     m_frame = frame;
     m_geometryFull = QImage();
     m_geometryRaw = QImage();
@@ -2188,41 +2499,129 @@ void MainWindow::applyLoadedFrame(const cf::LoadedFrame& frame, int serial)
     if (m_pickBadge)
         m_pickBadge->setVisible(m_picksStore.isPicked(activePathKey()));
 
-    m_canvas->resetView();
+    if (m_canvas)
+        m_canvas->resetView();
     rebuildImage(true);
-    m_canvas->resetView();
+    if (m_canvas)
+        m_canvas->resetView();
     updateInfoBar();
     updateActionStates();
+    updatePreloadState();
     scheduleNeighborPreloads();
+    noteActivity();
 }
 
 void MainWindow::scheduleNeighborPreloads()
 {
-    if (m_currentIndex < 0 || m_files.isEmpty())
+    if (m_mode != AppMode::Develop || m_currentIndex < 0 || m_files.isEmpty() || m_preloadRadius <= 0)
         return;
-    const int offsets[] = {1, 2, 3, -1, -2};
-    for (int off : offsets) {
-        const int idx = m_currentIndex + off;
-        if (idx < 0 || idx >= m_files.size())
-            continue;
-        const QString path = QFileInfo(m_files.at(idx)).absoluteFilePath();
-        cf::LoadedFrame tmp;
-        if (m_frameCache.get(path, tmp))
-            continue;
-        {
-            QMutexLocker lock(&m_inflightMutex);
-            if (m_inflightPreloads.contains(path))
+    if (!m_preloadsAllowed.load(std::memory_order_relaxed))
+        return;
+    const quint64 epoch = m_preloadEpoch.fetch_add(1, std::memory_order_relaxed) + 1;
+    for (int dist = 1; dist <= m_preloadRadius; ++dist) {
+        for (int sign : {1, -1}) {
+            const int idx = m_currentIndex + sign * dist;
+            if (idx < 0 || idx >= m_files.size())
                 continue;
-            m_inflightPreloads.insert(path);
+            const QString path = QFileInfo(m_files.at(idx)).absoluteFilePath();
+            if (m_frameCache.has(path))
+                continue;
+            {
+                QMutexLocker lock(&m_inflightMutex);
+                if (m_inflightPreloads.contains(path))
+                    continue;
+                m_inflightPreloads.insert(path);
+            }
+            (void)QtConcurrent::run(m_ioPool, [this, path, epoch]() {
+                if (m_preloadsAllowed.load(std::memory_order_relaxed)
+                    && m_preloadEpoch.load(std::memory_order_relaxed) == epoch) {
+                    cf::LoadedFrame f = cf::ImageIO::loadProxy(path);
+                    if (f.ok && m_preloadsAllowed.load(std::memory_order_relaxed)
+                        && m_preloadEpoch.load(std::memory_order_relaxed) == epoch) {
+                        m_frameCache.put(path, std::move(f));
+                    }
+                }
+                bool drained = false;
+                {
+                    QMutexLocker lock(&m_inflightMutex);
+                    m_inflightPreloads.remove(path);
+                    drained = m_inflightPreloads.isEmpty();
+                }
+                if (drained) {
+                    QMetaObject::invokeMethod(this, [this]() {
+                        if (m_mode != AppMode::Develop || m_loadingFrame || m_exporting)
+                            return;
+                        bool empty = false;
+                        {
+                            QMutexLocker lock(&m_inflightMutex);
+                            empty = m_inflightPreloads.isEmpty();
+                        }
+                        if (!empty)
+                            return;
+                        // Prefetch work has settled: return freed decode/eviction
+                        // heap to the OS now and disarm the fallback idle trim so
+                        // a truly idle app has zero timer wakeups.
+                        trimMemory();
+                        if (m_idleTrimTimer)
+                            m_idleTrimTimer->stop();
+                    }, Qt::QueuedConnection);
+                }
+            });
         }
-        (void)QtConcurrent::run(m_ioPool, [this, path]() {
-            cf::LoadedFrame f = cf::ImageIO::loadProxy(path);
-            if (f.ok)
-                m_frameCache.put(path, f);
-            QMutexLocker lock(&m_inflightMutex);
-            m_inflightPreloads.remove(path);
-        });
     }
+}
+
+void MainWindow::releaseDevelopFrame()
+{
+    // Leaving DEVELOP for TABLE: session params/undo were saved to m_sessions
+    // just before the switch, so drop the decoded proxy, derived geometry /
+    // preview buffers and cached proxies now. Returning to DEVELOP reloads the
+    // active frame from disk/cache and restores its session.
+    m_preloadsAllowed.store(false, std::memory_order_relaxed);
+    m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
+    m_undoTimer->stop();
+    m_thumbTimer->stop();
+    m_gridTimer->stop();
+    ++m_loadSerial;
+    m_loadingFrame = false;
+
+    m_frame = cf::LoadedFrame{};
+    m_geometryFull = QImage();
+    m_geometryRaw = QImage();
+    m_preview = QImage();
+    m_hasPreview = false;
+    m_params = cf::EditParams{};
+    m_lastCommittedParams = m_params;
+    m_undoStack.clear();
+    m_cropMode = false;
+    m_pickMode = ImageCanvas::PickMode::None;
+    m_compareHeld = false;
+    m_compareToggled = false;
+    m_straightenDragging = false;
+    m_placeholderText = m_currentFolder.isEmpty()
+        ? QStringLiteral("Open a folder to begin")
+        : QStringLiteral("Press D or Return in TABLE to develop");
+    if (m_canvas) {
+        m_canvas->setPickMode(ImageCanvas::PickMode::None);
+        m_canvas->setCropMode(false);
+        m_canvas->setGridVisible(false);
+        m_canvas->setImage(QImage());
+        m_canvas->setPlaceholderText(m_placeholderText);
+        m_canvas->resetView();
+    }
+    if (m_beforeBadge)
+        m_beforeBadge->hide();
+    m_frameCache.clear();
+    {
+        QMutexLocker lock(&m_inflightMutex);
+        m_inflightPreloads.clear();
+    }
+    if (m_mode == AppMode::Table)
+        trimMemory();
 }
 
 void MainWindow::navigateFrame(int delta)
@@ -2351,6 +2750,8 @@ void MainWindow::refreshThumbnailForPath(const QString& path)
         scheduleActiveThumbnailUpdate();
         return;
     }
+    if (!m_filmstrip)
+        return;
     const cf::EditParams p = paramsForPath(key);
     const quint64 token = ++m_thumbTokenCounter;
     m_thumbTokens.insert(key, token);
@@ -2377,7 +2778,7 @@ void MainWindow::refreshThumbnailForPath(const QString& path)
                 scheduleActiveThumbnailUpdate();
                 return;
             }
-            if (thumb.isNull())
+            if (thumb.isNull() || !m_filmstrip)
                 return;
             if (paramsForPath(key) == cf::EditParams{})
                 m_filmstrip->clearEditedThumbnail(key);
@@ -2676,9 +3077,15 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
         m_compareToggled = false;
         if (m_beforeBadge)
             m_beforeBadge->hide();
-        m_canvas->setPickMode(ImageCanvas::PickMode::None);
-        m_canvas->setCropMode(false);
-        m_canvas->setGridVisible(false);
+        if (m_renderTimer)
+            m_renderTimer->stop();
+        m_renderPending = false;
+        m_pendingGeometryDirty = false;
+        if (m_canvas) {
+            m_canvas->setPickMode(ImageCanvas::PickMode::None);
+            m_canvas->setCropMode(false);
+            m_canvas->setGridVisible(false);
+        }
         m_frame = cf::LoadedFrame{};
         m_geometryFull = QImage();
         m_geometryRaw = QImage();
@@ -2691,6 +3098,8 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
         m_syncingUi = false;
     } else {
         m_thumbTimer->stop();
+        if (m_frame.ok)
+            flushPendingRender();
         updateActiveThumbnailNow();
         saveCurrentSession();
     }
@@ -2740,8 +3149,10 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     m_files = newFiles;
     m_currentIndex = -1;
     recomputeTableEditedPaths();
-    m_filmstrip->setFiles(m_files, nextNew);
-    m_contactSheet->setItems(buildContactSheetItems(), nextNew);
+    if (m_filmstrip)
+        m_filmstrip->setFiles(m_files, nextNew);
+    if (m_contactSheet)
+        m_contactSheet->setItems(buildContactSheetItems(), nextNew);
     if (m_files.isEmpty())
         clearFrame(QStringLiteral("No photos in this folder"));
     else
@@ -2749,6 +3160,7 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     updatePicksUi();
     updateTableHeader();
     updateTableSideInfo();
+    noteActivity();
 
     const int removedCount = removedNames.size();
     QString message;
@@ -2783,7 +3195,7 @@ void MainWindow::saveSelectedCopies(const QList<int>& rowsIn)
 
     cf::ExportOptions opt;
     opt.format = QStringLiteral("jpg");
-    opt.quality = m_qualitySpin->value();
+    opt.quality = m_qualityValue;
     opt.compression = -1;
     opt.maxLongEdge = 0;
     opt.targetSizeKb = 0;
@@ -2830,14 +3242,22 @@ QSize MainWindow::orientedFullSize() const
 
 void MainWindow::rebuildImage(bool geometryDirty)
 {
+    if (m_renderTimer)
+        m_renderTimer->stop();
+    m_renderPending = false;
+    m_pendingGeometryDirty = false;
     if (!m_frame.ok || m_frame.proxy.isNull())
         return;
 
     if (geometryDirty || m_geometryFull.isNull()) {
         m_geometryFull = cf::ImagePipeline::applyGeometry(m_frame.proxy, m_params, false);
-        m_geometryRaw = m_cropMode
-            ? m_geometryFull
-            : cf::ImagePipeline::applyGeometry(m_frame.proxy, m_params, true);
+        if (m_cropMode || cropIsFull(m_params.crop)) {
+            // Crop mode and full-frame crops share the uncropped geometry
+            // buffer instead of re-running rotation/straighten for a copy.
+            m_geometryRaw = m_geometryFull;
+        } else {
+            m_geometryRaw = cf::ImagePipeline::applyGeometry(m_frame.proxy, m_params, true);
+        }
     } else if (m_cropMode) {
         // The displayed un-cropped image is m_geometryFull; m_geometryRaw is untouched.
     }
@@ -2850,11 +3270,12 @@ void MainWindow::rebuildImage(bool geometryDirty)
 
     if (compareActive()) {
         updateCompareView();
-    } else {
+    } else if (m_canvas) {
         m_canvas->setImage(m_preview);
     }
     updateHistogram();
     scheduleActiveThumbnailUpdate();
+    noteActivity();
 }
 
 void MainWindow::updateCompareView()
@@ -2889,12 +3310,14 @@ void MainWindow::updateCompareView()
 void MainWindow::updateHistogram()
 {
     if (!m_hasPreview || m_preview.isNull()) {
-        m_histogram->clear();
+        if (m_histogram)
+            m_histogram->clear();
         updateClipLabel(cf::HistogramData{});
         return;
     }
     const cf::HistogramData data = cf::ImagePipeline::computeHistogram(m_preview, 2);
-    m_histogram->setHistogram(data);
+    if (m_histogram)
+        m_histogram->setHistogram(data);
     updateClipLabel(data);
 }
 
@@ -3152,6 +3575,8 @@ void MainWindow::resetAll()
             updateInfoBar();
             updateActionStates();
         }
+        if (m_canvas)
+            m_canvas->setFocus(Qt::OtherFocusReason);
         showToast(QStringLiteral("All edits reset"), 1600);
         return;
     }
@@ -3168,6 +3593,8 @@ void MainWindow::resetAll()
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
+    if (m_canvas)
+        m_canvas->setFocus(Qt::OtherFocusReason);
     showToast(QStringLiteral("All edits reset"), 2000);
 }
 
@@ -3692,7 +4119,16 @@ void MainWindow::toggleFullScreen()
 
 void MainWindow::saveCopy()
 {
-    if (!m_frame.ok || m_exporting)
+    if (m_exporting)
+        return;
+    if (m_mode == AppMode::Table) {
+        // TABLE keeps the active row lazy (no proxy decoded); save the copy
+        // from its session/path just like the contact sheet context menu.
+        if (m_currentIndex >= 0 && m_currentIndex < m_files.size())
+            saveSelectedCopies({m_currentIndex});
+        return;
+    }
+    if (!m_frame.ok)
         return;
     if (m_cropMode) {
         showToast(QStringLiteral("Apply or cancel the crop before saving"), 2200);
@@ -3703,39 +4139,91 @@ void MainWindow::saveCopy()
     startExport(target, false);
 }
 
+bool MainWindow::ensureFrameForTableExport()
+{
+    if (m_frame.ok)
+        return true;
+    if (m_currentIndex < 0 || m_currentIndex >= m_files.size())
+        return false;
+    const QString path = QFileInfo(m_files.at(m_currentIndex)).absoluteFilePath();
+    cf::LoadedFrame f = cf::ImageIO::loadProxy(path);
+    if (!f.ok || f.proxy.isNull()) {
+        showToast(QStringLiteral("Could not open %1: %2").arg(QFileInfo(path).fileName(), f.error), 5000);
+        return false;
+    }
+    m_frame = f;
+    m_geometryFull = QImage();
+    m_geometryRaw = QImage();
+    m_preview = QImage();
+    m_hasPreview = false;
+    m_syncingUi = true;
+    restoreSession(path);
+    m_syncingUi = false;
+    return true;
+}
+
 void MainWindow::exportAs()
 {
-    if (!m_frame.ok || m_exporting)
+    if (m_exporting)
         return;
+    const bool fromTable = (m_mode == AppMode::Table);
+    if (fromTable && !ensureFrameForTableExport())
+        return;
+    if (!m_frame.ok) {
+        if (fromTable)
+            releaseDevelopFrame();
+        return;
+    }
     if (m_cropMode) {
         showToast(QStringLiteral("Apply or cancel the crop before exporting"), 2200);
+        if (fromTable)
+            releaseDevelopFrame();
         return;
     }
     commitPendingUndo();
 
     const QSize fullOut = cf::ImagePipeline::outputPixelSize(orientedFullSize(), m_params);
-    ExportDialog dlg(m_frame.path, fullOut, m_qualitySpin->value(), this);
-    if (dlg.exec() != QDialog::Accepted)
+    ExportDialog dlg(m_frame.path, fullOut, m_qualityValue, this);
+    if (dlg.exec() != QDialog::Accepted) {
+        if (fromTable)
+            releaseDevelopFrame();
         return;
+    }
     const QString target = QFileInfo(dlg.outputPath()).absoluteFilePath();
     const QString sourceAbs = QFileInfo(m_frame.path).absoluteFilePath();
     if (target == sourceAbs) {
         showToast(QStringLiteral("Export As cannot overwrite the original — use Overwrite or pick another name"), 3800);
+        if (fromTable)
+            releaseDevelopFrame();
         return;
     }
     startExportWithOptions(target, dlg.options(), false);
+    if (fromTable)
+        releaseDevelopFrame();
 }
 
 void MainWindow::requestOverwrite()
 {
-    if (!m_frame.ok || m_exporting)
+    if (m_exporting)
         return;
+    const bool fromTable = (m_mode == AppMode::Table);
+    if (fromTable && !ensureFrameForTableExport())
+        return;
+    if (!m_frame.ok) {
+        if (fromTable)
+            releaseDevelopFrame();
+        return;
+    }
     if (m_cropMode) {
         showToast(QStringLiteral("Apply or cancel the crop before saving"), 2200);
+        if (fromTable)
+            releaseDevelopFrame();
         return;
     }
     if (!cf::ImageIO::isJpegPath(m_frame.path)) {
         showToast(QStringLiteral("Overwrite is available for JPEG originals only"), 3200);
+        if (fromTable)
+            releaseDevelopFrame();
         return;
     }
     commitPendingUndo();
@@ -3749,9 +4237,14 @@ void MainWindow::requestOverwrite()
     QPushButton* owBtn = box.addButton(QStringLiteral("Overwrite"), QMessageBox::DestructiveRole);
     box.setDefaultButton(cancelBtn);
     box.exec();
-    if (box.clickedButton() != owBtn)
+    if (box.clickedButton() != owBtn) {
+        if (fromTable)
+            releaseDevelopFrame();
         return;
+    }
     startExport(m_frame.path, true);
+    if (fromTable)
+        releaseDevelopFrame();
 }
 
 void MainWindow::startExport(const QString& targetPath, bool overwriteOriginal)
@@ -3763,7 +4256,7 @@ void MainWindow::startExport(const QString& targetPath, bool overwriteOriginal)
     job.targetPath = targetPath;
     job.params = m_params;
     job.options.format = QStringLiteral("jpg");
-    job.options.quality = m_qualitySpin->value();
+    job.options.quality = m_qualityValue;
     job.options.compression = -1;
     job.options.maxLongEdge = 0;
     job.options.targetSizeKb = 0;
@@ -3878,6 +4371,8 @@ void MainWindow::onExportFinished()
             if (m_tableToastLabel)
                 m_tableToastLabel->setToolTip(m_batchErrors.join(QLatin1Char('\n')));
         }
+        trimMemory();
+        noteActivity();
         return;
     }
 
@@ -3897,6 +4392,8 @@ void MainWindow::onExportFinished()
     if (!res.ok) {
         updateActionStates();
         showToast(QStringLiteral("Export failed: %1").arg(res.error), 6500);
+        trimMemory();
+        noteActivity();
         return;
     }
 
@@ -3906,6 +4403,8 @@ void MainWindow::onExportFinished()
         showToast(QStringLiteral("Overwrote original · %1 × %2 · %3")
                       .arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4200);
         afterOriginalOverwritten(target);
+        trimMemory();
+        noteActivity();
         return;
     }
 
@@ -3928,6 +4427,8 @@ void MainWindow::onExportFinished()
         recomputeTableEditedPaths();
     showToast(QStringLiteral("Saved %1 · %2 × %3 · %4")
                   .arg(info).arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4600);
+    trimMemory();
+    noteActivity();
 }
 
 void MainWindow::afterOriginalOverwritten(const QString& path)
@@ -3952,7 +4453,8 @@ void MainWindow::afterOriginalOverwritten(const QString& path)
         m_sessions.remove(abs);
         ++m_thumbTokenCounter;
         m_thumbTokens.insert(abs, m_thumbTokenCounter);
-        m_filmstrip->clearEditedThumbnail(abs);
+        if (m_filmstrip)
+            m_filmstrip->clearEditedThumbnail(abs);
         // Mark the in-memory frame empty so showFrame() does not snapshot the old edits.
         m_frame = cf::LoadedFrame{};
         m_geometryFull = QImage();
@@ -3960,11 +4462,13 @@ void MainWindow::afterOriginalOverwritten(const QString& path)
         m_preview = QImage();
         m_hasPreview = false;
         const int idx = m_currentIndex;
-        m_filmstrip->setFiles(m_files, idx);
+        if (m_filmstrip)
+            m_filmstrip->setFiles(m_files, idx);
         showFrame(idx, true);
     } else {
         eraseSession(abs);
-        m_filmstrip->setFiles(m_files, m_currentIndex);
+        if (m_filmstrip)
+            m_filmstrip->setFiles(m_files, m_currentIndex);
     }
     recomputeTableEditedPaths();
     updatePicksUi();
@@ -3976,15 +4480,17 @@ void MainWindow::afterOriginalOverwritten(const QString& path)
 
 void MainWindow::showToast(const QString& message, int msec)
 {
-    if (!m_toastLabel)
-        return;
-    ++m_toastToken;
-    m_toastLabel->setText(message);
-    m_toastLabel->setToolTip(message);
+    if (m_toastLabel) {
+        m_toastLabel->setText(message);
+        m_toastLabel->setToolTip(message);
+    }
     if (m_tableToastLabel) {
         m_tableToastLabel->setText(message);
         m_tableToastLabel->setToolTip(message);
     }
+    if (!m_toastLabel && !m_tableToastLabel)
+        return;
+    ++m_toastToken;
     m_toastTimer->start(msec);
 }
 
@@ -4096,23 +4602,47 @@ bool MainWindow::handleWindowResizePress(QEvent* event)
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    const QEvent::Type type = event->type();
     if (watched == this) {
-        if (event->type() == QEvent::WindowDeactivate) {
+        if (type == QEvent::WindowDeactivate) {
             if (m_compareHeld) {
                 m_compareHeld = false;
                 updateCompareView();
             }
-        } else if (event->type() == QEvent::WindowStateChange) {
+            updatePreloadState();
+        } else if (type == QEvent::WindowStateChange) {
             updateWindowButtons();
+            updatePreloadState();
+        } else if (type == QEvent::WindowActivate || type == QEvent::Show
+                   || type == QEvent::WindowStateChange) {
+            // Let the window manager settle focus/minimized state, then resume
+            // neighbour preloads only when DEVELOP is actually active/visible.
+            QTimer::singleShot(0, this, [this]() {
+                updatePreloadState();
+                if (m_mode == AppMode::Develop && m_frame.ok
+                    && m_preloadsAllowed.load(std::memory_order_relaxed)) {
+                    scheduleNeighborPreloads();
+                }
+            });
+        } else if (type == QEvent::Hide) {
+            updatePreloadState();
         }
     }
-    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate
-        || event->type() == QEvent::WindowStateChange) {
+    if (type == QEvent::WindowDeactivate || type == QEvent::ApplicationDeactivate
+        || type == QEvent::WindowStateChange) {
         if (m_contactSheet)
             m_contactSheet->stopPreview();
+        updatePreloadState();
+    }
+    // Single-shot idle heap trim: restart only on real user interaction.
+    if (type == QEvent::KeyPress || type == QEvent::KeyRelease || type == QEvent::MouseButtonPress
+        || type == QEvent::MouseButtonRelease || type == QEvent::MouseButtonDblClick
+        || type == QEvent::MouseMove || type == QEvent::Wheel || type == QEvent::TouchBegin
+        || type == QEvent::TouchUpdate || type == QEvent::TouchEnd || type == QEvent::FocusIn
+        || type == QEvent::WindowActivate) {
+        noteActivity();
     }
 
-    const QEvent::Type type = event->type();
     if (type == QEvent::MouseButtonPress || type == QEvent::MouseMove || type == QEvent::MouseButtonRelease
         || type == QEvent::MouseButtonDblClick) {
         if (handleWindowDragEvent(watched, event))
@@ -4138,8 +4668,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 
     if (type == QEvent::KeyRelease) {
         if (m_mode == AppMode::Table && key == Qt::Key_Space) {
-            if (!autoRepeat && m_contactSheet)
+            if (!autoRepeat && m_contactSheet) {
                 m_contactSheet->stopPreview();
+                trimMemory();
+                noteActivity();
+            }
             return true;
         }
         if (m_mode == AppMode::Develop && key == Qt::Key_Space) {
@@ -4174,7 +4707,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     }
     if (ctrl && !alt && !meta) {
         if (m_mode == AppMode::Develop && key == Qt::Key_A && !shift && !isTextInput(QApplication::focusWidget())) {
-            if (m_filmstrip->count() > 0) {
+            if (m_filmstrip && m_filmstrip->count() > 0) {
                 m_filmstrip->selectAll();
                 showToast(QStringLiteral("Selected all %1 photos — right-click a thumbnail to save, copy settings or delete")
                               .arg(m_filmstrip->count()), 3400);
@@ -4207,16 +4740,20 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         return QMainWindow::eventFilter(watched, event);
 
     if (m_mode == AppMode::Table) {
+        if (!m_contactSheet)
+            return QMainWindow::eventFilter(watched, event);
         if (key == Qt::Key_Space) {
             if (autoRepeat)
                 return true;
-            if (m_contactSheet && !m_contactSheet->isPreviewActive())
+            if (!m_contactSheet->isPreviewActive())
                 m_contactSheet->startPreview();
             return true;
         }
-        if (m_contactSheet && m_contactSheet->isPreviewActive()) {
+        if (m_contactSheet->isPreviewActive()) {
             if (key == Qt::Key_Escape) {
                 m_contactSheet->stopPreview();
+                trimMemory();
+                noteActivity();
                 return true;
             }
             if (key == Qt::Key_Left || key == Qt::Key_Up) {
@@ -4357,7 +4894,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         return true;
     }
     if (key == Qt::Key_Z && !shift) {
-        if (!m_cropMode)
+        if (!m_cropMode && m_canvas)
             m_canvas->toggleFitActual();
         return true;
     }

@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.5.0
+Version:        1.6.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
@@ -55,6 +55,14 @@ original-before-_edited folder sorting, Saturation / Vibrance with Cyan / Green
 / Red colour-balance shifts, Defringe and chroma-only noise reduction,
 quick Original / 2048 / 1600 px presets in Export As, Copy/Paste Settings
 (No Crop), and a quick horizontal scroll slider below the DEVELOP filmstrip.
+Cutting Floor 1.6 is a performance and efficiency release: LTO, section
+garbage collection, portable runtime AVX2/FMA dispatch via IFUNC target_clones
+(x86-64-v3 + generic x86-64 fallback), row-streamed LUT/colour/Moriyama/
+defringe/chroma/histogram loops, compact Grayscale8 / RGB888 thumbnail caches
+with RAM-adaptive budgets, lazy TABLE/DEVELOP construction, deferred folder
+tree scan, single-open DCT JPEG decode with embedded EXIF orientation parse,
+bounded active+neighbours proxy cache, automatic memory trimming after idle/
+mode/folder/export, and 16 ms coalesced slider rendering.
 
 %prep
 %autosetup
@@ -80,6 +88,26 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.6.0-1
+- Compiler/runtime: Release LTO, -fno-semantic-interposition, function/data
+  sections + gc-sections, --as-needed, -O3; portable IFUNC target_clones
+  ("default" + "arch=x86-64-v3") for coarse hot colour/Moriyama/chroma/
+  defringe/histogram loops; no -march=native or global -mavx*, no AVX-512
+- Image pipeline: cache-friendly row streaming, combined LUTs, packed RGB
+  stores, faster Moriyama grain synthesis, exact Cb/Cr ring-buffer chroma NR
+  and branchless defringe, faster histogram; bit-exact output on benchmark
+- Memory/I/O: RAM-adaptive proxy/thumbnail/preview caches, compact RGB888 +
+  Grayscale8 thumbnail storage, QImageReader allocation limit, bounded
+  QPixmapCache, single-open libjpeg-turbo DCT decode with embedded EXIF
+  orientation parsing, FrameCache move/probe optimisation
+- Startup/UI: lazy TABLE/DEVELOP page construction, deferred QFileSystemModel
+  home scan, no proxy decode in TABLE, partial contact-sheet row/focus/pick
+  repaints, cached Quick Look backdrop without repainting film under overlay,
+  cached fitted canvas backdrop, 16 ms coalesced slider renders, background
+  thumbnail/preload pausing when hidden or inactive, idle single-shot
+  malloc_trim(0), 4-6 thread I/O pool with 15 s idle expiry
+- Tests: 1817 engine checks + 524 state checks; bump version to 1.6.0
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.5.0-1
 - Add quick horizontal scroll slider below the DEVELOP filmstrip, synced
   with smooth pixel scrolling

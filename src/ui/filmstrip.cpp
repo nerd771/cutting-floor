@@ -5,6 +5,7 @@
 
 #include <QAbstractListModel>
 #include <QCoreApplication>
+#include <QFile>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
@@ -20,6 +21,7 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStyledItemDelegate>
+#include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -38,9 +40,31 @@ constexpr int kItemHeight = kStripHeight - kTopHairline; // 97
 constexpr int kThumbWidth = 108;
 constexpr int kThumbHeight = 64;
 constexpr int kThumbTop = 5;
-constexpr int kThumbDecodeDim = 280;
-constexpr int kMaxInFlight = 12; // 3 running + short queue, keeps near-first priority effective
-constexpr int kMaxCacheCostKb = 64 * 1024;
+constexpr int kThumbDecodeDim = 192;
+constexpr int kMaxInFlight = 12; // bounded queue, keeps near-first priority effective
+
+bool lowRamSystem()
+{
+    static const bool low = []() {
+        QFile f(QStringLiteral("/proc/meminfo"));
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!f.atEnd()) {
+                const QByteArray line = f.readLine();
+                if (line.startsWith("MemTotal:")) {
+                    const QList<QByteArray> parts = line.simplified().split(' ');
+                    if (parts.size() >= 2) {
+                        bool ok = false;
+                        const qint64 kb = parts.at(1).toLongLong(&ok);
+                        if (ok && kb > 0)
+                            return kb <= (17LL * 1024 * 1024);
+                    }
+                }
+            }
+        }
+        return true;
+    }();
+    return low;
+}
 constexpr int kMaxFailedKeys = 1024;
 
 enum ThumbState : quint8 {
@@ -325,9 +349,11 @@ public:
             p->fillRect(inner, QColor(0x10, 0x10, 0x10)); // letterbox ground
             const QSize src = e.thumb.size();
             if (!src.isEmpty() && inner.width() > 0 && inner.height() > 0) {
-                const QSize scaled = src.scaled(inner.size(), Qt::KeepAspectRatio);
-                const int tw = std::max(1, scaled.width());
-                const int th = std::max(1, scaled.height());
+                const double sx = static_cast<double>(inner.width()) / src.width();
+                const double sy = static_cast<double>(inner.height()) / src.height();
+                const double sc = std::min(sx, sy);
+                const int tw = std::max(1, static_cast<int>(std::lround(src.width() * sc)));
+                const int th = std::max(1, static_cast<int>(std::lround(src.height() * sc)));
                 const QRect target(inner.x() + (inner.width() - tw) / 2,
                                    inner.y() + (inner.height() - th) / 2, tw, th);
                 p->setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -427,11 +453,12 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     setFocusPolicy(Qt::NoFocus);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
 
-    m_cache.setMaxCost(kMaxCacheCostKb);
+    m_cacheLimitKb = lowRamSystem() ? (16 * 1024) : (32 * 1024);
+    m_cache.setMaxCost(m_cacheLimitKb);
 
     m_pool = new QThreadPool(this);
-    m_pool->setMaxThreadCount(3);
-    m_pool->setExpiryTimeout(30000);
+    m_pool->setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 2, 6));
+    m_pool->setExpiryTimeout(15000);
 
     m_model = new FilmstripModel(this);
     m_delegate = new FilmstripDelegate(this);
@@ -841,6 +868,11 @@ void FilmstripWidget::ensureSelectionForRow(int row)
 
 bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (m_watchedWindow && watched == m_watchedWindow
+        && (event->type() == QEvent::WindowActivate || event->type() == QEvent::Show
+            || event->type() == QEvent::WindowStateChange)) {
+        pumpThumbnails();
+    }
     if (m_view && watched == m_view->viewport()) {
         if (event->type() == QEvent::MouseButtonPress) {
             auto* me = static_cast<QMouseEvent*>(event);
@@ -965,7 +997,15 @@ void FilmstripWidget::resizeEvent(QResizeEvent* event)
 void FilmstripWidget::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
+    QWidget* win = window();
+    if (win && m_watchedWindow != win) {
+        if (m_watchedWindow)
+            m_watchedWindow->removeEventFilter(this);
+        m_watchedWindow = win;
+        win->installEventFilter(this);
+    }
     scheduleCenter();
+    pumpThumbnails();
 }
 
 void FilmstripWidget::scheduleCenter()
@@ -1056,6 +1096,11 @@ void FilmstripWidget::pumpThumbnails()
 {
     const int n = count();
     if (n <= 0 || !m_pool)
+        return;
+    if (!isVisible())
+        return;
+    const QWidget* win = window();
+    if (win && (win->isMinimized() || !win->isActiveWindow()))
         return;
     if (m_inFlight >= kMaxInFlight)
         return;

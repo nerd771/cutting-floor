@@ -3231,6 +3231,147 @@ static void testColorControls()
 }
 
 // ---------------------------------------------------------------------------
+// SIMD / multi-versioned path edge sizes and determinism
+// ---------------------------------------------------------------------------
+
+static void testOptimizedEdges()
+{
+    section("SIMD paths: odd sizes / determinism / histogram invariants");
+
+    EditParams core;
+    core.brightness = 12;
+    core.contrast = -18;
+    core.highlights = -25;
+    core.shadows = 30;
+    core.temp = 22;
+    core.tint = -14;
+    core.blackPoint = 4;
+    core.whitePoint = 93;
+
+    EditParams full;
+    full.saturation = 35;
+    full.vibrance = 28;
+    full.colorCyan = 15;
+    full.colorGreen = -12;
+    full.colorRed = 18;
+    full.defringe = 40;
+    full.chromaDenoise = 35;
+
+    EditParams bw;
+    bw.bw = true;
+    EditParams bwNo = bw;
+    bwNo.bwGrain = 0;
+
+    const int sizes[][2] = {
+        {1, 1}, {1, 7}, {7, 1}, {2, 3}, {3, 2}, {5, 5}, {7, 9},
+        {8, 8}, {9, 7}, {31, 33}, {33, 31}, {64, 17},
+    };
+    for (const auto& sz : sizes) {
+        const int w = sz[0], h = sz[1];
+        const QImage g = makeGradient(w, h);
+
+        const QImage c1 = IP::applyColor(g, core, 1.0);
+        const QImage c2 = IP::applyColor(g, core, 1.0);
+        CHECK(c1.format() == QImage::Format_RGB888);
+        CHECK(c1.size() == g.size());
+        CHECK(sameRgbBytes(c1, c2));
+
+        const QImage f1 = IP::applyColor(g, full, 1.0);
+        const QImage f2 = IP::applyColor(g, full, 1.0);
+        CHECK(f1.format() == QImage::Format_RGB888);
+        CHECK(f1.size() == g.size());
+        CHECK(sameRgbBytes(f1, f2));
+
+        const QImage b1 = IP::applyColor(g, bw, 1.0);
+        const QImage b2 = IP::applyColor(g, bw, 1.0);
+        CHECK(b1.format() == QImage::Format_RGB888);
+        CHECK(b1.size() == g.size());
+        CHECK(sameRgbBytes(b1, b2));
+        CHECK(isGrayscaleImage(b1, 0));
+
+        const QImage n1 = IP::applyColor(g, bwNo, 1.0);
+        CHECK(n1.format() == QImage::Format_RGB888);
+        CHECK(isGrayscaleImage(n1, 0));
+
+        for (int step : {1, 2, 3, 5, 17}) {
+            const HistogramData hd = IP::computeHistogram(g, step);
+            const quint64 expected = static_cast<quint64>((w - 1) / step + 1)
+                                   * static_cast<quint64>((h - 1) / step + 1);
+            quint64 sr = 0, sg = 0, sb = 0, sl = 0;
+            for (int i = 0; i < 256; ++i) {
+                sr += hd.r[i];
+                sg += hd.g[i];
+                sb += hd.b[i];
+                sl += hd.luma[i];
+            }
+            CHECK(hd.samples == expected);
+            CHECK(sr == expected && sg == expected && sb == expected && sl == expected);
+            CHECK(!hd.empty);
+        }
+    }
+
+    // Flat tiny images: defringe leaves them byte-exact, chroma NR keeps luma.
+    for (int n : {1, 2, 3, 5, 7, 13}) {
+        const QImage flat = makeFlat(n, n, 187, 63, 171);
+        EditParams df;
+        df.defringe = 100;
+        CHECK(sameRgbBytes(IP::applyColor(flat, df), flat));
+
+        EditParams nr;
+        nr.chromaDenoise = 100;
+        const QImage nout = IP::applyColor(flat, nr);
+        CHECK(nout.format() == QImage::Format_RGB888);
+        CHECK(nout.size() == flat.size());
+        double maxErr = 0.0;
+        for (int y = 0; y < n; ++y) {
+            for (int x = 0; x < n; ++x) {
+                const uchar* a = flat.constScanLine(y) + x * 3;
+                const uchar* b = nout.constScanLine(y) + x * 3;
+                const double ya = 0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2];
+                const double yb = 0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2];
+                maxErr = std::max(maxErr, std::abs(ya - yb));
+            }
+        }
+        CHECK(maxErr <= 2.0);
+    }
+
+    // Extreme/clamped colour controls stay deterministic and RGB888.
+    EditParams ext;
+    ext.saturation = 100;
+    ext.vibrance = 100;
+    ext.colorCyan = 100;
+    ext.colorGreen = 100;
+    ext.colorRed = 100;
+    ext.defringe = 100;
+    ext.chromaDenoise = 100;
+    const QImage odd = makeGradient(37, 19);
+    const QImage ge = IP::applyColor(odd, ext);
+    CHECK(ge.format() == QImage::Format_RGB888);
+    CHECK(sameRgbBytes(ge, IP::applyColor(makeGradient(37, 19), ext)));
+
+    // Clipping fractions are derived from the luma bins.
+    QImage half(8, 4, QImage::Format_RGB888);
+    for (int y = 0; y < 4; ++y) {
+        uchar* row = half.scanLine(y);
+        for (int x = 0; x < 8; ++x) {
+            const uchar v = x < 4 ? 0 : 255;
+            row[3 * x] = v;
+            row[3 * x + 1] = v;
+            row[3 * x + 2] = v;
+        }
+    }
+    const HistogramData hh = IP::computeHistogram(half, 1);
+    CHECK(near(hh.shadowClipped, 0.5));
+    CHECK(near(hh.highlightClipped, 0.5));
+    CHECK(hh.luma[0] == 16 && hh.luma[255] == 16);
+
+    // RGB888 and ARGB32 inputs produce identical output on odd dimensions.
+    const QImage odd2 = makeGradient(23, 11);
+    CHECK(sameRgbBytes(IP::applyColor(odd2.convertToFormat(QImage::Format_ARGB32), full),
+                       IP::applyColor(odd2, full)));
+}
+
+// ---------------------------------------------------------------------------
 // Performance sanity (single threaded, 1920x1280 RGB888)
 // ---------------------------------------------------------------------------
 
@@ -3344,6 +3485,19 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(fringeMs < 250.0);
 
+    // Full new colour chain: grade + defringe 25 + chroma NR 25.
+    EditParams fullNew = grade;
+    fullNew.defringe = 25;
+    fullNew.chromaDenoise = 25;
+    warm = IP::applyColor(perf, fullNew, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, fullNew, 1.0);
+    const double fullNewMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor full new colour (grade+defringe25+chroma25) 1920x1280: %.2f ms/frame\n", fullNewMs);
+    CHECK(last.size() == perf.size());
+    CHECK(fullNewMs < 250.0);
+
     // Moriyama with highlights/shadows active (baked into 4096-entry LUT).
     EditParams bwTone = bw;
     bwTone.highlights = -30;
@@ -3404,6 +3558,7 @@ int main(int argc, char** argv)
     testExifOrientations();
     testNonJpegAndCorrupt();
     testColorControls();
+    testOptimizedEdges();
     testPerformance();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

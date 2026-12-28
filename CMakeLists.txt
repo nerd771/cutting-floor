@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.5.0 LANGUAGES CXX)
+project(cutting-floor VERSION 1.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -13,6 +13,29 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Portable Release optimisation flags. Runtime SIMD selection lives in the
+# engine (target_clones); no -march=native / -mavx* is used here so the
+# single RPM remains runnable on generic x86-64 CPUs.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT CF_IPO_SUPPORTED OUTPUT CF_IPO_ERROR LANGUAGES CXX)
+if(CF_IPO_SUPPORTED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+else()
+    message(STATUS "LTO not supported by compiler: ${CF_IPO_ERROR}")
+endif()
+add_compile_options(
+    "$<$<CONFIG:Release>:-O3>"
+    "$<$<CONFIG:Release>:-fno-semantic-interposition>"
+    "$<$<CONFIG:Release>:-ffunction-sections>"
+    "$<$<CONFIG:Release>:-fdata-sections>"
+    "$<$<CONFIG:Release>:-fno-trapping-math>"
+)
+add_link_options(
+    "$<$<CONFIG:Release>:-Wl,--gc-sections>"
+    "$<$<CONFIG:Release>:-Wl,--as-needed>"
+    "$<$<CONFIG:Release>:-Wl,-O1>"
+)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Concurrent Svg)
 find_package(PkgConfig REQUIRED)

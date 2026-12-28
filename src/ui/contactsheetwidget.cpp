@@ -4,6 +4,7 @@
 #include "engine/imageio.h"
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QFileInfo>
 #include <QFocusEvent>
 #include <QFontDatabase>
@@ -21,6 +22,7 @@
 #include <QRunnable>
 #include <QScrollBar>
 #include <QSet>
+#include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolTip>
@@ -67,6 +69,29 @@ constexpr int kMaxPreviewCacheKb = 48 * 1024;
 constexpr int kMaxPreviewEntries = 4;
 
 constexpr double kPi = 3.14159265358979323846;
+
+bool lowRamSystem()
+{
+    static const bool low = []() {
+        QFile f(QStringLiteral("/proc/meminfo"));
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!f.atEnd()) {
+                const QByteArray line = f.readLine();
+                if (line.startsWith("MemTotal:")) {
+                    const QList<QByteArray> parts = line.simplified().split(' ');
+                    if (parts.size() >= 2) {
+                        bool ok = false;
+                        const qint64 kb = parts.at(1).toLongLong(&ok);
+                        if (ok && kb > 0)
+                            return kb <= (17LL * 1024 * 1024); // <= 16 GiB class
+                    }
+                }
+            }
+        }
+        return true;
+    }();
+    return low;
+}
 
 int snapColumns(int columns)
 {
@@ -256,14 +281,15 @@ QString buildRebateLeft(const cf::ExifInfo& exif)
 }
 
 // High-contrast Tri-X / Moriyama-style monochrome rendition, computed in the
-// worker from the already DCT-scaled RGB32 colour image. Purely visual.
+// worker from the already DCT-scaled RGB888 colour image. Returns a compact
+// 1-byte-per-pixel Format_Grayscale8 image (4x smaller than RGB32).
 QImage makeMonoImage(const QImage& src)
 {
     const int w = src.width();
     const int h = src.height();
     if (w <= 0 || h <= 0)
         return QImage();
-    QImage out(w, h, QImage::Format_RGB32);
+    QImage out(w, h, QImage::Format_Grayscale8);
     if (out.isNull())
         return QImage();
 
@@ -279,18 +305,16 @@ QImage makeMonoImage(const QImage& src)
     }
 
     for (int y = 0; y < h; ++y) {
-        const QRgb* srow = reinterpret_cast<const QRgb*>(src.constScanLine(y));
-        QRgb* drow = reinterpret_cast<QRgb*>(out.scanLine(y));
-        for (int x = 0; x < w; ++x) {
-            const QRgb p = srow[x];
-            const int luma = (54 * qRed(p) + 183 * qGreen(p) + 19 * qBlue(p)) >> 8;
+        const uchar* srow = src.constScanLine(y);
+        uchar* drow = out.scanLine(y);
+        for (int x = 0; x < w; ++x, srow += 3) {
+            const int luma = (54 * srow[0] + 183 * srow[1] + 19 * srow[2]) >> 8;
             const int idx = std::clamp((luma * (kLutSize - 1) + 127) / 255, 0, kLutSize - 1);
             const float t = idx / static_cast<float>(kLutSize - 1);
             const float midWeight = 4.0f * t * (1.0f - t);
             const float amp = 7.0f + 12.0f * midWeight;
             const float n = grainNoise(x / 2, y / 2);
-            const int v = std::clamp(static_cast<int>(std::lround(lut[idx] + n * amp)), 0, 255);
-            drow[x] = qRgb(v, v, v);
+            drow[x] = static_cast<uchar>(std::clamp(static_cast<int>(std::lround(lut[idx] + n * amp)), 0, 255));
         }
     }
     return out;
@@ -338,8 +362,8 @@ struct PreviewResult {
 struct ContactSheetImpl {
     struct ThumbEntry {
         QString key;
-        QPixmap color;
-        QPixmap bw;
+        QImage color;
+        QImage bw;
         bool failed = false;
         QString error;
         QString camera;
@@ -356,7 +380,7 @@ struct ContactSheetImpl {
 
     struct PreviewEntry {
         QString key;
-        QPixmap pixmap;
+        QImage image;
         bool failed = false;
         QString error;
         QString camera;
@@ -454,6 +478,21 @@ struct ContactSheetImpl {
     QString previewFadeKey;
     QTimer* previewFadeTimer = nullptr;
 
+    // Adaptive cache budgets by installed RAM (keep 16 GiB laptops lean).
+    int maxCacheKb = kMaxCacheKb;
+    int maxCacheEntries = kMaxCacheEntries;
+    int maxScaledKb = kMaxScaledKb;
+    int maxScaledEntries = kMaxScaledEntries;
+    int maxPreviewCacheKb = kMaxPreviewCacheKb;
+    int maxPreviewCacheEntries = kMaxPreviewEntries;
+
+    // Cached dimmed sheet backdrop while Hold Space overlay is active, so
+    // fade/navigation frames never repaint the contact sheet rows underneath.
+    QPixmap previewBackdrop;
+    bool previewBackdropDirty = false;
+    QRect lastPreviewImageRect;
+    QPointer<QWidget> watchedWindow;
+
     QPoint lastMousePos;
     bool mouseInside = false;
 
@@ -472,9 +511,24 @@ struct ContactSheetImpl {
         , previewPickFont(makeMonoFont(11, QFont::Bold))
     {
         rightRebateWidth = rightRebateFont.metrics.horizontalAdvance(rightRebate);
+        if (lowRamSystem()) {
+            maxCacheKb = 64 * 1024;
+            maxCacheEntries = 260;
+            maxScaledKb = 12 * 1024;
+            maxScaledEntries = 180;
+            maxPreviewCacheKb = 32 * 1024;
+            maxPreviewCacheEntries = 3;
+        } else {
+            maxCacheKb = 128 * 1024;
+            maxCacheEntries = 450;
+            maxScaledKb = 24 * 1024;
+            maxScaledEntries = 300;
+            maxPreviewCacheKb = 48 * 1024;
+            maxPreviewCacheEntries = 4;
+        }
         pool = new QThreadPool(q);
-        pool->setMaxThreadCount(3);
-        pool->setExpiryTimeout(30000);
+        pool->setMaxThreadCount(std::clamp(QThread::idealThreadCount() / 2, 2, 6));
+        pool->setExpiryTimeout(15000);
         rowToVisible.fill(-1, 0);
 
         previewFadeTimer = new QTimer(q);
@@ -490,7 +544,13 @@ struct ContactSheetImpl {
                 previewFadeKey.clear();
                 previewFadeTimer->stop();
             }
-            q->viewport()->update();
+            const QRect dirty = lastPreviewImageRect.isEmpty()
+                                    ? q->viewport()->rect()
+                                    : lastPreviewImageRect.intersected(q->viewport()->rect());
+            if (!dirty.isEmpty())
+                q->viewport()->update(dirty);
+            else
+                q->viewport()->update();
         });
     }
 
@@ -508,6 +568,8 @@ struct ContactSheetImpl {
         previewRequested.clear();
         pending.clear();
         requestedKeys.clear();
+        previewBackdrop = QPixmap();
+        previewBackdropDirty = false;
         if (pool) {
             pool->clear();
             pool->waitForDone();
@@ -728,7 +790,7 @@ struct ContactSheetImpl {
         cache.insert(entry->key, entry);
         cacheCostKb += entry->costKb;
 
-        while (!lruOrder.empty() && (cacheCostKb > kMaxCacheKb || cache.size() > kMaxCacheEntries)) {
+        while (!lruOrder.empty() && (cacheCostKb > maxCacheKb || cache.size() > maxCacheEntries)) {
             const QString backKey = lruOrder.back();
             auto it = cache.find(backKey);
             if (it != cache.end()) {
@@ -747,10 +809,10 @@ struct ContactSheetImpl {
         }
         auto entry = std::make_shared<ThumbEntry>();
         entry->key = key;
-        entry->color = QPixmap::fromImage(res.colorImage);
-        entry->bw = QPixmap::fromImage(res.bwImage);
+        entry->color = res.colorImage;
+        entry->bw = res.bwImage;
         if (entry->color.isNull() || entry->bw.isNull()) {
-            storeFailure(key, QStringLiteral("Pixmap conversion failed"));
+            storeFailure(key, QStringLiteral("Image conversion failed"));
             return;
         }
         entry->failed = false;
@@ -762,8 +824,8 @@ struct ContactSheetImpl {
         entry->fullWidth = res.fullWidth;
         entry->fullHeight = res.fullHeight;
         entry->orientation = res.orientation;
-        const qint64 bytes = static_cast<qint64>(entry->color.width()) * entry->color.height() * 4
-                             + static_cast<qint64>(entry->bw.width()) * entry->bw.height() * 4;
+        const qint64 bytes = static_cast<qint64>(entry->color.sizeInBytes())
+                             + static_cast<qint64>(entry->bw.sizeInBytes());
         entry->costKb = static_cast<int>(bytes / 1024) + 1;
         insertEntry(entry);
     }
@@ -779,7 +841,7 @@ struct ContactSheetImpl {
         insertEntry(entry);
     }
 
-    QPixmap scaledPixmap(const QString& key, const QPixmap& src, const QSize& target,
+    QPixmap scaledPixmap(const QString& key, const QImage& src, const QSize& target,
                          ContactSheetWidget::SheetMode mode)
     {
         if (src.isNull() || target.isEmpty())
@@ -795,7 +857,11 @@ struct ContactSheetImpl {
         const qreal dpr = src.devicePixelRatio() > 0.0 ? src.devicePixelRatio() : 1.0;
         const QSize physical(std::max(1, static_cast<int>(std::lround(target.width() * dpr))),
                              std::max(1, static_cast<int>(std::lround(target.height() * dpr))));
-        QPixmap scaled = src.scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        QImage scaledImg = src.scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (scaledImg.isNull())
+            return {};
+        scaledImg.setDevicePixelRatio(dpr);
+        QPixmap scaled = QPixmap::fromImage(scaledImg);
         if (scaled.isNull())
             return {};
         scaled.setDevicePixelRatio(dpr);
@@ -806,7 +872,7 @@ struct ContactSheetImpl {
         entry.lruIt = scaledLru.begin();
         scaledCostKb += entry.costKb;
         scaledCache.insert(cacheKey, entry);
-        while (!scaledLru.empty() && (scaledCostKb > kMaxScaledKb || scaledCache.size() > kMaxScaledEntries)) {
+        while (!scaledLru.empty() && (scaledCostKb > maxScaledKb || scaledCache.size() > maxScaledEntries)) {
             const QString backKey = scaledLru.back();
             auto old = scaledCache.find(backKey);
             if (old != scaledCache.end()) {
@@ -823,6 +889,26 @@ struct ContactSheetImpl {
     QString previewCacheKey(const QString& thumbKey, ContactSheetWidget::SheetMode mode) const
     {
         return thumbKey + QLatin1Char('|') + (mode == ContactSheetWidget::SheetMode::BlackWhite ? QLatin1Char('b') : QLatin1Char('c'));
+    }
+
+    void clearPreviewCache()
+    {
+        previewCache.clear();
+        previewLru.clear();
+        previewCostKb = 0;
+        QStringList toRemove;
+        for (auto it = scaledCache.constBegin(); it != scaledCache.constEnd(); ++it) {
+            if (it.key().startsWith(QStringLiteral("pv|")))
+                toRemove.append(it.key());
+        }
+        for (const QString& key : toRemove) {
+            auto it = scaledCache.find(key);
+            if (it != scaledCache.end()) {
+                scaledCostKb -= it.value().costKb;
+                scaledLru.erase(it.value().lruIt);
+                scaledCache.erase(it);
+            }
+        }
     }
 
     PreviewEntry* lookupPreview(const QString& cacheKey)
@@ -917,29 +1003,22 @@ struct ContactSheetImpl {
         auto entry = std::make_shared<PreviewEntry>();
         entry->key = cacheKey;
         if (res.ok && !res.image.isNull()) {
-            entry->pixmap = QPixmap::fromImage(res.image);
-            if (entry->pixmap.isNull()) {
-                entry->failed = true;
-                entry->error = QStringLiteral("Preview conversion failed");
-            } else {
-                entry->camera = res.camera;
-                entry->iso = res.iso;
-                entry->aperture = res.aperture;
-                entry->exposure = res.exposure;
-                entry->fullWidth = res.fullWidth;
-                entry->fullHeight = res.fullHeight;
-                entry->costKb = static_cast<int>((static_cast<qint64>(entry->pixmap.width())
-                                                  * entry->pixmap.height() * 4) / 1024) + 1;
-            }
+            entry->image = std::move(res.image);
+            entry->camera = res.camera;
+            entry->iso = res.iso;
+            entry->aperture = res.aperture;
+            entry->exposure = res.exposure;
+            entry->fullWidth = res.fullWidth;
+            entry->fullHeight = res.fullHeight;
+            entry->costKb = static_cast<int>(entry->image.sizeInBytes() / 1024) + 1;
         } else {
             entry->failed = true;
             entry->error = res.error.isEmpty() ? QStringLiteral("Preview failed") : res.error;
         }
         if (entry->costKb <= 0)
             entry->costKb = 1;
-        // Convert before eviction so the entry never holds null metadata.
         if (entry->failed)
-            entry->pixmap = QPixmap();
+            entry->image = QImage();
         insertPreviewEntry(entry);
 
         if (previewActive) {
@@ -948,7 +1027,7 @@ struct ContactSheetImpl {
                                      : QString();
             if (!want.isEmpty() && cacheKey == want) {
                 const PreviewEntry* pe = lookupPreview(want);
-                if (pe && !pe->failed && !pe->pixmap.isNull()
+                if (pe && !pe->failed && !pe->image.isNull()
                     && previewSharpAlpha >= 0.999 && previewFadeKey != want) {
                     previewSharpAlpha = 0.0;
                     previewFadeKey = want;
@@ -968,6 +1047,8 @@ struct ContactSheetImpl {
         previewActive = true;
         previewSharpAlpha = 1.0;
         previewFadeKey.clear();
+        previewBackdropDirty = true;
+        lastPreviewImageRect = QRect();
         if (previewFadeTimer)
             previewFadeTimer->stop();
         QToolTip::hideText();
@@ -982,12 +1063,16 @@ struct ContactSheetImpl {
         previewActive = false;
         previewSharpAlpha = 1.0;
         previewFadeKey.clear();
+        previewBackdrop = QPixmap();
+        previewBackdropDirty = false;
+        lastPreviewImageRect = QRect();
         if (previewFadeTimer)
             previewFadeTimer->stop();
         for (auto it = previewTokens.begin(); it != previewTokens.end(); ++it)
             it.value()->cancelled.store(true, std::memory_order_relaxed);
         previewTokens.clear();
         previewRequested.clear();
+        clearPreviewCache();
         q->viewport()->update();
     }
 
@@ -1005,6 +1090,7 @@ struct ContactSheetImpl {
         ensureRowVisible(row);
         previewSharpAlpha = 1.0;
         previewFadeKey.clear();
+        previewBackdropDirty = true;
         if (previewFadeTimer)
             previewFadeTimer->stop();
         q->viewport()->update();
@@ -1015,8 +1101,27 @@ struct ContactSheetImpl {
 
     // ----- thumbnail scheduler -------------------------------------------
 
+    bool isDecodingAllowed() const
+    {
+        if (!q->isVisible())
+            return false;
+        const QWidget* win = q->window();
+        if (win && (win->isMinimized() || !win->isActiveWindow()))
+            return false;
+        return true;
+    }
+
+    void pauseDecoding()
+    {
+        pending.clear();
+        for (auto it = activeTokens.begin(); it != activeTokens.end(); ++it)
+            it.value()->cancelled.store(true, std::memory_order_relaxed);
+    }
+
     void pump()
     {
+        if (!isDecodingAllowed())
+            return;
         QList<Request> desired;
         QSet<QString> desiredKeys;
 
@@ -1103,9 +1208,18 @@ struct ContactSheetImpl {
             stored = true;
         }
         if (stored) {
-            if (hoverRow >= 0 && hoverRow < items.size() && keys.at(hoverRow) == key)
+            if (hoverRow >= 0 && hoverRow < items.size() && keys.at(hoverRow) == key) {
                 updateTooltip();
-            q->viewport()->update();
+                q->viewport()->update(hoverDirtyRect());
+            }
+            if (previewActive && currentRow >= 0 && currentRow < items.size() && keys.at(currentRow) == key) {
+                q->viewport()->update();
+            } else {
+                for (int i = 0; i < items.size(); ++i) {
+                    if (keys.at(i) == key)
+                        updateRow(i);
+                }
+            }
         }
         pump();
     }
@@ -1170,6 +1284,13 @@ struct ContactSheetImpl {
         return QRect(0, top, q->viewport()->width(), stripH);
     }
 
+    void updateRow(int origRow) const
+    {
+        const QRect r = rowVisualRect(origRow);
+        if (!r.isEmpty())
+            q->viewport()->update(r.intersected(q->viewport()->rect()));
+    }
+
     void updateHover(int row)
     {
         if (row == hoverRow)
@@ -1209,6 +1330,8 @@ struct ContactSheetImpl {
         }
         if (currentRow >= 0 && isRowVisible(currentRow) && !rowIntersectsViewport(currentRow))
             ensureRowVisible(currentRow);
+        if (previewActive)
+            previewBackdropDirty = true;
         pump();
         q->viewport()->update();
     }
@@ -1251,8 +1374,12 @@ struct ContactSheetImpl {
     {
         if (row < 0 || row == currentRow)
             return false;
+        const int old = currentRow;
         currentRow = row;
-        q->viewport()->update();
+        updateRow(old);
+        updateRow(row);
+        if (old < 0 || !isRowVisible(old) || !isRowVisible(row))
+            q->viewport()->update();
         emit q->currentRowChanged(row);
         return true;
     }
@@ -1367,6 +1494,40 @@ struct ContactSheetImpl {
 
     // ----- painting -------------------------------------------------------
 
+    void buildPreviewBackdrop()
+    {
+        previewBackdropDirty = false;
+        const QSize vpSize = q->viewport()->size();
+        if (vpSize.isEmpty()) {
+            previewBackdrop = QPixmap();
+            return;
+        }
+        const qreal dpr = q->devicePixelRatioF() > 0.0 ? q->devicePixelRatioF() : 1.0;
+        QPixmap pm(QSize(static_cast<int>(std::lround(vpSize.width() * dpr)),
+                         static_cast<int>(std::lround(vpSize.height() * dpr))));
+        if (pm.isNull()) {
+            previewBackdrop = QPixmap();
+            return;
+        }
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::black);
+        QPainter bp(&pm);
+        bp.setRenderHint(QPainter::Antialiasing, true);
+        bp.setRenderHint(QPainter::TextAntialiasing, true);
+        bp.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        const int sy = scrollY();
+        const int rows = rowCount();
+        if (rows > 0 && !visibleRows.isEmpty()) {
+            const int firstRow = std::max(0, std::min(rows - 1, (sy - kPadTop) / rowPitch - 1));
+            const int lastRow = std::min(rows - 1, std::max(0, (sy + vpSize.height() - kPadTop) / rowPitch + 1));
+            for (int r = firstRow; r <= lastRow; ++r)
+                paintRow(bp, r, sy);
+        }
+        bp.fillRect(QRect(QPoint(0, 0), vpSize), QColor(0x00, 0x00, 0x00, 240)); // 94% opaque black
+        bp.end();
+        previewBackdrop = std::move(pm);
+    }
+
     void paint()
     {
         QPainter p(q->viewport());
@@ -1381,17 +1542,24 @@ struct ContactSheetImpl {
             return;
         }
 
+        if (previewActive) {
+            if (previewBackdrop.isNull() || previewBackdropDirty
+                || previewBackdrop.deviceIndependentSize().toSize() != vpRect.size())
+                buildPreviewBackdrop();
+            if (!previewBackdrop.isNull())
+                p.drawPixmap(QPoint(0, 0), previewBackdrop);
+            else
+                p.fillRect(vpRect, QColor(0x00, 0x00, 0x00, 240));
+            paintPreview(p);
+            return;
+        }
+
         const int sy = scrollY();
         const int rows = rowCount();
         const int firstRow = std::max(0, std::min(rows - 1, (sy - kPadTop) / rowPitch - 1));
         const int lastRow = std::min(rows - 1, std::max(0, (sy + vpRect.height() - kPadTop) / rowPitch + 1));
         for (int r = firstRow; r <= lastRow; ++r)
             paintRow(p, r, sy);
-
-        if (previewActive) {
-            paintPreview(p);
-            return;
-        }
         if (hoverRow >= 0 && hoverRow < items.size())
             paintStatus(p);
     }
@@ -1475,14 +1643,18 @@ struct ContactSheetImpl {
                 iw = std::min(iw, gate.width());
                 ih = std::min(ih, gate.height());
                 imgRect = QRect(gate.x() + (gate.width() - iw) / 2, gate.y() + (gate.height() - ih) / 2, iw, ih);
-                const QPixmap& px = sheetMode == ContactSheetWidget::SheetMode::BlackWhite ? entry->bw : entry->color;
-                if (!px.isNull()) {
+                const QImage& img = sheetMode == ContactSheetWidget::SheetMode::BlackWhite ? entry->bw : entry->color;
+                if (!img.isNull()) {
                     const QSize preSize = (turns % 2 == 1) ? QSize(imgRect.height(), imgRect.width()) : imgRect.size();
-                    const QPixmap scaled = scaledPixmap(keys.at(orig), px, preSize, sheetMode);
-                    QPixmap drawPm = scaled;
-                    if (drawPm.isNull())
-                        drawPm = px.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                    drawRotatedPixmap(p, imgRect, drawPm, turns);
+                    const QPixmap scaled = scaledPixmap(keys.at(orig), img, preSize, sheetMode);
+                    if (!scaled.isNull()) {
+                        drawRotatedPixmap(p, imgRect, scaled, turns);
+                    } else {
+                        const QImage fallbackImg = img.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                        const QPixmap fallback = QPixmap::fromImage(fallbackImg);
+                        if (!fallback.isNull())
+                            drawRotatedPixmap(p, imgRect, fallback, turns);
+                    }
                 }
                 drawImageFrame(p, imgRect);
             }
@@ -1718,7 +1890,7 @@ struct ContactSheetImpl {
     void paintPreview(QPainter& p)
     {
         const QRect vpRect = q->viewport()->rect();
-        p.fillRect(vpRect, QColor(0x00, 0x00, 0x00, 240)); // 94% opaque black
+        lastPreviewImageRect = QRect();
         if (currentRow < 0 || currentRow >= items.size())
             return;
 
@@ -1770,16 +1942,16 @@ struct ContactSheetImpl {
                           std::max(1, vpRect.width() - 2 * sideMargin),
                           std::max(1, vpRect.height() - topMargin - barH - 20));
 
-        const QPixmap* source = nullptr;
+        const QImage* source = nullptr;
         bool fromSharp = false;
-        const QPixmap* thumbPix = nullptr;
+        const QImage* thumbPix = nullptr;
         if (thumb && !thumb->failed) {
-            const QPixmap& t = sheetMode == ContactSheetWidget::SheetMode::BlackWhite ? thumb->bw : thumb->color;
+            const QImage& t = sheetMode == ContactSheetWidget::SheetMode::BlackWhite ? thumb->bw : thumb->color;
             if (!t.isNull())
                 thumbPix = &t;
         }
-        if (pe && !pe->failed && !pe->pixmap.isNull()) {
-            source = &pe->pixmap;
+        if (pe && !pe->failed && !pe->image.isNull()) {
+            source = &pe->image;
             fromSharp = true;
         } else if (thumbPix) {
             source = thumbPix;
@@ -1797,10 +1969,12 @@ struct ContactSheetImpl {
             ih = std::min(ih, avail.height());
             imgRect = QRect(avail.x() + (avail.width() - iw) / 2, avail.y() + (avail.height() - ih) / 2, iw, ih);
             const QSize preSize = (turns % 2 == 1) ? QSize(imgRect.height(), imgRect.width()) : imgRect.size();
-            auto scaledOrFallback = [&](const QString& key, const QPixmap& src) {
+            auto scaledOrFallback = [&](const QString& key, const QImage& src) {
                 QPixmap pm = scaledPixmap(key, src, preSize, sheetMode);
-                if (pm.isNull())
-                    pm = src.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                if (pm.isNull()) {
+                    const QImage fallbackImg = src.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                    pm = QPixmap::fromImage(fallbackImg);
+                }
                 return pm;
             };
 
@@ -1841,6 +2015,9 @@ struct ContactSheetImpl {
             p.setFont(previewHintFont.font);
             drawTextCenterVC(p, imgRect, previewHintFont.metrics, QColor(0xC0, 0xC0, 0xC0), msg);
         }
+
+        if (imgRect.isValid())
+            lastPreviewImageRect = imgRect.adjusted(-14, -14, 14, 14);
 
         if (picked && imgRect.isValid())
             drawWaxRing(p, imgRect, item.path.isEmpty() ? item.fileName : item.path);
@@ -1942,14 +2119,14 @@ public:
                 res.exposure = exif.exposure;
                 res.rebateLeft = buildRebateLeft(exif);
 
-                const QImage color32 = img.format() == QImage::Format_RGB32
-                                           ? img
-                                           : img.convertToFormat(QImage::Format_RGB32);
-                QImage bw = makeMonoImage(color32);
-                if (color32.isNull() || bw.isNull()) {
+                const QImage color = img.format() == QImage::Format_RGB888
+                                         ? img
+                                         : img.convertToFormat(QImage::Format_RGB888);
+                QImage bw = makeMonoImage(color);
+                if (color.isNull() || bw.isNull()) {
                     res.error = QStringLiteral("Image conversion failed");
                 } else {
-                    res.colorImage = color32;
+                    res.colorImage = color;
                     res.bwImage = bw;
                     res.ok = true;
                 }
@@ -2030,11 +2207,11 @@ public:
                 res.aperture = exif.aperture;
                 res.exposure = exif.exposure;
 
-                const QImage color32 = img.format() == QImage::Format_RGB32
-                                           ? img
-                                           : img.convertToFormat(QImage::Format_RGB32);
-                QImage out = m_mode == ContactSheetWidget::SheetMode::BlackWhite ? makeMonoImage(color32) : color32;
-                if (color32.isNull() || out.isNull()) {
+                const QImage color = img.format() == QImage::Format_RGB888
+                                         ? img
+                                         : img.convertToFormat(QImage::Format_RGB888);
+                QImage out = m_mode == ContactSheetWidget::SheetMode::BlackWhite ? makeMonoImage(color) : color;
+                if (color.isNull() || out.isNull()) {
                     res.error = QStringLiteral("Image conversion failed");
                 } else {
                     res.image = out;
@@ -2136,6 +2313,20 @@ ContactSheetWidget::~ContactSheetWidget()
 
 bool ContactSheetWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (d && d->watchedWindow && watched == d->watchedWindow) {
+        switch (event->type()) {
+        case QEvent::WindowActivate:
+        case QEvent::Show:
+        case QEvent::WindowStateChange:
+            d->pump();
+            break;
+        case QEvent::WindowDeactivate:
+            d->pauseDecoding();
+            break;
+        default:
+            break;
+        }
+    }
     if (watched == viewport() && d) {
         switch (event->type()) {
         case QEvent::Paint:
@@ -2332,10 +2523,14 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
     event->accept();
     const int orig = d->visibleRows.at(target);
     if (orig != d->currentRow) {
+        const int oldRow = d->currentRow;
         d->currentRow = orig;
         d->ensureRowVisible(orig);
         d->pump();
-        viewport()->update();
+        d->updateRow(oldRow);
+        d->updateRow(orig);
+        if (oldRow < 0 || !d->isRowVisible(oldRow))
+            viewport()->update();
         emit currentRowChanged(orig);
     }
 }
@@ -2368,9 +2563,26 @@ void ContactSheetWidget::focusOutEvent(QFocusEvent* event)
 
 void ContactSheetWidget::hideEvent(QHideEvent* event)
 {
-    if (d)
+    if (d) {
         d->stopPreview();
+        d->pauseDecoding();
+    }
     QAbstractScrollArea::hideEvent(event);
+}
+
+void ContactSheetWidget::showEvent(QShowEvent* event)
+{
+    if (d) {
+        QWidget* win = window();
+        if (win && d->watchedWindow != win) {
+            if (d->watchedWindow)
+                d->watchedWindow->removeEventFilter(this);
+            d->watchedWindow = win;
+            win->installEventFilter(this);
+        }
+        d->pump();
+    }
+    QAbstractScrollArea::showEvent(event);
 }
 
 void ContactSheetWidget::startPreview()
@@ -2411,9 +2623,7 @@ void ContactSheetWidget::setItems(const QList<ContactSheetItem>& items, int curr
     d->previewTokens.clear();
     d->previewRequested.clear();
     d->previewInFlight = 0;
-    d->previewCache.clear();
-    d->previewLru.clear();
-    d->previewCostKb = 0;
+    d->clearPreviewCache();
     ++d->generation;
     for (auto it = d->activeTokens.begin(); it != d->activeTokens.end(); ++it)
         it.value()->cancelled.store(true, std::memory_order_relaxed);
@@ -2498,19 +2708,36 @@ void ContactSheetWidget::setCurrentRow(int row, bool scrollToIt)
     int r = row;
     if (r < 0 || r >= d->items.size() || !d->isRowVisible(r))
         r = -1;
+    const int old = d->currentRow;
     d->currentRow = r;
     if (r >= 0 && scrollToIt)
         d->centerOnRow(r);
     d->pump();
-    viewport()->update();
+    d->updateRow(old);
+    d->updateRow(r);
+    if (old != r && (old < 0 || !d->isRowVisible(old)) && (r < 0 || !d->isRowVisible(r)))
+        viewport()->update();
+    else if (old == r)
+        viewport()->update();
 }
 
 void ContactSheetWidget::setPicks(const QSet<QString>& picks)
 {
     if (!d)
         return;
+    if (d->filterMode == FilterMode::Picks) {
+        d->picks = picks;
+        d->refreshVisibility(false);
+        return;
+    }
+    for (int i = 0; i < d->items.size(); ++i) {
+        const QString& path = d->items.at(i).path;
+        if (d->picks.contains(path) != picks.contains(path))
+            d->updateRow(i);
+    }
     d->picks = picks;
-    d->refreshVisibility(false);
+    if (d->previewActive)
+        viewport()->update();
 }
 
 QSet<QString> ContactSheetWidget::picks() const
@@ -2528,7 +2755,13 @@ bool ContactSheetWidget::togglePickAt(int row)
         d->picks.insert(path);
     else
         d->picks.remove(path);
-    d->refreshVisibility(false);
+    if (d->filterMode == FilterMode::All) {
+        d->updateRow(row);
+        if (d->previewActive)
+            viewport()->update();
+    } else {
+        d->refreshVisibility(false);
+    }
     emit pickToggled(path, picked);
     return picked;
 }
@@ -2589,6 +2822,7 @@ void ContactSheetWidget::setSheetMode(SheetMode mode)
     if (d->previewActive) {
         d->previewSharpAlpha = 1.0;
         d->previewFadeKey.clear();
+        d->previewBackdropDirty = true;
         if (d->previewFadeTimer)
             d->previewFadeTimer->stop();
         d->schedulePreview();
@@ -2640,6 +2874,8 @@ void ContactSheetWidget::setRotations(const QHash<QString, int>& rotations)
         if (turns != 0)
             d->rotations.insert(QFileInfo(it.key()).absoluteFilePath(), turns);
     }
+    if (d->previewActive)
+        d->previewBackdropDirty = true;
     viewport()->update();
 }
 

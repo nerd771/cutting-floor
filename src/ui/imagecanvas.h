@@ -3,6 +3,7 @@
 
 #include <QColor>
 #include <QImage>
+#include <QPixmap>
 #include <QRectF>
 #include <QWidget>
 
@@ -77,6 +78,10 @@ private:
     void drawThirds(QPainter& p, const QRectF& r, int alpha) const;
 
     QImage m_image;
+    mutable QPixmap m_scaledBackdrop;
+    mutable qint64 m_scaledBackdropKey = 0;
+    mutable QSize m_scaledBackdropSize;
+    mutable bool m_scaledBackdropValid = false;
     QString m_placeholder = QStringLiteral("No photo");
 
     bool m_fitMode = true;

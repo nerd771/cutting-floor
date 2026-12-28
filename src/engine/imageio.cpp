@@ -172,256 +172,309 @@ void jpegWarningsAreErrors(j_common_ptr cinfo, int msg_level)
         jpegErrorExit(cinfo);
 }
 
-bool looksLikeJpeg(const QString& path, bool* openFailed = nullptr)
+// Parse the Orientation tag (0x0112) out of a TIFF structure. `tiff` points at
+// the TIFF header (after the "Exif\0\0" prefix). Returns 0 when not found.
+int parseTiffOrientation(const uchar* tiff, int size)
 {
-    if (openFailed)
-        *openFailed = false;
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
-        if (openFailed)
-            *openFailed = true;
-        return false;
+    if (!tiff || size < 8)
+        return 0;
+    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+    const bool big = tiff[0] == 'M' && tiff[1] == 'M';
+    if (!little && !big)
+        return 0;
+    const auto u16 = [&](int off) -> int {
+        if (off < 0 || off + 2 > size)
+            return -1;
+        return little ? (int(tiff[off]) | (int(tiff[off + 1]) << 8))
+                      : ((int(tiff[off]) << 8) | int(tiff[off + 1]));
+    };
+    const auto u32 = [&](int off) -> quint32 {
+        if (off < 0 || off + 4 > size)
+            return 0xFFFFFFFFu;
+        if (little)
+            return quint32(tiff[off]) | (quint32(tiff[off + 1]) << 8)
+                | (quint32(tiff[off + 2]) << 16) | (quint32(tiff[off + 3]) << 24);
+        return (quint32(tiff[off]) << 24) | (quint32(tiff[off + 1]) << 16)
+            | (quint32(tiff[off + 2]) << 8) | quint32(tiff[off + 3]);
+    };
+    if (u16(2) != 42)
+        return 0;
+    const quint32 ifdOff = u32(4);
+    if (ifdOff == 0xFFFFFFFFu || ifdOff > static_cast<quint32>(size) - 2u)
+        return 0;
+    const int count = u16(static_cast<int>(ifdOff));
+    if (count <= 0)
+        return 0;
+    int pos = static_cast<int>(ifdOff) + 2;
+    for (int i = 0; i < count; ++i, pos += 12) {
+        if (pos + 12 > size)
+            break;
+        if (u16(pos) != 0x0112)
+            continue;
+        const int type = u16(pos + 2);
+        const quint32 cnt = u32(pos + 4);
+        if (type == 3 && cnt >= 1) {
+            const int v = u16(pos + 8);
+            if (v >= 1 && v <= 8)
+                return v;
+        }
+        return 0;
     }
-    const QByteArray head = f.read(3);
-    return head.size() == 3 && static_cast<unsigned char>(head[0]) == 0xFF
-        && static_cast<unsigned char>(head[1]) == 0xD8
-        && static_cast<unsigned char>(head[2]) == 0xFF;
+    return 0;
 }
 
-bool probeJpeg(const QString& path, int& width, int& height, QString& error)
+int orientationFromSavedMarkers(const jpeg_decompress_struct& cinfo)
 {
-    const QByteArray native = QFile::encodeName(path);
-    FILE* fp = std::fopen(native.constData(), "rb");
-    if (!fp) {
-        error = QStringLiteral("Cannot open file: %1").arg(path);
-        return false;
+    for (jpeg_saved_marker_ptr m = cinfo.marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 1 || m->data_length < 14)
+            continue;
+        if (std::memcmp(m->data, "Exif\0\0", 6) != 0)
+            continue;
+        const int ori = parseTiffOrientation(m->data + 6, static_cast<int>(m->data_length) - 6);
+        if (ori >= 1 && ori <= 8)
+            return ori;
     }
-
-    jpeg_decompress_struct cinfo{};
-    JpegErrorMgr jerr{};
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-    jerr.pub.output_message = jpegSilentOutput;
-    jerr.pub.emit_message = jpegWarningsAreErrors;
-    jerr.message[0] = '\0';
-
-    if (setjmp(jerr.jump)) {
-        error = QString::fromLocal8Bit(jerr.message[0] ? jerr.message : "Invalid JPEG data");
-        jpeg_destroy_decompress(&cinfo);
-        std::fclose(fp);
-        return false;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
-    jpeg_read_header(&cinfo, TRUE);
-    width = static_cast<int>(cinfo.image_width);
-    height = static_cast<int>(cinfo.image_height);
-    jpeg_abort_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
-    std::fclose(fp);
-    if (width <= 0 || height <= 0) {
-        error = QStringLiteral("Invalid JPEG dimensions");
-        return false;
-    }
-    return true;
+    return 1;
 }
 
 struct RawJpeg {
-    QImage image; // RGB888, not yet EXIF oriented
+    QImage image; // RGB888, not yet EXIF oriented, already at target size
     QString error;
     int fullWidth = 0;
     int fullHeight = 0;
+    int orientation = 1;
+    bool notJpeg = false;   // file opened, but it does not start with SOI
+    bool openFailed = false;
 };
 
-// Decode one JPEG at the requested DCT scale (scaleNum/scaleDenom).
-RawJpeg decodeJpegAtScale(const QString& path, unsigned scaleNum, unsigned scaleDenom)
+// Decode a JPEG in a single open/header-parse pass. Chooses a DCT scale for
+// proxies (maxDim > 0), then post-scales to the exact target dimensions.
+// EXIF orientation is taken from the APP1 marker already saved by libjpeg, so
+// thumbnail/proxy decoding never needs a second file open or Exiv2.
+RawJpeg decodeJpegScaledRaw(const QString& path, int maxDim)
 {
     RawJpeg out;
     const QByteArray native = QFile::encodeName(path);
     FILE* fp = std::fopen(native.constData(), "rb");
     if (!fp) {
-        out.error = QStringLiteral("Cannot open file: %1").arg(path);
+        out.openFailed = true;
+        out.error = errno == ENOENT
+            ? QStringLiteral("File not found: %1").arg(path)
+            : QStringLiteral("Cannot open file: %1").arg(path);
         return out;
     }
 
-    jpeg_decompress_struct cinfo{};
-    JpegErrorMgr jerr{};
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-    jerr.pub.output_message = jpegSilentOutput;
-    jerr.pub.emit_message = jpegWarningsAreErrors;
-    jerr.message[0] = '\0';
+    unsigned char head[3] = {0, 0, 0};
+    const size_t got = std::fread(head, 1, sizeof(head), fp);
+    if (got != 3 || head[0] != 0xFF || head[1] != 0xD8 || head[2] != 0xFF) {
+        std::fclose(fp);
+        out.notJpeg = true;
+        return out;
+    }
+    std::rewind(fp);
 
     // These live across longjmp, so keep them volatile / trivially clean-up-able.
     QImage* volatile pending = nullptr;
     unsigned char* volatile cmykRow = nullptr;
+    volatile int haveDims = 0;
+    volatile int targetW = 0;
+    volatile int targetH = 0;
+    volatile int attemptScale = 8;
+    volatile int parsedOrientation = 1;
 
-    if (setjmp(jerr.jump)) {
-        out.error = QString::fromLocal8Bit(jerr.message[0] ? jerr.message : "Invalid or corrupt JPEG data");
-        out.fullWidth = 0; // do not leave longjmp-clobbered values behind
-        out.fullHeight = 0;
-        jpeg_destroy_decompress(&cinfo);
-        delete pending;
-        std::free(cmykRow);
-        std::fclose(fp);
-        return out;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
-    jpeg_read_header(&cinfo, TRUE);
-    out.fullWidth = static_cast<int>(cinfo.image_width);
-    out.fullHeight = static_cast<int>(cinfo.image_height);
-
-    const bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
-    cinfo.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
-    cinfo.scale_num = scaleNum;
-    cinfo.scale_denom = scaleDenom;
-    jpeg_start_decompress(&cinfo);
-
-    const int dw = static_cast<int>(cinfo.output_width);
-    const int dh = static_cast<int>(cinfo.output_height);
-    const int comps = cinfo.output_components;
-    if (dw <= 0 || dh <= 0 || (comps != 3 && !(cmyk && comps == 4))) {
-        jpeg_abort_decompress(&cinfo);
-        jpeg_destroy_decompress(&cinfo);
-        std::fclose(fp);
-        out.error = QStringLiteral("Unsupported JPEG colour format");
-        return out;
-    }
-
-    pending = new (std::nothrow) QImage(dw, dh, QImage::Format_RGB888);
-    if (!pending || pending->isNull()) {
-        jpeg_abort_decompress(&cinfo);
-        jpeg_destroy_decompress(&cinfo);
-        delete pending;
-        std::fclose(fp);
-        out.error = QStringLiteral("Out of memory decoding JPEG");
-        return out;
-    }
-
-    if (!cmyk) {
-        while (cinfo.output_scanline < cinfo.output_height) {
-            JSAMPROW row = pending->scanLine(static_cast<int>(cinfo.output_scanline));
-            jpeg_read_scanlines(&cinfo, &row, 1);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            std::clearerr(fp);
+            if (std::fseek(fp, 0, SEEK_SET) != 0)
+                break;
         }
-    } else {
-        cmykRow = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(dw) * 4));
-        if (!cmykRow) {
+        jpeg_decompress_struct cinfo{};
+        JpegErrorMgr jerr{};
+        cinfo.err = jpeg_std_error(&jerr.pub);
+        jerr.pub.error_exit = jpegErrorExit;
+        jerr.pub.output_message = jpegSilentOutput;
+        jerr.pub.emit_message = jpegWarningsAreErrors;
+        jerr.message[0] = '\0';
+
+        if (setjmp(jerr.jump)) {
+            const QString err = QString::fromLocal8Bit(jerr.message[0] ? jerr.message : "Invalid or corrupt JPEG data");
+            jpeg_destroy_decompress(&cinfo);
+            delete pending;
+            pending = nullptr;
+            std::free(cmykRow);
+            cmykRow = nullptr;
+            if (!haveDims) {
+                std::fclose(fp);
+                out.error = err;
+                out.fullWidth = 0;
+                out.fullHeight = 0;
+                return out;
+            }
+            out.error = err;
+            if (attemptScale >= 8)
+                break;
+            attemptScale = static_cast<int>(attemptScale) + 1;
+            continue;
+        }
+
+        jpeg_create_decompress(&cinfo);
+        jpeg_stdio_src(&cinfo, fp);
+        jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
+        jpeg_read_header(&cinfo, TRUE);
+        const int w = static_cast<int>(cinfo.image_width);
+        const int h = static_cast<int>(cinfo.image_height);
+        if (w <= 0 || h <= 0) {
+            jpeg_abort_decompress(&cinfo);
+            jpeg_destroy_decompress(&cinfo);
+            std::fclose(fp);
+            out.error = QStringLiteral("Invalid JPEG dimensions");
+            return out;
+        }
+        parsedOrientation = orientationFromSavedMarkers(cinfo);
+
+        if (!haveDims) {
+            int tw = w;
+            int th = h;
+            int first = 8; // scaleNum/8
+            if (maxDim > 0) {
+                const int longSide = std::max(w, h);
+                if (longSide > maxDim) {
+                    const double s = static_cast<double>(maxDim) / static_cast<double>(longSide);
+                    tw = std::clamp(static_cast<int>(std::lround(w * s)), 1, w);
+                    th = std::clamp(static_cast<int>(std::lround(h * s)), 1, h);
+                    if (w >= h)
+                        tw = std::min(tw, maxDim);
+                    else
+                        th = std::min(th, maxDim);
+                    first = 8;
+                    for (int cand = 1; cand <= 8; ++cand) {
+                        const int dw = (w * cand + 7) / 8;
+                        const int dh = (h * cand + 7) / 8;
+                        if (dw >= tw && dh >= th) {
+                            first = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            targetW = tw;
+            targetH = th;
+            attemptScale = first;
+            haveDims = 1;
+        }
+
+        const bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
+        cinfo.out_color_space = cmyk ? JCS_CMYK : JCS_RGB;
+        cinfo.scale_num = static_cast<unsigned>(attemptScale);
+        cinfo.scale_denom = 8u;
+        jpeg_start_decompress(&cinfo);
+
+        const int dw = static_cast<int>(cinfo.output_width);
+        const int dh = static_cast<int>(cinfo.output_height);
+        const int comps = cinfo.output_components;
+        if (dw <= 0 || dh <= 0 || (comps != 3 && !(cmyk && comps == 4))) {
+            jpeg_abort_decompress(&cinfo);
+            jpeg_destroy_decompress(&cinfo);
+            std::fclose(fp);
+            out.error = QStringLiteral("Unsupported JPEG colour format");
+            return out;
+        }
+
+        pending = new (std::nothrow) QImage(dw, dh, QImage::Format_RGB888);
+        if (!pending || pending->isNull()) {
             jpeg_abort_decompress(&cinfo);
             jpeg_destroy_decompress(&cinfo);
             delete pending;
+            pending = nullptr;
             std::fclose(fp);
             out.error = QStringLiteral("Out of memory decoding JPEG");
             return out;
         }
-        const bool adobe = cinfo.saw_Adobe_marker != 0;
-        while (cinfo.output_scanline < cinfo.output_height) {
-            const int y = static_cast<int>(cinfo.output_scanline);
-            JSAMPROW row = cmykRow;
-            jpeg_read_scanlines(&cinfo, &row, 1);
-            const unsigned char* s = cmykRow;
-            unsigned char* d = pending->scanLine(y);
-            if (adobe) {
-                // Adobe CMYK/YCCK stores inverted values: 255 = no ink.
-                for (int x = 0; x < dw; ++x, s += 4, d += 3) {
-                    const unsigned k = s[3];
-                    d[0] = static_cast<unsigned char>((static_cast<unsigned>(s[0]) * k + 127u) / 255u);
-                    d[1] = static_cast<unsigned char>((static_cast<unsigned>(s[1]) * k + 127u) / 255u);
-                    d[2] = static_cast<unsigned char>((static_cast<unsigned>(s[2]) * k + 127u) / 255u);
-                }
-            } else {
-                // Plain CMYK: 0 = no ink, 255 = full ink.
-                for (int x = 0; x < dw; ++x, s += 4, d += 3) {
-                    const unsigned ik = 255u - s[3];
-                    d[0] = static_cast<unsigned char>(((255u - s[0]) * ik + 127u) / 255u);
-                    d[1] = static_cast<unsigned char>(((255u - s[1]) * ik + 127u) / 255u);
-                    d[2] = static_cast<unsigned char>(((255u - s[2]) * ik + 127u) / 255u);
+
+        if (!cmyk) {
+            while (cinfo.output_scanline < cinfo.output_height) {
+                JSAMPROW row = pending->scanLine(static_cast<int>(cinfo.output_scanline));
+                jpeg_read_scanlines(&cinfo, &row, 1);
+            }
+        } else {
+            cmykRow = static_cast<unsigned char*>(std::malloc(static_cast<size_t>(dw) * 4));
+            if (!cmykRow) {
+                jpeg_abort_decompress(&cinfo);
+                jpeg_destroy_decompress(&cinfo);
+                delete pending;
+                pending = nullptr;
+                std::fclose(fp);
+                out.error = QStringLiteral("Out of memory decoding JPEG");
+                return out;
+            }
+            const bool adobe = cinfo.saw_Adobe_marker != 0;
+            while (cinfo.output_scanline < cinfo.output_height) {
+                const int y = static_cast<int>(cinfo.output_scanline);
+                JSAMPROW row = cmykRow;
+                jpeg_read_scanlines(&cinfo, &row, 1);
+                const unsigned char* s = cmykRow;
+                unsigned char* d = pending->scanLine(y);
+                if (adobe) {
+                    // Adobe CMYK/YCCK stores inverted values: 255 = no ink.
+                    for (int x = 0; x < dw; ++x, s += 4, d += 3) {
+                        const unsigned k = s[3];
+                        d[0] = static_cast<unsigned char>((static_cast<unsigned>(s[0]) * k + 127u) / 255u);
+                        d[1] = static_cast<unsigned char>((static_cast<unsigned>(s[1]) * k + 127u) / 255u);
+                        d[2] = static_cast<unsigned char>((static_cast<unsigned>(s[2]) * k + 127u) / 255u);
+                    }
+                } else {
+                    // Plain CMYK: 0 = no ink, 255 = full ink.
+                    for (int x = 0; x < dw; ++x, s += 4, d += 3) {
+                        const unsigned ik = 255u - s[3];
+                        d[0] = static_cast<unsigned char>(((255u - s[0]) * ik + 127u) / 255u);
+                        d[1] = static_cast<unsigned char>(((255u - s[1]) * ik + 127u) / 255u);
+                        d[2] = static_cast<unsigned char>(((255u - s[2]) * ik + 127u) / 255u);
+                    }
                 }
             }
         }
+
+        const int fullW = w;
+        const int fullH = h;
+        const int tw = targetW;
+        const int th = targetH;
+        const int ori = parsedOrientation;
+        const int scaleUsed = attemptScale;
+
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        std::fclose(fp);
+        out.image = std::move(*pending);
+        delete pending;
+        pending = nullptr;
+        std::free(cmykRow);
+        cmykRow = nullptr;
+
+        if (scaleUsed < 1 || scaleUsed > 8) {
+            out.error = QStringLiteral("Invalid JPEG scale");
+            out.image = QImage();
+            return out;
+        }
+        if (out.image.width() != tw || out.image.height() != th) {
+            QImage scaled = out.image.scaled(tw, th, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            if (!scaled.isNull())
+                out.image = std::move(scaled);
+        }
+        if (out.image.format() != QImage::Format_RGB888)
+            out.image = out.image.convertToFormat(QImage::Format_RGB888);
+        out.fullWidth = fullW;
+        out.fullHeight = fullH;
+        out.orientation = (ori >= 1 && ori <= 8) ? ori : 1;
+        out.error.clear();
+        return out;
     }
 
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
     std::fclose(fp);
-    out.image = std::move(*pending);
-    delete pending;
-    std::free(cmykRow);
+    if (out.error.isEmpty())
+        out.error = QStringLiteral("Failed to decode JPEG");
+    out.fullWidth = 0;
+    out.fullHeight = 0;
     return out;
-}
-
-// Decode a JPEG, choosing a DCT scale for proxies, then post-scale to the exact
-// target dimensions. maxDim <= 0 means full resolution.
-QImage decodeJpegScaled(const QString& path, int maxDim, int* fullW, int* fullH, QString* error)
-{
-    int w = 0, h = 0;
-    QString err;
-    if (!probeJpeg(path, w, h, err)) {
-        if (error)
-            *error = err;
-        return QImage();
-    }
-    if (fullW)
-        *fullW = w;
-    if (fullH)
-        *fullH = h;
-
-    int tw = w;
-    int th = h;
-    int firstScale = 8; // scaleNum/8
-    if (maxDim > 0) {
-        const int longSide = std::max(w, h);
-        if (longSide > maxDim) {
-            const double s = static_cast<double>(maxDim) / static_cast<double>(longSide);
-            tw = std::clamp(static_cast<int>(std::lround(w * s)), 1, w);
-            th = std::clamp(static_cast<int>(std::lround(h * s)), 1, h);
-            if (w >= h)
-                tw = std::min(tw, maxDim);
-            else
-                th = std::min(th, maxDim);
-            firstScale = 8;
-            for (int cand = 1; cand <= 8; ++cand) {
-                const int dw = (w * cand + 7) / 8;
-                const int dh = (h * cand + 7) / 8;
-                if (dw >= tw && dh >= th) {
-                    firstScale = cand;
-                    break;
-                }
-            }
-        }
-    }
-
-    QImage img;
-    QString lastError;
-    int attempts = 0;
-    for (int cand = firstScale; cand <= 8 && attempts < 2; ++cand) {
-        ++attempts;
-        RawJpeg raw = decodeJpegAtScale(path, static_cast<unsigned>(cand), 8u);
-        if (raw.error.isEmpty() && !raw.image.isNull()) {
-            img = std::move(raw.image);
-            break;
-        }
-        lastError = raw.error.isEmpty() ? QStringLiteral("Failed to decode JPEG") : raw.error;
-        if (raw.fullWidth <= 0)
-            break; // header failure: other scales will fail too
-    }
-    if (img.isNull()) {
-        if (error)
-            *error = lastError;
-        return QImage();
-    }
-    if (img.width() != tw || img.height() != th) {
-        QImage scaled = img.scaled(tw, th, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        if (!scaled.isNull())
-            img = scaled;
-    }
-    if (img.format() != QImage::Format_RGB888)
-        img = img.convertToFormat(QImage::Format_RGB888);
-    if (error)
-        error->clear();
-    return img;
 }
 
 // Physically apply EXIF orientation (1..8) to an RGB888 image.
@@ -749,6 +802,25 @@ bool encodeWebpToMemory(const QImage& image, int quality, qint64& bytes, QString
 // Public API
 // ---------------------------------------------------------------------------
 
+quint64 physicalMemoryBytes()
+{
+    QFile file(QStringLiteral("/proc/meminfo"));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return 0;
+    while (!file.atEnd()) {
+        const QByteArray line = file.readLine(256);
+        if (!line.startsWith("MemTotal:"))
+            continue;
+        const QList<QByteArray> parts = line.simplified().split(' ');
+        if (parts.size() < 2)
+            return 0;
+        bool ok = false;
+        const quint64 kb = parts.at(1).toULongLong(&ok);
+        return ok ? kb * 1024ULL : 0;
+    }
+    return 0;
+}
+
 QImage decodeScaled(const QString& path, int maxDim, QString* error)
 {
     QString localError;
@@ -759,30 +831,14 @@ QImage decodeScaled(const QString& path, int maxDim, QString* error)
         *err = QStringLiteral("Empty image path");
         return QImage();
     }
-    const QFileInfo fi(path);
-    if (!fi.exists() || !fi.isFile()) {
-        *err = QStringLiteral("File not found: %1").arg(path);
-        return QImage();
-    }
 
-    bool openFailed = false;
-    const bool jpeg = looksLikeJpeg(path, &openFailed);
-    if (openFailed) {
-        *err = QStringLiteral("Cannot open file: %1").arg(path);
-        return QImage();
-    }
-
-    if (jpeg) {
-        QString decodeError;
-        QImage raw = decodeJpegScaled(path, maxDim, nullptr, nullptr, &decodeError);
-        if (raw.isNull()) {
-            *err = decodeError.isEmpty() ? QStringLiteral("Failed to decode JPEG") : decodeError;
+    RawJpeg raw = decodeJpegScaledRaw(path, maxDim);
+    if (!raw.notJpeg) {
+        if (raw.image.isNull()) {
+            *err = raw.error.isEmpty() ? QStringLiteral("Failed to decode JPEG") : raw.error;
             return QImage();
         }
-        // Orientation is only queried once the JPEG itself decoded cleanly, so
-        // corrupt files fail fast without invoking Exiv2.
-        const int ori = readOrientation(path);
-        QImage oriented = orientImage(raw, ori);
+        QImage oriented = orientImage(raw.image, raw.orientation);
         if (oriented.isNull()) {
             *err = QStringLiteral("Failed to orient decoded image");
             return QImage();
@@ -805,30 +861,17 @@ QImage decodeFull(const QString& path, QString* error, int* orientationOut)
         *err = QStringLiteral("Empty image path");
         return QImage();
     }
-    const QFileInfo fi(path);
-    if (!fi.exists() || !fi.isFile()) {
-        *err = QStringLiteral("File not found: %1").arg(path);
-        return QImage();
-    }
 
-    bool openFailed = false;
-    const bool jpeg = looksLikeJpeg(path, &openFailed);
-    if (openFailed) {
-        *err = QStringLiteral("Cannot open file: %1").arg(path);
-        return QImage();
-    }
-
-    if (jpeg) {
-        QString decodeError;
-        QImage raw = decodeJpegScaled(path, 0, nullptr, nullptr, &decodeError);
-        if (raw.isNull()) {
-            *err = decodeError.isEmpty() ? QStringLiteral("Failed to decode JPEG") : decodeError;
+    RawJpeg raw = decodeJpegScaledRaw(path, 0);
+    if (!raw.notJpeg) {
+        if (raw.image.isNull()) {
+            *err = raw.error.isEmpty() ? QStringLiteral("Failed to decode JPEG") : raw.error;
             return QImage();
         }
-        const int ori = readOrientation(path);
+        const int ori = raw.orientation;
         if (orientationOut)
             *orientationOut = ori;
-        QImage oriented = orientImage(raw, ori);
+        QImage oriented = orientImage(raw.image, ori);
         if (oriented.isNull()) {
             *err = QStringLiteral("Failed to orient decoded image");
             return QImage();
@@ -851,46 +894,32 @@ LoadedFrame loadProxy(const QString& path, int maxDim)
         frame.error = QStringLiteral("Empty image path");
         return frame;
     }
-    const QFileInfo fi(path);
-    if (!fi.exists() || !fi.isFile()) {
-        frame.error = QStringLiteral("File not found: %1").arg(path);
-        return frame;
-    }
-    if (!fi.isReadable()) {
-        frame.error = QStringLiteral("File is not readable: %1").arg(path);
-        return frame;
-    }
 
-    bool openFailed = false;
-    const bool jpeg = looksLikeJpeg(path, &openFailed);
-    if (openFailed) {
-        frame.error = QStringLiteral("Cannot open file: %1").arg(path);
-        return frame;
-    }
-
-    if (jpeg) {
-        int fullW = 0, fullH = 0;
-        QString decodeError;
-        QImage raw = decodeJpegScaled(path, maxDim, &fullW, &fullH, &decodeError);
-        if (raw.isNull()) {
-            frame.error = decodeError.isEmpty() ? QStringLiteral("Failed to decode JPEG") : decodeError;
+    RawJpeg raw = decodeJpegScaledRaw(path, maxDim);
+    if (!raw.notJpeg) {
+        if (raw.image.isNull()) {
+            frame.error = raw.error.isEmpty() ? QStringLiteral("Failed to decode JPEG") : raw.error;
             return frame;
         }
         int ori = 1;
         frame.exif = readExif(path, &ori);
-        frame.orientation = (ori >= 1 && ori <= 8) ? ori : 1;
-        frame.proxy = orientImage(raw, frame.orientation);
+        if (ori < 1 || ori > 8)
+            ori = 1;
+        if (ori == 1 && raw.orientation > 1 && raw.orientation <= 8)
+            ori = raw.orientation;
+        frame.orientation = ori;
+        frame.proxy = orientImage(raw.image, frame.orientation);
         if (frame.proxy.isNull()) {
             frame.error = QStringLiteral("Failed to orient decoded image");
             return frame;
         }
         // originalWidth/Height are the full, already EXIF-oriented dimensions.
         if (frame.orientation >= 5) {
-            frame.originalWidth = fullH;
-            frame.originalHeight = fullW;
+            frame.originalWidth = raw.fullHeight;
+            frame.originalHeight = raw.fullWidth;
         } else {
-            frame.originalWidth = fullW;
-            frame.originalHeight = fullH;
+            frame.originalWidth = raw.fullWidth;
+            frame.originalHeight = raw.fullHeight;
         }
     } else {
         int ori = 1;

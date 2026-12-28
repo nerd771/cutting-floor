@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QList>
 #include <QPoint>
+#include <QPointer>
 #include <QPixmap>
 #include <QSet>
 #include <QString>
@@ -18,6 +19,7 @@ class QImage;
 class QListView;
 class QSlider;
 class QThreadPool;
+class QWidget;
 
 // Thin horizontal filmstrip (96px) for the bottom of the main window.
 //
@@ -100,6 +102,8 @@ private:
     QListView* m_view = nullptr;
     QSlider* m_scrollSlider = nullptr;
     QThreadPool* m_pool = nullptr;
+    QPointer<QWidget> m_watchedWindow;
+    int m_cacheLimitKb = 64 * 1024;
     QCache<QString, QPixmap> m_cache;
     QHash<QString, QPixmap> m_overrides; // edited previews by absolute path
     QSet<QString> m_failed;

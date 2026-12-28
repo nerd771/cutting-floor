@@ -18,6 +18,7 @@ class QEvent;
 class QFocusEvent;
 class QHideEvent;
 class QKeyEvent;
+class QShowEvent;
 class QObject;
 struct ContactSheetImpl;
 
@@ -98,6 +99,7 @@ private:
     void keyReleaseEvent(QKeyEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
     void hideEvent(QHideEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
     std::unique_ptr<ContactSheetImpl> d;
 };

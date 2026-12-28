@@ -6,9 +6,29 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
+
+// Runtime function multi-versioning: the default clone is generic x86-64
+// (SSE2 baseline) so the same RPM runs without AVX/AVX2; the x86-64-v3 clone
+// uses AVX2/FMA/BMI2 on CPUs that advertise them. No global -mavx* flags.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define CF_HOT_SIMD __attribute__((target_clones("default", "arch=x86-64-v3")))
+#else
+#define CF_HOT_SIMD
+#endif
+
+// Keep the Moriyama linear-luma sum and grain interpolation bit-exact with a
+// scalar mul+add evaluation order across both clones (no FMA contraction).
+#if defined(__GNUC__) && !defined(__clang__)
+#define CF_NO_FMA __attribute__((optimize("fp-contract=off")))
+#else
+#define CF_NO_FMA
+#endif
+
+#define CF_FORCE_INLINE static inline __attribute__((always_inline))
 
 namespace cf {
 namespace ImagePipeline {
@@ -29,6 +49,38 @@ inline uchar clampByteFromDouble(double v)
     if (v >= 255.0)
         return 255;
     return static_cast<uchar>(std::lround(v));
+}
+
+// Same rounding/clamping as the per-pixel lambdas in the colour paths, but in
+// a form the vectoriser can lower to packed convert/blend instructions.
+CF_FORCE_INLINE uchar byteFromFloat(float v)
+{
+    const int i = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
+    return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
+}
+
+CF_FORCE_INLINE float clampFloat(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// Write RGB888 with one 32-bit store; the trailing byte overlaps the next
+// pixel (or the row padding) and is overwritten by the following store. Callers
+// reserve the final pixel of each row for a plain 3-byte tail write.
+CF_FORCE_INLINE void storeRgb3(uchar* d, uchar r, uchar g, uchar b)
+{
+    const quint32 v = static_cast<quint32>(r)
+                    | (static_cast<quint32>(g) << 8)
+                    | (static_cast<quint32>(b) << 16);
+    std::memcpy(d, &v, 4);
+}
+
+CF_FORCE_INLINE void storeGrayRgb(uchar* d, uchar v)
+{
+    const quint32 p = static_cast<quint32>(v)
+                    | (static_cast<quint32>(v) << 8)
+                    | (static_cast<quint32>(v) << 16);
+    std::memcpy(d, &p, 4);
 }
 
 inline QImage toRgb888(const QImage& img)
@@ -239,7 +291,7 @@ inline void wbGains(const EditParams& p, double& wbR, double& wbG, double& wbB)
     wbB = (1.0 - 0.32 * t) * (1.0 + 0.10 * u);
 }
 
-inline float latticeNoise(int x, int y)
+CF_FORCE_INLINE float latticeNoise(int x, int y)
 {
     quint32 h = static_cast<quint32>(x) * 0x9E3779B1u + static_cast<quint32>(y) * 0x85EBCA77u;
     h ^= h >> 16;
@@ -285,149 +337,292 @@ bool solveWhiteBalance(double R, double G, double B, int& tempOut, int& tintOut)
 
 // Chroma-only denoise: convert to YCbCr, box-blur Cb/Cr (separable, luma is
 // never touched/mixed), blend with the original chroma according to strength.
+// The image is streamed row-wise through small ring line buffers: horizontal
+// blur runs once per source row, vertical sums are maintained incrementally,
+// and reconstruction reads the original chroma from the ring. All arithmetic
+// stays in integer/float (no double, no lround, no per-pixel allocation).
+struct ChromaScratch {
+    uchar* origCb;
+    uchar* origCr;
+    uchar* hbCb;
+    uchar* hbCr;
+    uchar* blurCb;
+    uchar* blurCr;
+    float* yRing;
+    quint16* sumsCb;
+    quint16* sumsCr;
+};
+
+CF_FORCE_INLINE void chromaConvertRow(const uchar* __restrict s, int w,
+                                      uchar* __restrict cb, uchar* __restrict cr,
+                                      float* __restrict yOut)
+{
+    for (int x = 0; x < w; ++x, s += 3) {
+        const float R = static_cast<float>(s[0]);
+        const float G = static_cast<float>(s[1]);
+        const float B = static_cast<float>(s[2]);
+        cb[x] = byteFromFloat(-0.168736f * R - 0.331264f * G + 0.5f * B + 128.0f);
+        cr[x] = byteFromFloat(0.5f * R - 0.418688f * G - 0.081312f * B + 128.0f);
+        yOut[x] = 0.299f * R + 0.587f * G + 0.114f * B;
+    }
+}
+
+// Exact (sum + 3) / 7 for the 7-tap box sum range 0..1785: 9363 is
+// ceil(65536 / 7) and the approximation error stays below 0.02 for x <= 1788.
+CF_FORCE_INLINE uchar div7Rounded(unsigned sum)
+{
+    return static_cast<uchar>(((sum + 3u) * 9363u) >> 16);
+}
+
+// Exact equivalent of the original radius-3 sliding box filter on one row:
+// window = clamped [x-3, x+3], rounded with (sum + count/2) / count.
+CF_FORCE_INLINE void boxBlurRow3(const uchar* __restrict in, uchar* __restrict out, int w)
+{
+    if (w <= 0)
+        return;
+    if (w < 7) {
+        int sum = 0;
+        int count = 0;
+        const int last = std::min(3, w - 1);
+        for (int k = 0; k <= last; ++k) {
+            sum += in[k];
+            ++count;
+        }
+        for (int x = 0; x < w; ++x) {
+            out[x] = static_cast<uchar>((sum + count / 2) / count);
+            const int rem = x - 3;
+            if (rem >= 0) {
+                sum -= in[rem];
+                --count;
+            }
+            const int add = x + 4;
+            if (add < w) {
+                sum += in[add];
+                ++count;
+            }
+        }
+        return;
+    }
+    out[0] = static_cast<uchar>((in[0] + in[1] + in[2] + in[3] + 2) / 4);
+    out[1] = static_cast<uchar>((in[0] + in[1] + in[2] + in[3] + in[4] + 2) / 5);
+    out[2] = static_cast<uchar>((in[0] + in[1] + in[2] + in[3] + in[4] + in[5] + 3) / 6);
+    for (int x = 3; x <= w - 4; ++x) {
+        const int sum = in[x - 3] + in[x - 2] + in[x - 1] + in[x]
+                      + in[x + 1] + in[x + 2] + in[x + 3];
+        out[x] = div7Rounded(static_cast<unsigned>(sum));
+    }
+    out[w - 3] = static_cast<uchar>((in[w - 6] + in[w - 5] + in[w - 4] + in[w - 3]
+                                     + in[w - 2] + in[w - 1] + 3) / 6);
+    out[w - 2] = static_cast<uchar>((in[w - 5] + in[w - 4] + in[w - 3] + in[w - 2]
+                                     + in[w - 1] + 2) / 5);
+    out[w - 1] = static_cast<uchar>((in[w - 4] + in[w - 3] + in[w - 2] + in[w - 1] + 2) / 4);
+}
+
+CF_FORCE_INLINE void chromaPrepareRow(const uchar* __restrict srcRow, int w,
+                                      uchar* __restrict ocb, uchar* __restrict ocr,
+                                      uchar* __restrict hbc, uchar* __restrict hbr,
+                                      float* __restrict yOut)
+{
+    chromaConvertRow(srcRow, w, ocb, ocr, yOut);
+    boxBlurRow3(ocb, hbc, w);
+    boxBlurRow3(ocr, hbr, w);
+}
+
+CF_FORCE_INLINE void sumsAddRow(quint16* __restrict sums, const uchar* __restrict row, int w)
+{
+    for (int x = 0; x < w; ++x)
+        sums[x] = static_cast<quint16>(sums[x] + row[x]);
+}
+
+CF_FORCE_INLINE void sumsSubRow(quint16* __restrict sums, const uchar* __restrict row, int w)
+{
+    for (int x = 0; x < w; ++x)
+        sums[x] = static_cast<quint16>(sums[x] - row[x]);
+}
+
+CF_HOT_SIMD
+void renderChromaDenoise(const uchar* __restrict src, uchar* __restrict dst,
+                         int w, int h, qsizetype srcStride, qsizetype dstStride,
+                         float keep, float take, const ChromaScratch& sc)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const size_t wSize = static_cast<size_t>(w);
+    const int preloadLast = std::min(h - 1, 3);
+    for (int r = 0; r <= preloadLast; ++r) {
+        const size_t ringOff = static_cast<size_t>(r & 7) * wSize;
+        uchar* ocb = sc.origCb + ringOff;
+        uchar* ocr = sc.origCr + ringOff;
+        uchar* hbc = sc.hbCb + ringOff;
+        uchar* hbr = sc.hbCr + ringOff;
+        const uchar* row = src + static_cast<qsizetype>(r) * srcStride;
+        float* yrow = sc.yRing + static_cast<size_t>(r & 7) * wSize;
+        chromaPrepareRow(row, w, ocb, ocr, hbc, hbr, yrow);
+        sumsAddRow(sc.sumsCb, hbc, w);
+        sumsAddRow(sc.sumsCr, hbr, w);
+    }
+
+    for (int y = 0; y < h; ++y) {
+        const int y0 = y > 3 ? y - 3 : 0;
+        const int y1 = y + 3 < h ? y + 3 : h - 1;
+        const int count = y1 - y0 + 1;
+        uchar* __restrict blurCb = sc.blurCb;
+        uchar* __restrict blurCr = sc.blurCr;
+        const quint16* __restrict sumsCb = sc.sumsCb;
+        const quint16* __restrict sumsCr = sc.sumsCr;
+        if (count == 7) {
+            for (int x = 0; x < w; ++x) {
+                blurCb[x] = div7Rounded(static_cast<unsigned>(sumsCb[x]));
+                blurCr[x] = div7Rounded(static_cast<unsigned>(sumsCr[x]));
+            }
+        } else {
+            const unsigned half = static_cast<unsigned>(count / 2);
+            const unsigned divisor = static_cast<unsigned>(count);
+            for (int x = 0; x < w; ++x) {
+                blurCb[x] = static_cast<uchar>((static_cast<unsigned>(sumsCb[x]) + half) / divisor);
+                blurCr[x] = static_cast<uchar>((static_cast<unsigned>(sumsCr[x]) + half) / divisor);
+            }
+        }
+
+        const size_t ringOff = static_cast<size_t>(y & 7) * wSize;
+        const uchar* __restrict ocb = sc.origCb + ringOff;
+        const uchar* __restrict ocr = sc.origCr + ringOff;
+        const float* __restrict yrow = sc.yRing + ringOff;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
+        for (int x = 0; x < w; ++x, d += 3) {
+            const float cbOrig = static_cast<float>(ocb[x]) - 128.0f;
+            const float crOrig = static_cast<float>(ocr[x]) - 128.0f;
+            const float cbValue = keep * cbOrig + take * (static_cast<float>(blurCb[x]) - 128.0f);
+            const float crValue = keep * crOrig + take * (static_cast<float>(blurCr[x]) - 128.0f);
+            const float Y = yrow[x];
+            d[0] = byteFromFloat(Y + 1.402f * crValue);
+            d[1] = byteFromFloat(Y - 0.344136f * cbValue - 0.714136f * crValue);
+            d[2] = byteFromFloat(Y + 1.772f * cbValue);
+        }
+
+        const int rem = y - 3;
+        if (rem >= 0) {
+            const size_t remOff = static_cast<size_t>(rem & 7) * wSize;
+            sumsSubRow(sc.sumsCb, sc.hbCb + remOff, w);
+            sumsSubRow(sc.sumsCr, sc.hbCr + remOff, w);
+        }
+        const int add = y + 4;
+        if (add < h) {
+            const size_t addOff = static_cast<size_t>(add & 7) * wSize;
+            uchar* nocb = sc.origCb + addOff;
+            uchar* nocr = sc.origCr + addOff;
+            uchar* nhbc = sc.hbCb + addOff;
+            uchar* nhbr = sc.hbCr + addOff;
+            const uchar* addRow = src + static_cast<qsizetype>(add) * srcStride;
+            float* nyrow = sc.yRing + static_cast<size_t>(add & 7) * wSize;
+            chromaPrepareRow(addRow, w, nocb, nocr, nhbc, nhbr, nyrow);
+            sumsAddRow(sc.sumsCb, nhbc, w);
+            sumsAddRow(sc.sumsCr, nhbr, w);
+        }
+    }
+}
+
 QImage applyChromaDenoise(const QImage& src, int strength)
 {
     const int w = src.width();
     const int h = src.height();
     if (w <= 0 || h <= 0)
         return src;
-    const double amount = std::clamp(strength, 1, 100) / 100.0;
-    const int radius = 3;
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::vector<uchar> cb(total), cr(total), tmpCb(total), tmpCr(total), blurCb(total), blurCr(total);
-
-    for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
-        for (int x = 0; x < w; ++x, s += 3) {
-            const double R = s[0];
-            const double G = s[1];
-            const double B = s[2];
-            cb[row + static_cast<size_t>(x)] = clampByteFromDouble(-0.168736 * R - 0.331264 * G + 0.5 * B + 128.0);
-            cr[row + static_cast<size_t>(x)] = clampByteFromDouble(0.5 * R - 0.418688 * G - 0.081312 * B + 128.0);
-        }
-    }
-
-    auto boxBlurH = [&](const std::vector<uchar>& in, std::vector<uchar>& out) {
-        for (int y = 0; y < h; ++y) {
-            const uchar* srow = in.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-            uchar* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-            int sum = 0;
-            int count = 0;
-            const int last = std::min(radius, w - 1);
-            for (int k = 0; k <= last; ++k) {
-                sum += srow[k];
-                ++count;
-            }
-            for (int x = 0; x < w; ++x) {
-                drow[x] = static_cast<uchar>((sum + count / 2) / count);
-                const int rem = x - radius;
-                if (rem >= 0) {
-                    sum -= srow[rem];
-                    --count;
-                }
-                const int add = x + radius + 1;
-                if (add < w) {
-                    sum += srow[add];
-                    ++count;
-                }
-            }
-        }
-    };
-    auto boxBlurV = [&](const std::vector<uchar>& in, std::vector<uchar>& out) {
-        // Row-major sliding window across all columns at once: sums stay in
-        // L1 cache instead of walking a column with stride w.
-        std::vector<int> sums(static_cast<size_t>(w), 0);
-        std::vector<int> counts(static_cast<size_t>(w), 0);
-        const int last = std::min(radius, h - 1);
-        for (int k = 0; k <= last; ++k) {
-            const uchar* row = in.data() + static_cast<size_t>(k) * static_cast<size_t>(w);
-            for (int x = 0; x < w; ++x) {
-                sums[static_cast<size_t>(x)] += row[x];
-                ++counts[static_cast<size_t>(x)];
-            }
-        }
-        for (int y = 0; y < h; ++y) {
-            uchar* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
-            for (int x = 0; x < w; ++x)
-                drow[x] = static_cast<uchar>((sums[static_cast<size_t>(x)] + counts[static_cast<size_t>(x)] / 2)
-                                             / counts[static_cast<size_t>(x)]);
-            const int rem = y - radius;
-            if (rem >= 0) {
-                const uchar* rrow = in.data() + static_cast<size_t>(rem) * static_cast<size_t>(w);
-                for (int x = 0; x < w; ++x) {
-                    sums[static_cast<size_t>(x)] -= rrow[x];
-                    --counts[static_cast<size_t>(x)];
-                }
-            }
-            const int add = y + radius + 1;
-            if (add < h) {
-                const uchar* arow = in.data() + static_cast<size_t>(add) * static_cast<size_t>(w);
-                for (int x = 0; x < w; ++x) {
-                    sums[static_cast<size_t>(x)] += arow[x];
-                    ++counts[static_cast<size_t>(x)];
-                }
-            }
-        }
-    };
-
-    boxBlurH(cb, tmpCb);
-    boxBlurH(cr, tmpCr);
-    boxBlurV(tmpCb, blurCb);
-    boxBlurV(tmpCr, blurCr);
+    const float take = static_cast<float>(std::clamp(strength, 1, 100) / 100.0);
+    const float keep = 1.0f - take;
+    const size_t wSize = static_cast<size_t>(w);
+    std::vector<uchar> origCb(wSize * 8), origCr(wSize * 8);
+    std::vector<uchar> hbCb(wSize * 8), hbCr(wSize * 8);
+    std::vector<uchar> blurCb(wSize), blurCr(wSize);
+    std::vector<float> yRing(wSize * 8);
+    std::vector<quint16> sumsCb(wSize), sumsCr(wSize);
+    ChromaScratch sc{origCb.data(), origCr.data(), hbCb.data(), hbCr.data(),
+                     blurCb.data(), blurCr.data(), yRing.data(), sumsCb.data(), sumsCr.data()};
 
     QImage out(w, h, QImage::Format_RGB888);
     if (out.isNull())
         return src;
-    const float keep = 1.0f - static_cast<float>(amount);
-    const float take = static_cast<float>(amount);
-    auto toByte = [](float v) {
-        const int i = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
-        return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
-    };
-    for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        uchar* d = out.scanLine(y);
-        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
-        for (int x = 0; x < w; ++x, s += 3, d += 3) {
-            const size_t i = row + static_cast<size_t>(x);
-            const float cbOrig = static_cast<float>(cb[i]) - 128.0f;
-            const float crOrig = static_cast<float>(cr[i]) - 128.0f;
-            const float cbValue = keep * cbOrig + take * (static_cast<float>(blurCb[i]) - 128.0f);
-            const float crValue = keep * crOrig + take * (static_cast<float>(blurCr[i]) - 128.0f);
-            const float Y = 0.299f * s[0] + 0.587f * s[1] + 0.114f * s[2];
-            d[0] = toByte(Y + 1.402f * crValue);
-            d[1] = toByte(Y - 0.344136f * cbValue - 0.714136f * crValue);
-            d[2] = toByte(Y + 1.772f * cbValue);
-        }
-    }
+    renderChromaDenoise(src.constBits(), out.bits(), w, h,
+                        src.bytesPerLine(), out.bytesPerLine(), keep, take, sc);
     return out;
 }
 
 // Defringe: suppress only purple/violet and green chroma halos that sit on
 // high-contrast luminance boundaries; luma is preserved, flat colours untouched.
-QImage applyDefringe(const QImage& src, int strength)
-{
-    const int w = src.width();
-    const int h = src.height();
-    if (w <= 0 || h <= 0)
-        return src;
-    const double amount = std::clamp(strength, 1, 100) / 100.0;
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    std::vector<uchar> luma(total);
-    for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
-        for (int x = 0; x < w; ++x, s += 3)
-            luma[row + static_cast<size_t>(x)] = static_cast<uchar>((54 * s[0] + 183 * s[1] + 19 * s[2]) >> 8);
-    }
+// Row-streamed with small ring line buffers; the halo math is branchless so the
+// vectoriser can process packed RGB on AVX2 while flat pixels stay byte-exact.
+struct DefringeScratch {
+    uchar* luma;
+    uchar* hmin;
+    uchar* hmax;
+    uchar* range;
+};
 
-    QImage out(w, h, QImage::Format_RGB888);
-    if (out.isNull())
-        return src;
+CF_FORCE_INLINE void defringeBuildRow(const uchar* __restrict srcRow, int w,
+                                      uchar* __restrict luma,
+                                      uchar* __restrict hmin, uchar* __restrict hmax)
+{
+    for (int x = 0; x < w; ++x) {
+        const uchar* px = srcRow + x * 3;
+        luma[x] = static_cast<uchar>((54 * px[0] + 183 * px[1] + 19 * px[2]) >> 8);
+    }
+    if (w == 1) {
+        hmin[0] = luma[0];
+        hmax[0] = luma[0];
+        return;
+    }
+    hmin[0] = std::min(luma[0], luma[1]);
+    hmax[0] = std::max(luma[0], luma[1]);
+    for (int x = 1; x < w - 1; ++x) {
+        const uchar a = luma[x - 1];
+        const uchar b = luma[x];
+        const uchar c = luma[x + 1];
+        hmin[x] = std::min(a, std::min(b, c));
+        hmax[x] = std::max(a, std::max(b, c));
+    }
+    hmin[w - 1] = std::min(luma[w - 2], luma[w - 1]);
+    hmax[w - 1] = std::max(luma[w - 2], luma[w - 1]);
+}
+
+CF_HOT_SIMD
+void renderDefringe(const uchar* __restrict src, uchar* __restrict dst,
+                    int w, int h, qsizetype srcStride, qsizetype dstStride,
+                    float amount, const DefringeScratch& sc)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const size_t wSize = static_cast<size_t>(w);
+    uchar* __restrict luma = sc.luma;
+    uchar* __restrict hminBase = sc.hmin;
+    uchar* __restrict hmaxBase = sc.hmax;
+    uchar* __restrict range = sc.range;
+
+    defringeBuildRow(src, w, luma, hminBase, hmaxBase);
+    int nextToLoad = 1;
     for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        uchar* d = out.scanLine(y);
+        if (nextToLoad <= y + 1 && nextToLoad < h) {
+            const int r = nextToLoad++;
+            const size_t slotOff = static_cast<size_t>(r % 3) * wSize;
+            defringeBuildRow(src + static_cast<qsizetype>(r) * srcStride, w, luma,
+                             hminBase + slotOff, hmaxBase + slotOff);
+        }
+        const int topRow = (y > 0 ? y - 1 : 0) % 3;
+        const int midRow = y % 3;
+        const int botRow = (y + 1 < h ? y + 1 : y) % 3;
+        const uchar* __restrict hminTop = hminBase + static_cast<size_t>(topRow) * wSize;
+        const uchar* __restrict hminMid = hminBase + static_cast<size_t>(midRow) * wSize;
+        const uchar* __restrict hminBot = hminBase + static_cast<size_t>(botRow) * wSize;
+        const uchar* __restrict hmaxTop = hmaxBase + static_cast<size_t>(topRow) * wSize;
+        const uchar* __restrict hmaxMid = hmaxBase + static_cast<size_t>(midRow) * wSize;
+        const uchar* __restrict hmaxBot = hmaxBase + static_cast<size_t>(botRow) * wSize;
+        for (int x = 0; x < w; ++x) {
+            const uchar mn = std::min(hminTop[x], std::min(hminMid[x], hminBot[x]));
+            const uchar mx = std::max(hmaxTop[x], std::max(hmaxMid[x], hmaxBot[x]));
+            range[x] = static_cast<uchar>(mx - mn);
+        }
+
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
         for (int x = 0; x < w; ++x, s += 3, d += 3) {
             const int R = s[0];
             const int G = s[1];
@@ -435,49 +630,89 @@ QImage applyDefringe(const QImage& src, int strength)
             const int purple = std::min(R - G, B - G);
             const int green = G - std::max(R, B);
             const int cast = std::max(purple, green);
-            if (cast <= 4) {
-                d[0] = static_cast<uchar>(R);
-                d[1] = static_cast<uchar>(G);
-                d[2] = static_cast<uchar>(B);
-                continue;
-            }
-            int minY = 255;
-            int maxY = 0;
-            const int y0 = std::max(0, y - 1);
-            const int y1 = std::min(h - 1, y + 1);
-            const int x0 = std::max(0, x - 1);
-            const int x1 = std::min(w - 1, x + 1);
-            for (int yy = y0; yy <= y1; ++yy) {
-                const uchar* lrow = luma.data() + static_cast<size_t>(yy) * static_cast<size_t>(w);
-                for (int xx = x0; xx <= x1; ++xx) {
-                    const int v = lrow[xx];
-                    if (v < minY)
-                        minY = v;
-                    if (v > maxY)
-                        maxY = v;
-                }
-            }
-            const int range = maxY - minY;
-            if (range < 24) {
-                d[0] = static_cast<uchar>(R);
-                d[1] = static_cast<uchar>(G);
-                d[2] = static_cast<uchar>(B);
-                continue;
-            }
-            const double edge = std::clamp((range - 24) / 56.0, 0.0, 1.0);
-            const double castAmt = std::clamp((cast - 4) / 28.0, 0.0, 1.0);
-            const double desat = std::clamp(amount * edge * castAmt * 0.95, 0.0, 1.0);
-            const double Y = (54.0 * R + 183.0 * G + 19.0 * B) / 256.0;
-            d[0] = clampByteFromDouble(R + (Y - R) * desat);
-            d[1] = clampByteFromDouble(G + (Y - G) * desat);
-            d[2] = clampByteFromDouble(B + (Y - B) * desat);
+            const float castAmt = clampFloat((cast - 4) * (1.0f / 28.0f), 0.0f, 1.0f);
+            const float edge = clampFloat((range[x] - 24) * (1.0f / 56.0f), 0.0f, 1.0f);
+            const float desat = amount * edge * castAmt * 0.95f;
+            const float Y = (54.0f * R + 183.0f * G + 19.0f * B) * (1.0f / 256.0f);
+            d[0] = byteFromFloat(R + (Y - R) * desat);
+            d[1] = byteFromFloat(G + (Y - G) * desat);
+            d[2] = byteFromFloat(B + (Y - B) * desat);
         }
     }
+}
+
+QImage applyDefringe(const QImage& src, int strength)
+{
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const float amount = static_cast<float>(std::clamp(strength, 1, 100) / 100.0);
+    const size_t wSize = static_cast<size_t>(w);
+    std::vector<uchar> scratch(wSize * 8);
+    uchar* base = scratch.data();
+    DefringeScratch sc{base, base + wSize, base + wSize * 4, base + wSize * 7};
+
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    renderDefringe(src.constBits(), out.bits(), w, h,
+                   src.bytesPerLine(), out.bytesPerLine(), amount, sc);
     return out;
 }
 
 // Saturation, vibrance and the three compact colour-balance shifts for old
-// RGBE / CCD colour quirks (cyan, green, red axes).
+// RGBE / CCD colour quirks (cyan, green, red axes). Specialised loop variants
+// keep all branches out of the pixel stream so the v3 clone auto-vectorises
+// packed RGB888 directly.
+template <bool kCasts, bool kSat, bool kVibPos>
+CF_HOT_SIMD
+void renderColorGrade(const uchar* __restrict src, uchar* __restrict dst,
+                      int w, int h, qsizetype srcStride, qsizetype dstStride,
+                      float gainR, float gainG, float gainB,
+                      float satFactor, float vibParam)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const float fixedFactor = clampFloat(satFactor * (1.0f + vibParam), 0.0f, 2.5f);
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            float R = s[0];
+            float G = s[1];
+            float B = s[2];
+            if constexpr (kCasts) {
+                R *= gainR;
+                G *= gainG;
+                B *= gainB;
+                R = clampFloat(R, 0.0f, 255.0f);
+                G = clampFloat(G, 0.0f, 255.0f);
+                B = clampFloat(B, 0.0f, 255.0f);
+            }
+            if constexpr (kSat) {
+                const float luma = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+                float factor;
+                if constexpr (kVibPos) {
+                    const float mx = std::max(R, std::max(G, B));
+                    const float mn = std::min(R, std::min(G, B));
+                    const float chroma = (mx - mn) * (1.0f / 255.0f);
+                    const float vibAmt = vibParam * (1.0f - 0.70f * chroma);
+                    factor = clampFloat(satFactor * (1.0f + vibAmt), 0.0f, 2.5f);
+                } else {
+                    factor = fixedFactor;
+                }
+                R = luma + (R - luma) * factor;
+                G = luma + (G - luma) * factor;
+                B = luma + (B - luma) * factor;
+            }
+            d[0] = byteFromFloat(R);
+            d[1] = byteFromFloat(G);
+            d[2] = byteFromFloat(B);
+        }
+    }
+}
+
 QImage applyColorGrade(const QImage& src, const EditParams& p)
 {
     const int w = src.width();
@@ -495,104 +730,127 @@ QImage applyColorGrade(const QImage& src, const EditParams& p)
     const float gainB = (1.0f + 0.14f * c) * (1.0f - 0.05f * g) * (1.0f - 0.10f * r);
     const float satFactor = 1.0f + satParam * (satParam >= 0.0f ? 0.90f : 1.0f);
     const bool saturationOn = satParam != 0.0f || vibParam != 0.0f;
-    auto toByte = [](float v) {
-        const int i = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
-        return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
-    };
 
     QImage out(w, h, QImage::Format_RGB888);
     if (out.isNull())
         return src;
-    for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        uchar* d = out.scanLine(y);
-        for (int x = 0; x < w; ++x, s += 3, d += 3) {
-            float R = s[0];
-            float G = s[1];
-            float B = s[2];
-            if (casts) {
-                R *= gainR;
-                G *= gainG;
-                B *= gainB;
-                R = R < 0.0f ? 0.0f : (R > 255.0f ? 255.0f : R);
-                G = G < 0.0f ? 0.0f : (G > 255.0f ? 255.0f : G);
-                B = B < 0.0f ? 0.0f : (B > 255.0f ? 255.0f : B);
-            }
-            if (saturationOn) {
-                const float luma = 0.2126f * R + 0.7152f * G + 0.0722f * B;
-                const float mx = std::max(R, std::max(G, B));
-                const float mn = std::min(R, std::min(G, B));
-                const float chroma = (mx - mn) * (1.0f / 255.0f);
-                float vibAmt = vibParam;
-                if (vibAmt > 0.0f)
-                    vibAmt *= (1.0f - 0.70f * chroma);
-                float factor = satFactor * (1.0f + vibAmt);
-                factor = factor < 0.0f ? 0.0f : (factor > 2.5f ? 2.5f : factor);
-                R = luma + (R - luma) * factor;
-                G = luma + (G - luma) * factor;
-                B = luma + (B - luma) * factor;
-            }
-            d[0] = toByte(R);
-            d[1] = toByte(G);
-            d[2] = toByte(B);
+    const uchar* srcBits = src.constBits();
+    uchar* dstBits = out.bits();
+    const qsizetype srcStride = src.bytesPerLine();
+    const qsizetype dstStride = out.bytesPerLine();
+    if (saturationOn) {
+        if (casts) {
+            if (vibParam > 0.0f)
+                renderColorGrade<true, true, true>(srcBits, dstBits, w, h, srcStride, dstStride,
+                                                   gainR, gainG, gainB, satFactor, vibParam);
+            else
+                renderColorGrade<true, true, false>(srcBits, dstBits, w, h, srcStride, dstStride,
+                                                    gainR, gainG, gainB, satFactor, vibParam);
+        } else {
+            if (vibParam > 0.0f)
+                renderColorGrade<false, true, true>(srcBits, dstBits, w, h, srcStride, dstStride,
+                                                    gainR, gainG, gainB, satFactor, vibParam);
+            else
+                renderColorGrade<false, true, false>(srcBits, dstBits, w, h, srcStride, dstStride,
+                                                     gainR, gainG, gainB, satFactor, vibParam);
         }
+    } else if (casts) {
+        renderColorGrade<true, false, false>(srcBits, dstBits, w, h, srcStride, dstStride,
+                                             gainR, gainG, gainB, satFactor, vibParam);
+    } else {
+        return src;
     }
     return out;
 }
 
-QImage applyColorPath(const QImage& src, const EditParams& p)
+CF_HOT_SIMD
+void applyToneLutRows(const uchar* __restrict src, uchar* __restrict dst,
+                      int w, int h, qsizetype srcStride, qsizetype dstStride,
+                      const uchar* __restrict lutR,
+                      const uchar* __restrict lutG,
+                      const uchar* __restrict lutB)
 {
-    const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
-    const double contrast = std::clamp(p.contrast, -100, 100) / 100.0;
-
-    double wbR, wbG, wbB;
-    wbGains(p, wbR, wbG, wbB);
-    const double expGain = std::pow(2.0, brightness * 1.5);
-
-    const double bp = std::clamp(p.blackPoint, 0, 100) / 100.0;
-    double wp = std::clamp(p.whitePoint, 0, 100) / 100.0;
-    if (wp <= bp + 0.01)
-        wp = bp + 0.01;
-    const double invRange = 1.0 / (wp - bp);
-    const double exponent = std::pow(2.0, 1.6 * contrast);
-
-    auto buildLut = [&](double gain) {
-        std::array<uchar, 256> lut{};
-        for (int i = 0; i < 256; ++i) {
-            double x = (i / 255.0) * gain * expGain;
-            x = std::clamp((x - bp) * invRange, 0.0, 1.0);
-            x = applyToneRegions(x, p.shadows, p.highlights);
-            const double y = scurve(x, exponent);
-            lut[static_cast<size_t>(i)] = clampByteFromDouble(y * 255.0);
-        }
-        return lut;
-    };
-
-    const std::array<uchar, 256> lutR = buildLut(wbR);
-    const std::array<uchar, 256> lutG = buildLut(wbG);
-    const std::array<uchar, 256> lutB = buildLut(wbB);
-
-    const int w = src.width();
-    const int h = src.height();
-    QImage out(w, h, QImage::Format_RGB888);
-    if (out.isNull())
-        return QImage();
-
-    const uchar* __restrict lr = lutR.data();
-    const uchar* __restrict lg = lutG.data();
-    const uchar* __restrict lb = lutB.data();
-
+    if (w <= 0 || h <= 0)
+        return;
+    const int bulk = w - 1;
     for (int y = 0; y < h; ++y) {
-        const uchar* s = src.constScanLine(y);
-        uchar* d = out.scanLine(y);
-        for (int x = 0; x < w; ++x, s += 3, d += 3) {
-            d[0] = lr[s[0]];
-            d[1] = lg[s[1]];
-            d[2] = lb[s[2]];
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
+        int x = 0;
+        for (; x + 4 <= bulk; x += 4) {
+            storeRgb3(d, lutR[s[0]], lutG[s[1]], lutB[s[2]]);
+            storeRgb3(d + 3, lutR[s[3]], lutG[s[4]], lutB[s[5]]);
+            storeRgb3(d + 6, lutR[s[6]], lutG[s[7]], lutB[s[8]]);
+            storeRgb3(d + 9, lutR[s[9]], lutG[s[10]], lutB[s[11]]);
+            s += 12;
+            d += 12;
+        }
+        for (; x < bulk; ++x, s += 3, d += 3)
+            storeRgb3(d, lutR[s[0]], lutG[s[1]], lutB[s[2]]);
+        if (w > 0) {
+            d[0] = lutR[s[0]];
+            d[1] = lutG[s[1]];
+            d[2] = lutB[s[2]];
         }
     }
+}
 
-    QImage graded = std::move(out);
+QImage applyColorPath(const QImage& src, const EditParams& p)
+{
+    const int w = src.width();
+    const int h = src.height();
+    // All-neutral tone/WB/levels parameters map every byte to itself; skip
+    // the LUT setup and full-image pass so grade/defringe/chroma-only edits
+    // start directly from the source pixels.
+    const bool toneNeutral = p.brightness == 0 && p.contrast == 0
+        && p.highlights == 0 && p.shadows == 0
+        && p.blackPoint == 0 && p.whitePoint == 100
+        && p.temp == 0 && p.tint == 0;
+
+    QImage graded;
+    if (toneNeutral) {
+        graded = src;
+    } else {
+        const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
+        const double contrast = std::clamp(p.contrast, -100, 100) / 100.0;
+
+        double wbR, wbG, wbB;
+        wbGains(p, wbR, wbG, wbB);
+        const double expGain = std::pow(2.0, brightness * 1.5);
+
+        const double bp = std::clamp(p.blackPoint, 0, 100) / 100.0;
+        double wp = std::clamp(p.whitePoint, 0, 100) / 100.0;
+        if (wp <= bp + 0.01)
+            wp = bp + 0.01;
+        const double invRange = 1.0 / (wp - bp);
+        const double exponent = std::pow(2.0, 1.6 * contrast);
+
+        auto buildLut = [&](double gain) {
+            std::array<uchar, 256> lut{};
+            for (int i = 0; i < 256; ++i) {
+                double x = (i / 255.0) * gain * expGain;
+                x = std::clamp((x - bp) * invRange, 0.0, 1.0);
+                x = applyToneRegions(x, p.shadows, p.highlights);
+                const double y = scurve(x, exponent);
+                lut[static_cast<size_t>(i)] = clampByteFromDouble(y * 255.0);
+            }
+            return lut;
+        };
+
+        const std::array<uchar, 256> lutR = buildLut(wbR);
+        const std::array<uchar, 256> lutG = buildLut(wbG);
+        const std::array<uchar, 256> lutB = buildLut(wbB);
+
+        QImage out(w, h, QImage::Format_RGB888);
+        if (out.isNull())
+            return QImage();
+
+        applyToneLutRows(src.constBits(), out.bits(), w, h,
+                         src.bytesPerLine(), out.bytesPerLine(),
+                         lutR.data(), lutG.data(), lutB.data());
+        graded = std::move(out);
+    }
+
     if (p.chromaDenoise > 0) {
         QImage next = applyChromaDenoise(graded, p.chromaDenoise);
         if (next.isNull())
@@ -612,6 +870,176 @@ QImage applyColorPath(const QImage& src, const EditParams& p)
         graded = std::move(next);
     }
     return graded;
+}
+
+constexpr int kMoriyamaToneSize = 4096;
+constexpr int kMoriyamaToneMax = kMoriyamaToneSize - 1;
+
+// Per-channel linear LUTs evaluated directly: gX * float(byte) is bit-identical
+// to the prebuilt lutX[byte], but can be auto-vectorised across the row. The
+// fp-contract=off guard keeps the exact mul/add evaluation order of the
+// original scalar implementation.
+CF_NO_FMA CF_FORCE_INLINE void moriyamaIdxRow(const uchar* __restrict s, int w,
+                                              int* __restrict idxRow,
+                                              float gR, float gG, float gB,
+                                              float toneIndexScale)
+{
+    for (int x = 0; x < w; ++x, s += 3) {
+        const float luma = (gR * static_cast<float>(s[0]) + gG * static_cast<float>(s[1]))
+                         + gB * static_cast<float>(s[2]);
+        int idx = static_cast<int>(luma * toneIndexScale + 0.5f);
+        idx = idx > kMoriyamaToneMax ? kMoriyamaToneMax : idx;
+        idxRow[x] = idx;
+    }
+}
+
+CF_NO_FMA CF_HOT_SIMD
+void renderMoriyamaNoGrain(const uchar* __restrict src, uchar* __restrict dst,
+                           int w, int h, qsizetype srcStride, qsizetype dstStride,
+                           float gR, float gG, float gB,
+                           const uchar* __restrict toneLut,
+                           float toneIndexScale,
+                           int* __restrict idxRow)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const int bulk = w - 1;
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
+        moriyamaIdxRow(s, w, idxRow, gR, gG, gB, toneIndexScale);
+        const int* __restrict idx = idxRow;
+        int x = 0;
+        for (; x + 4 <= bulk; x += 4) {
+            const uchar v0 = toneLut[idx[x]];
+            const uchar v1 = toneLut[idx[x + 1]];
+            const uchar v2 = toneLut[idx[x + 2]];
+            const uchar v3 = toneLut[idx[x + 3]];
+            storeGrayRgb(d, v0);
+            storeGrayRgb(d + 3, v1);
+            storeGrayRgb(d + 6, v2);
+            storeGrayRgb(d + 9, v3);
+            d += 12;
+        }
+        for (; x < bulk; ++x, d += 3)
+            storeGrayRgb(d, toneLut[idx[x]]);
+        if (w > 0) {
+            const uchar v = toneLut[idx[w - 1]];
+            d[0] = v;
+            d[1] = v;
+            d[2] = v;
+        }
+    }
+}
+
+struct MoriyamaGrainScratch {
+    float* sx;
+    float* rowA;
+    float* rowB;
+    float* hA;
+    float* hB;
+    int* ixTable;
+    int* idxRow;
+    uchar* toneRow;
+    uchar* grayRow;
+};
+
+CF_NO_FMA CF_FORCE_INLINE void moriyamaHInterpRow(const float* __restrict row,
+                                                  const int* __restrict ixTable,
+                                                  const float* __restrict sxTable,
+                                                  float* __restrict out, int w)
+{
+    for (int x = 0; x < w; ++x) {
+        const int ix = ixTable[x];
+        const float a = row[ix];
+        out[x] = a + (row[ix + 1] - a) * sxTable[x];
+    }
+}
+
+CF_NO_FMA CF_HOT_SIMD
+void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
+                         int w, int h, qsizetype srcStride, qsizetype dstStride,
+                         float gR, float gG, float gB,
+                         const uchar* __restrict toneLut,
+                         float toneIndexScale, float grainCoeff,
+                         float invCell, int nCols,
+                         const MoriyamaGrainScratch& sc)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    float* __restrict sxTable = sc.sx;
+    float* rowA = sc.rowA;
+    float* rowB = sc.rowB;
+    float* hA = sc.hA;
+    float* hB = sc.hB;
+    int* __restrict ixTable = sc.ixTable;
+    int* __restrict idxRow = sc.idxRow;
+    uchar* __restrict toneRow = sc.toneRow;
+    uchar* __restrict grayRow = sc.grayRow;
+
+    // Horizontal lattice coordinate and smoothstep weight depend only on x.
+    {
+        float gx = 0.0f;
+        for (int x = 0; x < w; ++x, gx += invCell) {
+            const int ix = static_cast<int>(gx);
+            const float fx = gx - static_cast<float>(ix);
+            ixTable[x] = ix;
+            sxTable[x] = fx * fx * (3.0f - 2.0f * fx);
+        }
+    }
+
+    int curIy = std::numeric_limits<int>::min();
+    for (int y = 0; y < h; ++y) {
+        const float gy = static_cast<float>(y) * invCell;
+        const int iy = static_cast<int>(gy);
+        const float fy = gy - static_cast<float>(iy);
+        if (iy != curIy) {
+            if (iy == curIy + 1) {
+                std::swap(rowA, rowB);
+                std::swap(hA, hB);
+            } else {
+                float* __restrict ra = rowA;
+                const int ay = iy;
+                for (int j = 0; j < nCols; ++j)
+                    ra[j] = latticeNoise(j, ay);
+                moriyamaHInterpRow(rowA, ixTable, sxTable, hA, w);
+            }
+            float* __restrict rb = rowB;
+            const int by = iy + 1;
+            for (int j = 0; j < nCols; ++j)
+                rb[j] = latticeNoise(j, by);
+            moriyamaHInterpRow(rowB, ixTable, sxTable, hB, w);
+            curIy = iy;
+        }
+        const float sy = fy * fy * (3.0f - 2.0f * fy);
+
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
+        moriyamaIdxRow(s, w, idxRow, gR, gG, gB, toneIndexScale);
+        for (int x = 0; x < w; ++x)
+            toneRow[x] = toneLut[idxRow[x]];
+
+        // Vertical lattice interpolation is linear, so the horizontal
+        // interpolation is hoisted to lattice-row changes (hA/hB) and only a
+        // contiguous vectorised blend remains per pixel. The arithmetic loop
+        // then evaluates the tone-amplitude polynomial and writes a contiguous
+        // grayscale row before packed RGB888 expansion.
+        for (int x = 0; x < w; ++x) {
+            const float a = hA[x];
+            const float n = a + (hB[x] - a) * sy;
+            const float ft = static_cast<float>(toneRow[x]);
+            const float amp = grainCoeff * ft * (255.0f - ft);
+            int v = static_cast<int>((ft + n * amp) + 0.5f);
+            v = v < 0 ? 0 : (v > 255 ? 255 : v);
+            grayRow[x] = static_cast<uchar>(v);
+        }
+        for (int x = 0; x < w; ++x) {
+            const uchar o = grayRow[x];
+            d[3 * x] = o;
+            d[3 * x + 1] = o;
+            d[3 * x + 2] = o;
+        }
+    }
 }
 
 QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainScale)
@@ -646,17 +1074,12 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
     fw[1] /= fwSum;
     fw[2] /= fwSum;
 
-    // Per-channel linear lookup: weight * WB gain * exposure gain / 255.
-    std::array<float, 256> lutR{}, lutG{}, lutB{};
+    // Per-channel linear weights: weight * WB gain * exposure gain / 255.
+    // Applied as gX * float(byte) in the render pass (identical to a 256-entry
+    // float LUT, but auto-vectorisable).
     const float gR = static_cast<float>(fw[0] * wbR * expGain / 255.0);
     const float gG = static_cast<float>(fw[1] * wbG * expGain / 255.0);
     const float gB = static_cast<float>(fw[2] * wbB * expGain / 255.0);
-    for (int i = 0; i < 256; ++i) {
-        const float v = static_cast<float>(i);
-        lutR[static_cast<size_t>(i)] = gR * v;
-        lutG[static_cast<size_t>(i)] = gG * v;
-        lutB[static_cast<size_t>(i)] = gB * v;
-    }
 
     // Baked tone curve: levels -> shadow/highlight regions -> general contrast
     // -> Moriyama crush -> punch.
@@ -691,15 +1114,9 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
     const bool grainOn = grain > 0.0;
     const double scale = std::max(0.5, grainScale);
     const float cell = static_cast<float>((1.0 + grainSize * 4.0) * scale);
-    std::array<float, 256> grainAmp{};
-    if (grainOn) {
-        const float amp = static_cast<float>(grain) * 0.22f * 255.0f;
-        for (int i = 0; i < 256; ++i) {
-            const float t = static_cast<float>(i) / 255.0f;
-            // Midtone weighting: strongest in midtones, zero at pure black/white.
-            grainAmp[static_cast<size_t>(i)] = amp * (4.0f * t * (1.0f - t));
-        }
-    }
+    // Midtone grain amplitude gain: amp * 4 * t/255 * (1 - t/255)
+    // = grainCoeff * t * (255 - t), with t the 0..255 tone byte.
+    const float grainCoeff = static_cast<float>(grain * (0.88 / 255.0));
 
     const int w = src.width();
     const int h = src.height();
@@ -707,110 +1124,36 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
     if (out.isNull())
         return QImage();
 
-    const float* __restrict lr = lutR.data();
-    const float* __restrict lg = lutG.data();
-    const float* __restrict lb = lutB.data();
-    const uchar* __restrict toneLut = tone.data();
-    const float* __restrict ampLut = grainAmp.data();
+    const uchar* toneLut = tone.data();
+    const uchar* srcBits = src.constBits();
+    uchar* dstBits = out.bits();
+    const qsizetype srcStride = src.bytesPerLine();
+    const qsizetype dstStride = out.bytesPerLine();
 
     if (!grainOn) {
-        for (int y = 0; y < h; ++y) {
-            const uchar* s = src.constScanLine(y);
-            uchar* d = out.scanLine(y);
-            for (int x = 0; x < w; ++x, s += 3, d += 3) {
-                const float luma = lr[s[0]] + lg[s[1]] + lb[s[2]];
-                int idx = static_cast<int>(luma * toneIndexScale + 0.5f);
-                if (idx > kToneSize - 1)
-                    idx = kToneSize - 1;
-                else if (idx < 0)
-                    idx = 0;
-                const uchar v = toneLut[idx];
-                d[0] = v;
-                d[1] = v;
-                d[2] = v;
-            }
-        }
+        std::vector<int> idxRow(static_cast<size_t>(w));
+        renderMoriyamaNoGrain(srcBits, dstBits, w, h, srcStride, dstStride,
+                              gR, gG, gB, toneLut, toneIndexScale, idxRow.data());
         return out;
     }
 
     const float invCell = 1.0f / cell;
     const int nCols = static_cast<int>(static_cast<float>(w) * invCell) + 3;
+    std::vector<float> sxTable(static_cast<size_t>(w));
     std::vector<float> rowA(static_cast<size_t>(nCols), 0.0f);
     std::vector<float> rowB(static_cast<size_t>(nCols), 0.0f);
-    std::vector<float> rowBlend(static_cast<size_t>(nCols), 0.0f);
-    // Horizontal lattice coordinate and smoothstep weight depend only on x.
-    struct GxSample {
-        int ix;
-        float sx;
-    };
-    std::vector<GxSample> gxTable(static_cast<size_t>(w));
-    {
-        float gx = 0.0f;
-        for (int x = 0; x < w; ++x, gx += invCell) {
-            const int ix = static_cast<int>(gx);
-            const float fx = gx - static_cast<float>(ix);
-            gxTable[static_cast<size_t>(x)] = GxSample{ix, fx * fx * (3.0f - 2.0f * fx)};
-        }
-    }
-    int curIy = std::numeric_limits<int>::min();
-    const uchar* const srcBase = src.constBits();
-    const qsizetype srcStride = src.bytesPerLine();
-    uchar* const dstBase = out.bits();
-    const qsizetype dstStride = out.bytesPerLine();
-    const GxSample* __restrict gxt = gxTable.data();
-
-    for (int y = 0; y < h; ++y) {
-        const float gy = static_cast<float>(y) * invCell;
-        const int iy = static_cast<int>(gy);
-        const float fy = gy - static_cast<float>(iy);
-
-        if (iy != curIy) {
-            if (iy == curIy + 1) {
-                rowA.swap(rowB);
-            } else {
-                for (int j = 0; j < nCols; ++j)
-                    rowA[static_cast<size_t>(j)] = latticeNoise(j, iy);
-            }
-            for (int j = 0; j < nCols; ++j)
-                rowB[static_cast<size_t>(j)] = latticeNoise(j, iy + 1);
-            curIy = iy;
-        }
-        const float sy = fy * fy * (3.0f - 2.0f * fy);
-        {
-            // Collapse the vertical interpolation once per lattice column.
-            const float* __restrict ra = rowA.data();
-            const float* __restrict rb = rowB.data();
-            float* __restrict bl = rowBlend.data();
-            for (int j = 0; j < nCols; ++j)
-                bl[j] = ra[j] + (rb[j] - ra[j]) * sy;
-        }
-        const float* __restrict bl = rowBlend.data();
-
-        const uchar* s = srcBase + static_cast<qsizetype>(y) * srcStride;
-        uchar* d = dstBase + static_cast<qsizetype>(y) * dstStride;
-        for (int x = 0; x < w; ++x, s += 3, d += 3) {
-            const float luma = lr[s[0]] + lg[s[1]] + lb[s[2]];
-            int idx = static_cast<int>(luma * toneIndexScale + 0.5f);
-            if (idx > kToneSize - 1)
-                idx = kToneSize - 1;
-            else if (idx < 0)
-                idx = 0;
-            const uchar t = toneLut[idx];
-
-            const GxSample g = gxt[x];
-            const float n = bl[g.ix] + (bl[g.ix + 1] - bl[g.ix]) * g.sx;
-
-            int v = static_cast<int>(static_cast<float>(t) + n * ampLut[t] + 0.5f);
-            if (v < 0)
-                v = 0;
-            else if (v > 255)
-                v = 255;
-            const uchar o = static_cast<uchar>(v);
-            d[0] = o;
-            d[1] = o;
-            d[2] = o;
-        }
-    }
+    std::vector<float> hA(static_cast<size_t>(w));
+    std::vector<float> hB(static_cast<size_t>(w));
+    std::vector<int> ixTable(static_cast<size_t>(w));
+    std::vector<int> idxRow(static_cast<size_t>(w));
+    std::vector<uchar> toneRow(static_cast<size_t>(w));
+    std::vector<uchar> grayRow(static_cast<size_t>(w));
+    MoriyamaGrainScratch sc{sxTable.data(), rowA.data(), rowB.data(),
+                            hA.data(), hB.data(), ixTable.data(), idxRow.data(),
+                            toneRow.data(), grayRow.data()};
+    renderMoriyamaGrain(srcBits, dstBits, w, h, srcStride, dstStride,
+                        gR, gG, gB, toneLut, toneIndexScale, grainCoeff,
+                        invCell, nCols, sc);
     return out;
 }
 
@@ -870,6 +1213,69 @@ QImage process(const QImage& base, const EditParams& p, bool applyCrop, double g
     return applyColor(geom, p, grainScale);
 }
 
+CF_FORCE_INLINE void histAddSample(const uchar* __restrict px,
+                                   quint32* __restrict hr,
+                                   quint32* __restrict hg,
+                                   quint32* __restrict hb,
+                                   quint32* __restrict hl)
+{
+    const unsigned r = px[0];
+    const unsigned g = px[1];
+    const unsigned b = px[2];
+    ++hr[r];
+    ++hg[g];
+    ++hb[b];
+    const unsigned l = (54u * r + 183u * g + 19u * b) >> 8;
+    ++hl[l];
+}
+
+CF_HOT_SIMD
+void histogramPass(const uchar* __restrict base, int w, int h,
+                   qsizetype stride, int step,
+                   quint32* __restrict hr, quint32* __restrict hg,
+                   quint32* __restrict hb, quint32* __restrict hl)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (step == 1) {
+        for (int y = 0; y < h; ++y) {
+            const uchar* __restrict px = base + static_cast<qsizetype>(y) * stride;
+            int x = 0;
+            for (; x + 1 < w; x += 2, px += 6) {
+                histAddSample(px, hr, hg, hb, hl);
+                histAddSample(px + 3, hr, hg, hb, hl);
+            }
+            if (x < w)
+                histAddSample(px, hr, hg, hb, hl);
+        }
+        return;
+    }
+    if (step == 2) {
+        for (int y = 0; y < h; y += 2) {
+            const uchar* __restrict px = base + static_cast<qsizetype>(y) * stride;
+            int x = 0;
+            for (; x + 2 < w; x += 4, px += 12) {
+                histAddSample(px, hr, hg, hb, hl);
+                histAddSample(px + 6, hr, hg, hb, hl);
+            }
+            if (x < w)
+                histAddSample(px, hr, hg, hb, hl);
+        }
+        return;
+    }
+    const qsizetype advance = static_cast<qsizetype>(step) * 3;
+    for (int y = 0; y < h; y += step) {
+        const uchar* __restrict px = base + static_cast<qsizetype>(y) * stride;
+        for (int x = 0; x < w;) {
+            histAddSample(px, hr, hg, hb, hl);
+            if (step >= w - x)
+                break;
+            x += step;
+            px += advance;
+        }
+    }
+}
+
 HistogramData computeHistogram(const QImage& image, int sampleStep)
 {
     HistogramData hist;
@@ -882,27 +1288,12 @@ HistogramData computeHistogram(const QImage& image, int sampleStep)
     const int step = std::max(1, sampleStep);
     const int w = src.width();
     const int h = src.height();
-    quint64 samples = 0;
-    quint64 shadow = 0;
-    quint64 highlight = 0;
-
-    for (int y = 0; y < h; y += step) {
-        const uchar* row = src.constScanLine(y);
-        for (int x = 0; x < w; x += step) {
-            const uchar* px = row + x * 3;
-            const unsigned r = px[0], g = px[1], b = px[2];
-            ++hist.r[r];
-            ++hist.g[g];
-            ++hist.b[b];
-            const unsigned l = (54u * r + 183u * g + 19u * b) >> 8;
-            ++hist.luma[l];
-            if (l <= 1u)
-                ++shadow;
-            if (l >= 254u)
-                ++highlight;
-            ++samples;
-        }
-    }
+    histogramPass(src.constBits(), w, h, src.bytesPerLine(), step,
+                  hist.r.data(), hist.g.data(), hist.b.data(), hist.luma.data());
+    const quint64 samples = static_cast<quint64>((w - 1) / step + 1)
+                          * static_cast<quint64>((h - 1) / step + 1);
+    const quint64 shadow = static_cast<quint64>(hist.luma[0]) + hist.luma[1];
+    const quint64 highlight = static_cast<quint64>(hist.luma[254]) + hist.luma[255];
 
     hist.samples = samples;
     if (samples > 0) {

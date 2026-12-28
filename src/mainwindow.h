@@ -19,6 +19,7 @@
 #include <QSet>
 #include <QStringList>
 
+#include <atomic>
 #include <functional>
 
 class QButtonGroup;
@@ -99,11 +100,25 @@ private:
     QWidget* buildRightPanel();
     QWidget* buildTablePage();
     QWidget* buildTableSidePanel();
+    void ensureTablePage();
+    void ensureDevelopPage();
+    void applyTablePreferences();
+    void initFolderTreeModel();
     void connectTableSignals();
+    void connectDevelopSignals();
     void connectSignals();
     void bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
                     bool geometry, const std::function<QString(int)>& formatter = {},
                     bool isStraighten = false);
+
+    // --- frame pacing / idle memory trimming / preload gating ---
+    void scheduleRender(bool geometryDirty);
+    void flushPendingRender();
+    void noteActivity();
+    void trimMemory();
+    void onIdleTrim();
+    void updatePreloadState();
+    void releaseDevelopFrame();
 
     // --- folder / frame browsing ---
     void openPath(const QString& path);
@@ -215,6 +230,7 @@ private:
 
     // --- export ---
     void saveCopy();
+    bool ensureFrameForTableExport();
     void exportAs();
     void requestOverwrite();
     void startExport(const QString& targetPath, bool overwriteOriginal);
@@ -348,9 +364,27 @@ private:
     QTimer* m_gridTimer = nullptr;
     QTimer* m_toastTimer = nullptr;
     QTimer* m_thumbTimer = nullptr;
+    QTimer* m_renderTimer = nullptr;
+    QTimer* m_idleTrimTimer = nullptr;
+    bool m_renderPending = false;
+    bool m_pendingGeometryDirty = false;
+
+    // --- lazy page construction / deferred folder tree ---
+    bool m_tableBuilt = false;
+    bool m_developBuilt = false;
+    bool m_folderTreeInit = false;
+    QString m_pendingTreeSelect;
+    QString m_placeholderText = QStringLiteral("Open a folder to begin");
+
+    // --- adaptive memory profile ---
+    bool m_memoryTight = true;
+    int m_preloadRadius = 2;
+    int m_qualityValue = 92;
 
     // --- state: folder / frame ---
     cf::FrameCache m_frameCache{12};
+    std::atomic<bool> m_preloadsAllowed{false};
+    std::atomic<quint64> m_preloadEpoch{0};
     QFutureWatcher<cf::SaveResult>* m_exportWatcher = nullptr;
     QThreadPool* m_ioPool = nullptr;
     QThreadPool* m_exportPool = nullptr;

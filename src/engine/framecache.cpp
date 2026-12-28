@@ -5,7 +5,7 @@
 #include <QFileInfo>
 #include <QMutexLocker>
 
-#include <algorithm>
+#include <utility>
 
 namespace cf {
 
@@ -14,72 +14,92 @@ FrameCache::FrameCache(size_t capacity)
 {
 }
 
-QString FrameCache::normalise(const QString& path)
+// Single QFileInfo per lookup supplies both the canonical cache key and the
+// mtime/size stamp (QFileInfo caches its metadata internally, so this is one
+// stat instead of the old two-QFileInfo / two-stat sequence).
+FrameCache::Probe FrameCache::probe(const QString& path)
 {
+    Probe p;
     if (path.isEmpty())
-        return QString();
+        return p;
     const QFileInfo fi(path);
     // Prefer the canonical path (resolves symlinks / relative segments) when
     // the file exists so the same file is always the same cache key.
     const QString canonical = fi.canonicalFilePath();
     if (!canonical.isEmpty())
-        return canonical;
-    const QString absolute = fi.absoluteFilePath();
-    return QDir::cleanPath(absolute.isEmpty() ? path : absolute);
-}
-
-FrameCache::Stamp FrameCache::stampFor(const QString& path)
-{
-    const QFileInfo fi(path);
-    if (!fi.exists() || !fi.isFile())
-        return Stamp{};
-    Stamp s;
-    s.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
-    s.size = fi.size();
-    return s;
+        p.key = canonical;
+    else {
+        const QString absolute = fi.absoluteFilePath();
+        p.key = QDir::cleanPath(absolute.isEmpty() ? path : absolute);
+    }
+    if (fi.exists() && fi.isFile()) {
+        p.stamp.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+        p.stamp.size = fi.size();
+    }
+    return p;
 }
 
 bool FrameCache::get(const QString& path, LoadedFrame& out)
 {
-    const QString key = normalise(path);
-    if (key.isEmpty())
+    const Probe p = probe(path);
+    if (p.key.isEmpty())
         return false;
-    const Stamp current = stampFor(path);
 
     QMutexLocker locker(&m_mutex);
-    auto it = m_map.find(key);
+    auto it = m_map.find(p.key);
     if (it == m_map.end())
         return false;
-    if (!(it->stamp == current)) {
+    if (!(it->stamp == p.stamp)) {
         // File was overwritten (or removed): never serve the stale frame.
-        m_order.removeAll(key);
+        m_order.removeAll(p.key);
         m_map.erase(it);
         return false;
     }
-    m_order.removeAll(key);
-    m_order.prepend(key);
+    m_order.removeAll(p.key);
+    m_order.prepend(p.key);
     out = it->frame;
     return true;
 }
 
-void FrameCache::put(const QString& path, const LoadedFrame& frame)
+bool FrameCache::has(const QString& path)
 {
-    const QString key = normalise(path);
-    if (key.isEmpty())
+    const Probe p = probe(path);
+    if (p.key.isEmpty())
+        return false;
+
+    QMutexLocker locker(&m_mutex);
+    auto it = m_map.find(p.key);
+    if (it == m_map.end())
+        return false;
+    if (!(it->stamp == p.stamp)) {
+        m_order.removeAll(p.key);
+        m_map.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void FrameCache::put(const QString& path, LoadedFrame frame)
+{
+    const Probe p = probe(path);
+    if (p.key.isEmpty())
         return;
-    Stamp stamp = stampFor(path);
 
     QMutexLocker locker(&m_mutex);
     if (m_capacity == 0)
         return;
 
     Entry entry;
-    entry.key = key;
-    entry.stamp = stamp;
-    entry.frame = frame;
-    m_map.insert(key, entry);
-    m_order.removeAll(key);
-    m_order.prepend(key);
+    entry.key = p.key;
+    entry.stamp = p.stamp;
+    entry.frame = std::move(frame);
+    auto existing = m_map.find(p.key);
+    if (existing != m_map.end()) {
+        m_order.removeAll(p.key);
+        m_map.erase(existing);
+    }
+    m_map.insert(p.key, std::move(entry));
+    m_order.prepend(p.key);
 
     while (static_cast<size_t>(m_order.size()) > m_capacity) {
         const QString victim = m_order.takeLast();
@@ -89,7 +109,7 @@ void FrameCache::put(const QString& path, const LoadedFrame& frame)
 
 void FrameCache::remove(const QString& path)
 {
-    const QString key = normalise(path);
+    const QString key = probe(path).key;
     if (key.isEmpty())
         return;
     QMutexLocker locker(&m_mutex);
@@ -102,6 +122,16 @@ void FrameCache::clear()
     QMutexLocker locker(&m_mutex);
     m_map.clear();
     m_order.clear();
+}
+
+void FrameCache::setCapacity(size_t capacity)
+{
+    QMutexLocker locker(&m_mutex);
+    m_capacity = capacity;
+    while (static_cast<size_t>(m_order.size()) > m_capacity) {
+        const QString victim = m_order.takeLast();
+        m_map.remove(victim);
+    }
 }
 
 size_t FrameCache::size() const

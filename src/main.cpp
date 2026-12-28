@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mainwindow.h"
 
+#include "engine/imageio.h"
+
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFile>
 #include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QImageReader>
 #include <QPalette>
+#include <QPixmapCache>
 #include <QScreen>
 #include <QStyle>
 #include <QStyleFactory>
@@ -24,8 +28,15 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.5.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.6.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
+
+    // Bound global decode/pixmap caches to keep memory predictable on 16 GB
+    // laptops. QImageReader's limit protects against corrupt giant headers.
+    (void)QImageReader::setAllocationLimit(256);
+    const quint64 memBytes = cf::ImageIO::physicalMemoryBytes();
+    const bool tightMemory = memBytes == 0 || memBytes < 20ULL * 1024ULL * 1024ULL * 1024ULL;
+    QPixmapCache::setCacheLimit(tightMemory ? 8192 : 16384);
 
     if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion")))
         app.setStyle(fusion);

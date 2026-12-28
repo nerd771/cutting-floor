@@ -60,6 +60,9 @@ struct ExportOptions {
 namespace ImageIO {
 inline constexpr int kProxyMaxDim = 1920;
 
+// Total physical RAM in bytes parsed from /proc/meminfo (0 when unknown).
+quint64 physicalMemoryBytes();
+
 // Fast, thread-safe image loading. libjpeg(-turbo) DCT scaling is used for
 // JPEGs and EXIF orientation is baked into the returned pixels.
 LoadedFrame loadProxy(const QString& path, int maxDim = kProxyMaxDim);
