@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
@@ -40,6 +40,10 @@ while full-resolution export runs on a background thread. Save Copy produces a
 JPEG copy; Export As supports JPEG, PNG, WebP and TIFF with long-edge resizing,
 quality / compression control and target file-size fitting. EXIF, IPTC and XMP
 metadata are preserved through Exiv2. Supports JPEG, PNG, WebP and BMP input.
+Per-photo edit sessions (including undo history) are remembered while browsing
+folders, edited thumbnails update live, and the filmstrip context menu offers
+Copy/Paste Settings, batch Save Copy for multi-selected photos, Remove Photo
+and Delete Photo + Source File (to Trash).
 
 %prep
 %autosetup
@@ -65,6 +69,17 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.2.0-1
+- Remember per-photo edit sessions (parameters + undo history) when navigating
+  between photos or folders, even without saving
+- Update filmstrip thumbnails live to reflect edits; overrides survive switches
+- Add filmstrip context menu: Copy Settings, Paste Settings, Save Copy, Remove
+  Photo (keep source) and Delete Photo + Source File (to Trash, confirmed)
+- Backspace / Delete during editing opens the photo actions menu for the
+  current photo, anchored above its thumbnail
+- Multi-selection in the filmstrip (Ctrl/Shift-click, Ctrl+A) with batch
+  Save Copy for all selected photos via the context menu
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.1.0-1
 - Add Highlights and Shadows tone controls (colour and Moriyama BW pipelines)
 - Add horizon Level tool: draw a line on the photo to straighten it within frame

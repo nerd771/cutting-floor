@@ -2,6 +2,9 @@
 #pragma once
 
 #include <QCache>
+#include <QHash>
+#include <QList>
+#include <QPoint>
 #include <QPixmap>
 #include <QSet>
 #include <QString>
@@ -44,8 +47,24 @@ public:
     void selectPageUp();
     void selectPageDown();
 
+    // Multi-selection (Ctrl/Shift + click, Ctrl+A via MainWindow).
+    void selectAll();
+    QList<int> selectedRows() const;
+    QStringList selectedPaths() const;
+    int selectedCount() const;
+
+    // Edited-preview overrides: an override replaces the decoded source-file
+    // thumbnail until clearEditedThumbnail() is called. Overrides are kept by
+    // absolute path across setFiles() calls so edits survive folder switches.
+    void setEditedThumbnail(const QString& path, const QImage& image);
+    void clearEditedThumbnail(const QString& path);
+
+    // Global top-centre point of a thumbnail (for anchoring menus).
+    QPoint thumbnailTopCenterGlobal(int row) const;
+
 signals:
     void rowActivated(int row);
+    void contextMenuRequested(int row, const QPoint& globalPos);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -63,12 +82,24 @@ private:
     void setHoverRow(int row);
     int visiblePageStep() const;
 
+    void applySelectionToModel();
+    void collapseSelectionToRow(int row);
+    void toggleRowSelection(int row);
+    void selectRangeToRow(int row, bool additive);
+    void ensureSelectionForRow(int row);
+    const QPixmap* overrideForPath(const QString& path) const;
+
     FilmstripModel* m_model = nullptr;
     FilmstripDelegate* m_delegate = nullptr;
     QListView* m_view = nullptr;
     QThreadPool* m_pool = nullptr;
     QCache<QString, QPixmap> m_cache;
+    QHash<QString, QPixmap> m_overrides; // edited previews by absolute path
     QSet<QString> m_failed;
+    QSet<QString> m_selectedPaths;
+    int m_selectionAnchorRow = -1;
+    int m_pressRow = -1;
+    bool m_leftPressed = false;
     quint64 m_generation = 0;
     int m_inFlight = 0;
     int m_wheelRemainder = 0;

@@ -50,6 +50,25 @@ struct FrameLoadResult {
     cf::LoadedFrame frame;
 };
 
+// Per-photo editing session kept in memory for the lifetime of the app, keyed
+// by absolute source path. Restored when the user navigates back to a photo.
+struct EditSession {
+    cf::EditParams params;
+    cf::EditParams lastCommitted;
+    QList<cf::EditParams> undoStack;
+    int ratioIndex = 0;
+};
+
+struct ExportJob {
+    QString sourcePath;
+    QString targetPath;
+    cf::EditParams params;
+    cf::ExportOptions options;
+    bool overwriteOriginal = false;
+    bool isCopy = true; // false for Overwrite / Export As: affects toast wording
+    int requestedQuality = 0;
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -85,7 +104,23 @@ private:
     void navigateFrame(int delta);
     void scheduleNeighborPreloads();
     void selectFolderInTree(const QString& folder);
-    void deleteCurrentPhoto();
+
+    // --- per-photo sessions, clipboard, thumbnails & context menu ---
+    QString activePathKey() const;
+    void saveCurrentSession();
+    bool restoreSession(const QString& path);
+    void eraseSession(const QString& path);
+    cf::EditParams paramsForPath(const QString& path);
+    void scheduleActiveThumbnailUpdate();
+    void updateActiveThumbnailNow();
+    void refreshThumbnailForPath(const QString& path);
+    void copySettingsFromRow(int row);
+    void pasteSettingsToSelected();
+    void showPhotoContextMenu(int clickedRow, const QPoint& globalPos);
+    void showCurrentPhotoActions();
+    void execPhotoMenu(int clickedRow, const QList<int>& targetRows, const QPoint& globalPos, int anchorAboveRow = -1);
+    void removePhotos(const QList<int>& rows, bool deleteSourceFiles);
+    void saveSelectedCopies(const QList<int>& rows);
 
     // --- pixel pipeline ---
     void rebuildImage(bool geometryDirty);
@@ -149,6 +184,8 @@ private:
     void requestOverwrite();
     void startExport(const QString& targetPath, bool overwriteOriginal);
     void startExportWithOptions(const QString& targetPath, const cf::ExportOptions& options, bool overwriteOriginal);
+    void enqueueExportJobs(const QList<ExportJob>& jobs, bool batchMode);
+    void startNextExportJob();
     void onExportFinished();
     void afterOriginalOverwritten(const QString& path);
 
@@ -234,6 +271,7 @@ private:
     QTimer* m_undoTimer = nullptr;
     QTimer* m_gridTimer = nullptr;
     QTimer* m_toastTimer = nullptr;
+    QTimer* m_thumbTimer = nullptr;
 
     // --- state: folder / frame ---
     cf::FrameCache m_frameCache{12};
@@ -263,6 +301,12 @@ private:
     cf::EditParams m_lastCommittedParams;
     QList<cf::EditParams> m_undoStack;
     QHash<const ParamSlider*, std::function<QString(int)>> m_sliderFormatters;
+    QHash<QString, EditSession> m_sessions;
+    bool m_hasClipboard = false;
+    cf::EditParams m_clipboardParams;
+    int m_clipboardRatioIndex = 0;
+    quint64 m_thumbTokenCounter = 0;
+    QHash<QString, quint64> m_thumbTokens;
     bool m_syncingUi = false;
     bool m_cropMode = false;
     ImageCanvas::PickMode m_pickMode = ImageCanvas::PickMode::None;
@@ -279,4 +323,12 @@ private:
     QString m_exportFormat = QStringLiteral("jpg");
     int m_exportRequestedQuality = 0;
     bool m_exportOverwrite = false;
+    QList<ExportJob> m_exportQueue;
+    ExportJob m_currentExportJob;
+    bool m_batchExport = false;
+    int m_batchTotal = 0;
+    int m_batchDone = 0;
+    int m_batchFailed = 0;
+    qint64 m_batchBytes = 0;
+    QStringList m_batchErrors;
 };

@@ -53,6 +53,7 @@ enum FilmstripRole {
     ActiveRole,
     HoverRole,
     PathRole,
+    SelectedRole,
 };
 
 QString thumbKey(const QFileInfo& fi)
@@ -75,6 +76,7 @@ struct FilmstripEntry {
     QPixmap thumb;
     ThumbState state = ThumbLoading;
     bool requested = false; // a job has been queued for the current file list
+    bool selected = false;  // part of the multi-selection
 };
 
 class FilmstripModel : public QAbstractListModel {
@@ -110,6 +112,8 @@ public:
             return index.row() == m_hoverRow;
         case PathRole:
             return e.path;
+        case SelectedRole:
+            return e.selected;
         default:
             return {};
         }
@@ -119,9 +123,73 @@ public:
     {
         beginResetModel();
         m_entries = std::move(entries);
+        for (FilmstripEntry& e : m_entries)
+            e.selected = false;
         m_currentRow = (currentRow >= 0 && currentRow < static_cast<int>(m_entries.size())) ? currentRow : -1;
         m_hoverRow = -1;
         endResetModel();
+    }
+
+    void setSelectedPaths(const QSet<QString>& paths)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            const bool selected = paths.contains(e.path);
+            if (e.selected == selected)
+                continue;
+            e.selected = selected;
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {SelectedRole});
+        }
+    }
+
+    // Replaces the visible thumbnail of every entry matching `path` with an
+    // edited preview. Returns true if at least one row was updated.
+    bool applyThumbOverride(const QString& path, const QPixmap& thumb)
+    {
+        bool matched = false;
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            if (e.path != path)
+                continue;
+            matched = true;
+            const bool changed = e.state != ThumbReady || e.thumb.cacheKey() != thumb.cacheKey();
+            e.thumb = thumb;
+            e.state = ThumbReady;
+            e.requested = true;
+            if (changed) {
+                const QModelIndex idx = index(row, 0);
+                emit dataChanged(idx, idx, {ThumbnailRole, StateRole});
+            }
+        }
+        return matched;
+    }
+
+    // Restores the source-file thumbnail state for `path` after an override is
+    // cleared. `anyLoading` is set when a background decode must be requested.
+    void restoreSourceForPath(const QString& path, const QPixmap* cached, bool failed, bool& anyLoading)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            if (e.path != path)
+                continue;
+            if (cached) {
+                e.thumb = *cached;
+                e.state = ThumbReady;
+                e.requested = true;
+            } else if (failed) {
+                e.thumb = QPixmap();
+                e.state = ThumbFailed;
+                e.requested = true;
+            } else {
+                e.thumb = QPixmap();
+                e.state = ThumbLoading;
+                e.requested = false;
+                anyLoading = true;
+            }
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {ThumbnailRole, StateRole});
+        }
     }
 
     void setCurrentRow(int row)
@@ -210,24 +278,29 @@ public:
         const FilmstripEntry& e = model->entry(index.row());
         const bool active = index.row() == model->currentRow();
         const bool hovered = index.row() == model->hoverRow();
+        const bool selected = e.selected;
 
         const QRect item = option.rect;
         p->save();
         p->setRenderHint(QPainter::Antialiasing, false);
-        p->fillRect(item, QColor(0x17, 0x17, 0x17));
+        p->fillRect(item, (active || selected) ? QColor(0x20, 0x20, 0x20) : QColor(0x17, 0x17, 0x17));
 
         const QRect thumb(item.x() + (item.width() - kThumbWidth) / 2, item.y() + kThumbTop,
                           kThumbWidth, kThumbHeight);
 
-        // Crisp frame colours: active #F5F5F5 (2px), hover #787878 (1px), idle #3A3A3A (1px).
+        // Crisp frame colours: active #FFFFFF (2px), selected #CFCFCF (2px),
+        // hover #787878 (1px), idle #3A3A3A (1px).
         QColor border(0x3A, 0x3A, 0x3A);
         if (active)
-            border = QColor(0xF5, 0xF5, 0xF5);
+            border = QColor(0xFF, 0xFF, 0xFF);
+        else if (selected)
+            border = QColor(0xCF, 0xCF, 0xCF);
         else if (hovered)
             border = QColor(0x78, 0x78, 0x78);
+        const bool emphasizes = active || selected;
 
         if (e.state == ThumbReady && !e.thumb.isNull()) {
-            const int bw = active ? 2 : 1;
+            const int bw = emphasizes ? 2 : 1;
             p->fillRect(thumb, border);
             const QRect inner = thumb.adjusted(bw, bw, -bw, -bw);
             p->fillRect(inner, QColor(0x10, 0x10, 0x10)); // letterbox ground
@@ -244,7 +317,7 @@ public:
             }
         } else {
             // Loading (blank dark tile) or failed ("!").
-            const int bw = active ? 2 : 1;
+            const int bw = emphasizes ? 2 : 1;
             p->fillRect(thumb, border);
             p->fillRect(thumb.adjusted(bw, bw, -bw, -bw), QColor(0x22, 0x22, 0x22));
             if (e.state == ThumbFailed) {
@@ -260,10 +333,11 @@ public:
         // Filename, elided on the right so camera prefixes / frame numbers stay visible.
         QFont textFont = option.font;
         textFont.setPointSizeF(8.6);
-        textFont.setWeight(active ? QFont::DemiBold : QFont::Normal);
+        textFont.setWeight(active ? QFont::DemiBold : (selected ? QFont::Medium : QFont::Normal));
         p->setFont(textFont);
         p->setPen(active ? QColor(0xFF, 0xFF, 0xFF)
-                         : (hovered ? QColor(0xE4, 0xE4, 0xE4) : QColor(0xB8, 0xB8, 0xB8)));
+                         : (selected ? QColor(0xF0, 0xF0, 0xF0)
+                                     : (hovered ? QColor(0xE4, 0xE4, 0xE4) : QColor(0xB8, 0xB8, 0xB8))));
         const QRect textRect(item.x() + 5, thumb.bottom() + 5, item.width() - 10, 16);
         const QString elided = QFontMetrics(textFont).elidedText(e.fileName, Qt::ElideRight, textRect.width());
         p->setRenderHint(QPainter::TextAntialiasing, true);
@@ -344,7 +418,7 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     m_view->setMovement(QListView::Static);
     m_view->setLayoutMode(QListView::SinglePass);
     m_view->setUniformItemSizes(true);
-    m_view->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_view->setSelectionMode(QAbstractItemView::NoSelection); // selection is drawn from the model
     m_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_view->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -358,8 +432,10 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     m_view->setDragEnabled(false);
     m_view->setAutoScroll(false);
     m_view->setAccessibleName(QStringLiteral("Filmstrip"));
+    m_view->setContextMenuPolicy(Qt::NoContextMenu);
     m_view->viewport()->setMouseTracking(true);
     m_view->viewport()->setAutoFillBackground(false);
+    m_view->viewport()->setContextMenuPolicy(Qt::NoContextMenu);
 
     // Fallback palette for when the app stylesheet is not active.
     QPalette viewPal = m_view->palette();
@@ -372,11 +448,6 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     layout->setContentsMargins(0, kTopHairline, 0, 0);
     layout->setSpacing(0);
     layout->addWidget(m_view, 1);
-
-    connect(m_view, &QListView::clicked, this, [this](const QModelIndex& index) {
-        if (index.isValid())
-            emit rowActivated(index.row());
-    });
 
     m_view->viewport()->installEventFilter(this);
     m_view->installEventFilter(this);
@@ -415,7 +486,11 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
         if (e.fileName.isEmpty())
             e.fileName = e.path;
         e.key = thumbKey(fi);
-        if (const QPixmap* cached = m_cache.object(e.key)) {
+        if (const QPixmap* edited = overrideForPath(e.path)) {
+            e.thumb = *edited;
+            e.state = ThumbReady;
+            e.requested = true;
+        } else if (const QPixmap* cached = m_cache.object(e.key)) {
             e.thumb = *cached;
             e.state = ThumbReady;
         } else if (m_failed.contains(e.key)) {
@@ -433,14 +508,13 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
         row = static_cast<int>(entries.size()) - 1;
 
     m_model->resetEntries(std::move(entries), row);
-    {
-        const QSignalBlocker blocker(m_view->selectionModel());
-        if (row >= 0)
-            m_view->selectionModel()->setCurrentIndex(m_model->index(row, 0),
-                                                      QItemSelectionModel::ClearAndSelect);
-        else
-            m_view->selectionModel()->clear();
-    }
+    m_selectedPaths.clear();
+    m_selectionAnchorRow = row;
+    m_pressRow = -1;
+    m_leftPressed = false;
+    if (row >= 0)
+        m_selectedPaths.insert(m_model->entry(row).path);
+    applySelectionToModel();
 
     m_view->doItemsLayout(); // make item rects and scroll ranges valid immediately
     if (row >= 0) {
@@ -462,14 +536,13 @@ void FilmstripWidget::setCurrentRow(int row, bool scrollToIt)
         r = n - 1;
 
     m_model->setCurrentRow(r);
-    {
-        const QSignalBlocker blocker(m_view->selectionModel());
-        if (r >= 0)
-            m_view->selectionModel()->setCurrentIndex(m_model->index(r, 0),
-                                                      QItemSelectionModel::ClearAndSelect);
-        else
-            m_view->selectionModel()->clear();
-    }
+    m_selectedPaths.clear();
+    m_selectionAnchorRow = r;
+    m_pressRow = -1;
+    m_leftPressed = false;
+    if (r >= 0)
+        m_selectedPaths.insert(m_model->entry(r).path);
+    applySelectionToModel();
 
     if (r >= 0 && scrollToIt) {
         centerOnRow(r);
@@ -540,8 +613,218 @@ void FilmstripWidget::selectPageDown()
     emit rowActivated(target);
 }
 
+void FilmstripWidget::selectAll()
+{
+    const int n = count();
+    if (n <= 0 || !m_model)
+        return;
+    m_selectedPaths.clear();
+    const QList<FilmstripEntry>& entries = m_model->entriesRef();
+    for (const FilmstripEntry& e : entries)
+        m_selectedPaths.insert(e.path);
+    m_selectionAnchorRow = currentRow() >= 0 ? currentRow() : 0;
+    applySelectionToModel();
+}
+
+QList<int> FilmstripWidget::selectedRows() const
+{
+    QList<int> rows;
+    if (!m_model)
+        return rows;
+    const QList<FilmstripEntry>& entries = m_model->entriesRef();
+    for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+        if (entries.at(i).selected)
+            rows.append(i);
+    }
+    return rows;
+}
+
+QStringList FilmstripWidget::selectedPaths() const
+{
+    QStringList paths;
+    if (!m_model)
+        return paths;
+    const QList<FilmstripEntry>& entries = m_model->entriesRef();
+    for (const FilmstripEntry& e : entries) {
+        if (e.selected)
+            paths.append(e.path);
+    }
+    return paths;
+}
+
+int FilmstripWidget::selectedCount() const
+{
+    return static_cast<int>(selectedPaths().size());
+}
+
+const QPixmap* FilmstripWidget::overrideForPath(const QString& path) const
+{
+    const auto it = m_overrides.constFind(QFileInfo(path).absoluteFilePath());
+    return it == m_overrides.constEnd() ? nullptr : &it.value();
+}
+
+void FilmstripWidget::setEditedThumbnail(const QString& path, const QImage& image)
+{
+    if (path.isEmpty() || image.isNull())
+        return;
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    QPixmap pixmap = QPixmap::fromImage(image);
+    if (pixmap.isNull())
+        return;
+    m_overrides.insert(abs, pixmap);
+    if (m_model)
+        m_model->applyThumbOverride(abs, pixmap);
+}
+
+void FilmstripWidget::clearEditedThumbnail(const QString& path)
+{
+    if (path.isEmpty())
+        return;
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    m_overrides.remove(abs);
+    if (!m_model)
+        return;
+    bool anyLoading = false;
+    // A path occurs at most once in a file list, but restore every matching row defensively.
+    for (int row = 0; row < m_model->entryCount(); ++row) {
+        const FilmstripEntry& e = m_model->entry(row);
+        if (e.path != abs)
+            continue;
+        const QPixmap* cached = m_cache.object(e.key);
+        m_model->restoreSourceForPath(abs, cached, m_failed.contains(e.key), anyLoading);
+    }
+    if (anyLoading)
+        pumpThumbnails();
+}
+
+QPoint FilmstripWidget::thumbnailTopCenterGlobal(int row) const
+{
+    if (!m_view || !m_model || row < 0 || row >= count())
+        return mapToGlobal(rect().center());
+    const QRect vr = m_view->visualRect(m_model->index(row, 0));
+    const QPoint local = (vr.isValid() && !vr.isEmpty())
+        ? QPoint(vr.center().x(), vr.top())
+        : QPoint(m_view->viewport()->width() / 2, 0);
+    return m_view->viewport()->mapToGlobal(local);
+}
+
+void FilmstripWidget::applySelectionToModel()
+{
+    if (m_model)
+        m_model->setSelectedPaths(m_selectedPaths);
+}
+
+void FilmstripWidget::collapseSelectionToRow(int row)
+{
+    m_selectedPaths.clear();
+    if (m_model && row >= 0 && row < m_model->entryCount())
+        m_selectedPaths.insert(m_model->entry(row).path);
+    m_selectionAnchorRow = row;
+    applySelectionToModel();
+}
+
+void FilmstripWidget::toggleRowSelection(int row)
+{
+    if (!m_model || row < 0 || row >= m_model->entryCount())
+        return;
+    const QString path = m_model->entry(row).path;
+    if (m_selectedPaths.contains(path)) {
+        if (m_selectedPaths.size() > 1)
+            m_selectedPaths.remove(path);
+        // Keep at least one row selected.
+    } else {
+        m_selectedPaths.insert(path);
+    }
+    m_selectionAnchorRow = row;
+    applySelectionToModel();
+}
+
+void FilmstripWidget::selectRangeToRow(int row, bool additive)
+{
+    if (!m_model || row < 0 || row >= m_model->entryCount())
+        return;
+    int anchor = m_selectionAnchorRow;
+    if (anchor < 0 || anchor >= m_model->entryCount())
+        anchor = currentRow() >= 0 ? currentRow() : row;
+    if (!additive)
+        m_selectedPaths.clear();
+    const int lo = std::min(anchor, row);
+    const int hi = std::max(anchor, row);
+    for (int i = lo; i <= hi; ++i)
+        m_selectedPaths.insert(m_model->entry(i).path);
+    applySelectionToModel();
+}
+
+void FilmstripWidget::ensureSelectionForRow(int row)
+{
+    if (!m_model || row < 0 || row >= m_model->entryCount())
+        return;
+    const QString path = m_model->entry(row).path;
+    if (!m_selectedPaths.contains(path)) {
+        m_selectedPaths.clear();
+        m_selectedPaths.insert(path);
+        m_selectionAnchorRow = row;
+        applySelectionToModel();
+    }
+}
+
 bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (m_view && watched == m_view->viewport()) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto* me = static_cast<QMouseEvent*>(event);
+            const QModelIndex idx = m_view->indexAt(me->position().toPoint());
+            const int row = idx.isValid() ? idx.row() : -1;
+            if (me->button() == Qt::RightButton) {
+                if (row >= 0) {
+                    setHoverRow(row);
+                    ensureSelectionForRow(row);
+                    emit contextMenuRequested(row, me->globalPosition().toPoint());
+                }
+                me->accept();
+                return true;
+            }
+            if (me->button() == Qt::LeftButton) {
+                m_leftPressed = true;
+                m_pressRow = row;
+                me->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto* me = static_cast<QMouseEvent*>(event);
+            if (me->button() == Qt::LeftButton && m_leftPressed) {
+                m_leftPressed = false;
+                const QModelIndex idx = m_view->indexAt(me->position().toPoint());
+                const int row = idx.isValid() ? idx.row() : -1;
+                const int pressRow = m_pressRow;
+                m_pressRow = -1;
+                if (row < 0 || row != pressRow) {
+                    me->accept();
+                    return true;
+                }
+                const Qt::KeyboardModifiers mods = me->modifiers();
+                const bool ctrl = mods.testFlag(Qt::ControlModifier);
+                const bool shift = mods.testFlag(Qt::ShiftModifier);
+                if (shift) {
+                    selectRangeToRow(row, ctrl);
+                } else if (ctrl) {
+                    toggleRowSelection(row);
+                } else {
+                    m_selectionAnchorRow = row;
+                    collapseSelectionToRow(row);
+                    emit rowActivated(row);
+                }
+                me->accept();
+                return true;
+            }
+        } else if (event->type() == QEvent::ContextMenu) {
+            // Right-click menus are opened from MouseButtonPress; swallow the
+            // follow-up context event so it cannot open a second menu.
+            event->accept();
+            return true;
+        }
+    }
+
     switch (event->type()) {
     case QEvent::Wheel: {
         if (watched == m_view->viewport() || watched == m_view || watched == this) {

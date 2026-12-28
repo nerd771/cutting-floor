@@ -24,7 +24,7 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.1.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.2.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
 
     if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion")))

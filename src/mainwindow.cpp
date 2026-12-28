@@ -10,6 +10,7 @@
 
 #include <QAbstractButton>
 #include <QAbstractFileIconProvider>
+#include <QAction>
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCloseEvent>
@@ -28,11 +29,15 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLineF>
+#include <QGuiApplication>
+#include <QMenu>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -261,6 +266,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_gridTimer->setInterval(420);
     m_toastTimer = new QTimer(this);
     m_toastTimer->setSingleShot(true);
+    m_thumbTimer = new QTimer(this);
+    m_thumbTimer->setSingleShot(true);
+    m_thumbTimer->setInterval(110);
 
     m_exportWatcher = new QFutureWatcher<cf::SaveResult>(this);
 
@@ -465,7 +473,7 @@ QWidget* MainWindow::buildLeftPanel()
     iconLabel->setPixmap(QIcon(QStringLiteral(":/icons/cutting-floor.svg")).pixmap(24, 24));
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_brandHeader);
     appTitle->setObjectName(QStringLiteral("appTitle"));
-    auto* versionLabel = new QLabel(QStringLiteral("1.1"), m_brandHeader);
+    auto* versionLabel = new QLabel(QStringLiteral("1.2"), m_brandHeader);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     header->addWidget(iconLabel, 0);
     header->addWidget(appTitle, 0);
@@ -911,6 +919,7 @@ void MainWindow::connectSignals()
             m_canvas->setGridVisible(false);
     });
     connect(m_toastTimer, &QTimer::timeout, this, [this]() { m_toastLabel->clear(); });
+    connect(m_thumbTimer, &QTimer::timeout, this, &MainWindow::updateActiveThumbnailNow);
 
     connect(m_exportWatcher, &QFutureWatcher<cf::SaveResult>::finished, this, &MainWindow::onExportFinished);
 
@@ -926,6 +935,7 @@ void MainWindow::connectSignals()
         if (row >= 0 && row < m_files.size() && row != m_currentIndex)
             showFrame(row);
     });
+    connect(m_filmstrip, &FilmstripWidget::contextMenuRequested, this, &MainWindow::showPhotoContextMenu);
 
     connect(m_folderTree, &QTreeView::clicked, this, [this](const QModelIndex& idx) {
         if (!idx.isValid() || !m_fsModel)
@@ -1055,6 +1065,13 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
         return;
     }
     const QString absFolder = QDir(fi.absoluteFilePath()).absolutePath();
+
+    // Keep unsaved edits of the outgoing photo and its filmstrip preview.
+    m_thumbTimer->stop();
+    if (m_frame.ok) {
+        updateActiveThumbnailNow();
+        saveCurrentSession();
+    }
 
     m_compareHeld = false;
     m_compareToggled = false;
@@ -1217,6 +1234,7 @@ void MainWindow::clearFrame(const QString& placeholder)
     m_straightenDragging = false;
     m_undoTimer->stop();
     m_gridTimer->stop();
+    m_thumbTimer->stop();
     m_undoStack.clear();
 
     m_syncingUi = true;
@@ -1246,10 +1264,18 @@ void MainWindow::showFrame(int index, bool forceReload)
         return;
     }
 
-    // Discard transient UI state from the previous frame.
+    // Remember the outgoing photo: commit pending slider changes, refresh its
+    // filmstrip preview and snapshot the full edit session (params + undo).
+    m_thumbTimer->stop();
+    if (m_frame.ok) {
+        updateActiveThumbnailNow();
+        saveCurrentSession();
+    }
+
+    // Discard transient UI state from the previous frame (crop mode, pickers,
+    // compare view). Edit parameters and undo history are restored below.
     m_undoTimer->stop();
     m_gridTimer->stop();
-    m_undoStack.clear();
     m_cropMode = false;
     m_pickMode = ImageCanvas::PickMode::None;
     m_straightenDragging = false;
@@ -1264,15 +1290,12 @@ void MainWindow::showFrame(int index, bool forceReload)
     m_pickWhiteBtn->setChecked(false);
     m_pickWbBtn->setChecked(false);
 
-    m_params = cf::EditParams{};
-    m_lastCommittedParams = m_params;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
-
     m_currentIndex = index;
-    m_filmstrip->setCurrentRow(index, true);
     const QString path = m_files.at(index);
+    m_syncingUi = true;
+    restoreSession(path);
+    m_syncingUi = false;
+    m_filmstrip->setCurrentRow(index, true);
     const QFileInfo fi(path);
     m_infoTitle->setText(fi.fileName());
     m_infoTitle->setToolTip(fi.absoluteFilePath());
@@ -1406,52 +1429,523 @@ void MainWindow::navigateFrame(int delta)
         showFrame(next);
 }
 
-void MainWindow::deleteCurrentPhoto()
+// ===========================================================================
+// Per-photo sessions, clipboard, live previews and photo context menu
+// ===========================================================================
+
+QString MainWindow::activePathKey() const
+{
+    if (!m_frame.ok)
+        return QString();
+    return QFileInfo(m_frame.path).absoluteFilePath();
+}
+
+void MainWindow::saveCurrentSession()
+{
+    if (!m_frame.ok)
+        return;
+    commitPendingUndo();
+    const QString key = activePathKey();
+    if (key.isEmpty())
+        return;
+    EditSession s;
+    s.params = m_params;
+    s.lastCommitted = m_lastCommittedParams;
+    s.undoStack = m_undoStack;
+    s.ratioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
+    if (m_params == cf::EditParams{} && s.undoStack.isEmpty() && s.ratioIndex <= 0)
+        m_sessions.remove(key);
+    else
+        m_sessions.insert(key, s);
+}
+
+bool MainWindow::restoreSession(const QString& path)
+{
+    const QString key = QFileInfo(path).absoluteFilePath();
+    cf::EditParams p;
+    cf::EditParams last;
+    QList<cf::EditParams> stack;
+    int ratio = 0;
+    bool restored = false;
+    const auto it = m_sessions.constFind(key);
+    if (it != m_sessions.constEnd()) {
+        p = it->params;
+        last = it->lastCommitted;
+        stack = it->undoStack;
+        ratio = it->ratioIndex;
+        restored = true;
+    }
+    m_params = p;
+    m_lastCommittedParams = last;
+    m_undoStack = stack;
+    syncControlsFromParams();
+    if (m_cropRatioCombo) {
+        const QSignalBlocker b(m_cropRatioCombo);
+        m_cropRatioCombo->setCurrentIndex(std::clamp(ratio, 0, 6));
+    }
+    if (m_canvas)
+        m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo ? m_cropRatioCombo->currentIndex() : 0));
+    return restored;
+}
+
+void MainWindow::eraseSession(const QString& path)
+{
+    if (path.isEmpty())
+        return;
+    const QString key = QFileInfo(path).absoluteFilePath();
+    m_sessions.remove(key);
+    ++m_thumbTokenCounter;
+    m_thumbTokens.insert(key, m_thumbTokenCounter);
+    if (m_filmstrip)
+        m_filmstrip->clearEditedThumbnail(key);
+}
+
+cf::EditParams MainWindow::paramsForPath(const QString& path)
+{
+    const QString key = QFileInfo(path).absoluteFilePath();
+    if (m_frame.ok && activePathKey() == key) {
+        commitPendingUndo();
+        return m_params;
+    }
+    const auto it = m_sessions.constFind(key);
+    return it != m_sessions.constEnd() ? it->params : cf::EditParams{};
+}
+
+void MainWindow::scheduleActiveThumbnailUpdate()
+{
+    if (!m_frame.ok || !m_thumbTimer)
+        return;
+    m_thumbTimer->start();
+}
+
+void MainWindow::updateActiveThumbnailNow()
+{
+    if (m_thumbTimer)
+        m_thumbTimer->stop();
+    if (!m_frame.ok || m_preview.isNull() || !m_filmstrip)
+        return;
+    const QString key = activePathKey();
+    if (key.isEmpty())
+        return;
+    ++m_thumbTokenCounter;
+    m_thumbTokens.insert(key, m_thumbTokenCounter);
+    if (m_params == cf::EditParams{}) {
+        m_filmstrip->clearEditedThumbnail(key);
+        return;
+    }
+    const QImage scaled = m_preview.scaled(280, 280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (!scaled.isNull())
+        m_filmstrip->setEditedThumbnail(key, scaled);
+}
+
+void MainWindow::refreshThumbnailForPath(const QString& path)
+{
+    const QString key = QFileInfo(path).absoluteFilePath();
+    if (m_frame.ok && activePathKey() == key) {
+        scheduleActiveThumbnailUpdate();
+        return;
+    }
+    const cf::EditParams p = paramsForPath(key);
+    const quint64 token = ++m_thumbTokenCounter;
+    m_thumbTokens.insert(key, token);
+    if (p == cf::EditParams{}) {
+        m_filmstrip->clearEditedThumbnail(key);
+        return;
+    }
+    (void)QtConcurrent::run(m_ioPool, [this, key, p, token]() {
+        QString err;
+        const QImage base = cf::ImageIO::decodeScaled(key, 360, &err);
+        QImage thumb;
+        if (!base.isNull()) {
+            const QImage geom = cf::ImagePipeline::applyGeometry(base, p, true);
+            if (!geom.isNull()) {
+                const QImage col = cf::ImagePipeline::applyColor(geom, p, 0.5);
+                if (!col.isNull())
+                    thumb = col.scaled(280, 280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+        }
+        QMetaObject::invokeMethod(this, [this, key, token, thumb]() {
+            if (m_thumbTokens.value(key) != token)
+                return;
+            if (m_frame.ok && activePathKey() == key) {
+                scheduleActiveThumbnailUpdate();
+                return;
+            }
+            if (thumb.isNull())
+                return;
+            if (paramsForPath(key) == cf::EditParams{})
+                m_filmstrip->clearEditedThumbnail(key);
+            else
+                m_filmstrip->setEditedThumbnail(key, thumb);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::copySettingsFromRow(int row)
+{
+    if (row < 0 || row >= m_files.size())
+        return;
+    const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
+    m_clipboardParams = paramsForPath(key);
+    m_hasClipboard = true;
+    if (m_frame.ok && activePathKey() == key) {
+        m_clipboardRatioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
+    } else {
+        const auto it = m_sessions.constFind(key);
+        m_clipboardRatioIndex = it != m_sessions.constEnd() ? std::clamp(it->ratioIndex, 0, 6) : 0;
+    }
+    showToast(QStringLiteral("Settings copied from %1").arg(QFileInfo(key).fileName()), 2300);
+}
+
+void MainWindow::pasteSettingsToSelected()
+{
+    if (!m_hasClipboard)
+        return;
+    const QList<int> rows = m_filmstrip->selectedRows();
+    if (rows.isEmpty())
+        return;
+    const int pastedRatio = (cropIsFull(m_clipboardParams.crop) && m_clipboardRatioIndex == 1) ? 1 : 0;
+    const QString activeKey = activePathKey();
+    int applied = 0;
+    for (int row : rows) {
+        if (row < 0 || row >= m_files.size())
+            continue;
+        const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
+        if (m_frame.ok && key == activeKey) {
+            commitPendingUndo();
+            if (m_cropMode)
+                exitCropMode(false);
+            if (m_params == m_clipboardParams) {
+                ++applied;
+                continue;
+            }
+            pushDiscreteUndo();
+            m_params = m_clipboardParams;
+            m_lastCommittedParams = m_params;
+            m_pickMode = ImageCanvas::PickMode::None;
+            m_canvas->setPickMode(ImageCanvas::PickMode::None);
+            m_syncingUi = true;
+            syncControlsFromParams();
+            if (m_cropRatioCombo) {
+                const QSignalBlocker b(m_cropRatioCombo);
+                m_cropRatioCombo->setCurrentIndex(pastedRatio);
+            }
+            m_canvas->setCropAspect(aspectForRatio(pastedRatio));
+            m_syncingUi = false;
+            rebuildImage(true);
+            updateInfoBar();
+            updateActionStates();
+            ++applied;
+        } else {
+            auto it = m_sessions.find(key);
+            const cf::EditParams oldParams = it != m_sessions.constEnd() ? it->params : cf::EditParams{};
+            if (oldParams == m_clipboardParams) {
+                ++applied;
+                continue;
+            }
+            if (it == m_sessions.constEnd())
+                it = m_sessions.insert(key, EditSession{});
+            EditSession& s = it.value();
+            s.undoStack.append(oldParams);
+            while (s.undoStack.size() > kUndoLimit)
+                s.undoStack.removeFirst();
+            s.params = m_clipboardParams;
+            s.lastCommitted = m_clipboardParams;
+            s.ratioIndex = pastedRatio;
+            refreshThumbnailForPath(key);
+            ++applied;
+        }
+    }
+    updateActionStates();
+    showToast(applied == 1 ? QStringLiteral("Settings pasted to 1 photo")
+                           : QStringLiteral("Settings pasted to %1 photos").arg(applied), 2500);
+}
+
+void MainWindow::showPhotoContextMenu(int clickedRow, const QPoint& globalPos)
+{
+    if (!m_filmstrip || m_files.isEmpty())
+        return;
+    QList<int> targets = m_filmstrip->selectedRows();
+    if (clickedRow < 0 || clickedRow >= m_files.size()) {
+        if (targets.isEmpty())
+            return;
+        clickedRow = targets.first();
+    }
+    if (!targets.contains(clickedRow))
+        targets = {clickedRow};
+    execPhotoMenu(clickedRow, targets, globalPos, -1);
+}
+
+void MainWindow::showCurrentPhotoActions()
 {
     if (!m_frame.ok || m_currentIndex < 0 || m_currentIndex >= m_files.size())
         return;
+    // Collapse any multi-selection to the photo currently being edited.
+    m_filmstrip->setCurrentRow(m_currentIndex, false);
+    execPhotoMenu(m_currentIndex, {m_currentIndex}, QPoint(), m_currentIndex);
+}
+
+void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, const QPoint& globalPos, int anchorAboveRow)
+{
+    QList<int> targets;
+    for (int r : targetRowsIn) {
+        if (r >= 0 && r < m_files.size() && !targets.contains(r))
+            targets.append(r);
+    }
+    if (targets.isEmpty())
+        return;
+    const int n = targets.size();
+
+    QMenu menu(this);
+    menu.setObjectName(QStringLiteral("photoMenu"));
+    menu.ensurePolished();
+    QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
+    copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
+    QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
+    pasteAct->setEnabled(m_hasClipboard);
+    menu.addSeparator();
+    QAction* saveAct = menu.addAction(n > 1 ? QStringLiteral("Save Copy (%1 photos)").arg(n) : QStringLiteral("Save Copy"));
+    saveAct->setEnabled(!m_exporting && !m_cropMode);
+    menu.addSeparator();
+    QAction* removeAct = menu.addAction(n > 1 ? QStringLiteral("Remove %1 Photos (keep source)").arg(n)
+                                              : QStringLiteral("Remove Photo (keep source)"));
+    removeAct->setEnabled(!m_exporting);
+    QAction* deleteAct = menu.addAction(n > 1 ? QStringLiteral("Delete %1 Photos + Source Files…").arg(n)
+                                              : QStringLiteral("Delete Photo + Source File…"));
+    deleteAct->setEnabled(!m_exporting);
+
+    QPoint pos = globalPos;
+    if (anchorAboveRow >= 0) {
+        const QSize hint = menu.sizeHint();
+        const QPoint top = m_filmstrip->thumbnailTopCenterGlobal(anchorAboveRow);
+        pos = top - QPoint(hint.width() / 2, hint.height() + 8);
+        QScreen* scr = QGuiApplication::screenAt(top);
+        if (!scr)
+            scr = QGuiApplication::primaryScreen();
+        if (scr) {
+            const QRect avail = scr->availableGeometry();
+            pos.setX(std::clamp(pos.x(), avail.left() + 4, std::max(avail.left() + 4, avail.right() - hint.width() - 4)));
+            pos.setY(std::clamp(pos.y(), avail.top() + 4, std::max(avail.top() + 4, avail.bottom() - hint.height() - 4)));
+        }
+    }
+    QAction* chosen = menu.exec(pos);
+    if (!chosen)
+        return;
+    if (chosen == copyAct)
+        copySettingsFromRow(clickedRow);
+    else if (chosen == pasteAct)
+        pasteSettingsToSelected();
+    else if (chosen == saveAct)
+        saveSelectedCopies(targets);
+    else if (chosen == removeAct)
+        removePhotos(targets, false);
+    else if (chosen == deleteAct)
+        removePhotos(targets, true);
+}
+
+void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
+{
+    if (rowsIn.isEmpty() || m_files.isEmpty())
+        return;
     if (m_exporting) {
-        showToast(QStringLiteral("Wait for the export to finish before deleting"), 2400);
+        showToast(QStringLiteral("Wait for the export to finish before deleting"), 2600);
         return;
     }
-    const QString path = m_frame.path;
-    const QString name = QFileInfo(path).fileName();
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Question);
-    box.setWindowTitle(QStringLiteral("Move to Trash"));
-    box.setText(QStringLiteral("Move \"%1\" to Trash?").arg(name));
-    box.setInformativeText(QStringLiteral("The file can be restored from the desktop Trash."));
-    QPushButton* cancelBtn = box.addButton(QStringLiteral("Cancel"), QMessageBox::RejectRole);
-    QPushButton* trashBtn = box.addButton(QStringLiteral("Move to Trash"), QMessageBox::DestructiveRole);
-    box.setDefaultButton(cancelBtn);
-    box.exec();
-    if (box.clickedButton() != trashBtn)
+    QList<int> rows;
+    for (int r : rowsIn) {
+        if (r >= 0 && r < m_files.size() && !rows.contains(r))
+            rows.append(r);
+    }
+    std::sort(rows.begin(), rows.end());
+    if (rows.isEmpty())
         return;
 
-    QString trashed;
-    if (!QFile::moveToTrash(path, &trashed)) {
-        showToast(QStringLiteral("Could not move %1 to Trash").arg(name), 5000);
+    if (deleteSourceFiles) {
+        const QString first = QFileInfo(m_files.at(rows.first())).fileName();
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Delete Photo + Source File"));
+        if (rows.size() == 1) {
+            box.setText(QStringLiteral("Delete \"%1\" together with its source file?").arg(first));
+            box.setInformativeText(QStringLiteral("The photo is removed from the filmstrip and its source file is moved to the desktop Trash. You can restore it from Trash."));
+        } else {
+            box.setText(QStringLiteral("Delete %1 photos together with their source files?").arg(rows.size()));
+            box.setInformativeText(QStringLiteral("The photos are removed from the filmstrip and their source files are moved to the desktop Trash. You can restore them from Trash."));
+        }
+        QPushButton* cancelBtn = box.addButton(QStringLiteral("Cancel"), QMessageBox::RejectRole);
+        QPushButton* delBtn = box.addButton(QStringLiteral("Move to Trash"), QMessageBox::DestructiveRole);
+        box.setDefaultButton(cancelBtn);
+        box.exec();
+        if (box.clickedButton() != delBtn)
+            return;
+    }
+
+    const QString activeKey = activePathKey();
+    const int oldActiveIndex = m_currentIndex;
+    QSet<int> removeSet;
+    QStringList removedNames;
+    QStringList failedNames;
+    bool activeRemoved = false;
+    for (int r : rows) {
+        const QString path = QFileInfo(m_files.at(r)).absoluteFilePath();
+        if (deleteSourceFiles) {
+            QString trashed;
+            if (!QFile::moveToTrash(path, &trashed)) {
+                failedNames << QFileInfo(path).fileName();
+                continue;
+            }
+        }
+        removeSet.insert(r);
+        removedNames << QFileInfo(path).fileName();
+        if (!activeKey.isEmpty() && path == activeKey)
+            activeRemoved = true;
+    }
+    if (removeSet.isEmpty()) {
+        showToast(QStringLiteral("Could not move to Trash: %1").arg(failedNames.join(QStringLiteral(", "))), 5500);
         return;
     }
-    m_frameCache.remove(path);
-    {
+
+    if (activeRemoved) {
+        // The active file is going away: drop its transient state without saving a session.
+        if (m_thumbTimer)
+            m_thumbTimer->stop();
+        m_undoTimer->stop();
+        m_gridTimer->stop();
+        m_undoStack.clear();
+        m_params = cf::EditParams{};
+        m_lastCommittedParams = m_params;
+        m_cropMode = false;
+        m_pickMode = ImageCanvas::PickMode::None;
+        m_straightenDragging = false;
+        m_compareHeld = false;
+        m_compareToggled = false;
+        if (m_beforeBadge)
+            m_beforeBadge->hide();
+        m_canvas->setPickMode(ImageCanvas::PickMode::None);
+        m_canvas->setCropMode(false);
+        m_canvas->setGridVisible(false);
+        m_frame = cf::LoadedFrame{};
+        m_geometryFull = QImage();
+        m_geometryRaw = QImage();
+        m_preview = QImage();
+        m_hasPreview = false;
+        m_loadingFrame = false;
+        ++m_loadSerial;
+        m_syncingUi = true;
+        syncControlsFromParams();
+        m_syncingUi = false;
+    } else {
+        m_thumbTimer->stop();
+        updateActiveThumbnailNow();
+        saveCurrentSession();
+    }
+
+    for (int r : removeSet) {
+        const QString path = QFileInfo(m_files.at(r)).absoluteFilePath();
+        eraseSession(path);
+        m_frameCache.remove(path);
         QMutexLocker lock(&m_inflightMutex);
         m_inflightPreloads.remove(path);
     }
 
-    const int oldIndex = m_currentIndex;
-    m_files.removeAt(oldIndex);
-    if (m_files.isEmpty()) {
-        m_currentIndex = -1;
-        m_filmstrip->setFiles({}, -1);
+    QStringList newFiles;
+    QList<int> keptOldIndices;
+    for (int i = 0; i < m_files.size(); ++i) {
+        if (!removeSet.contains(i)) {
+            newFiles.append(m_files.at(i));
+            keptOldIndices.append(i);
+        }
+    }
+
+    int nextNew = -1;
+    if (!activeRemoved && oldActiveIndex >= 0)
+        nextNew = keptOldIndices.indexOf(oldActiveIndex);
+    if (nextNew < 0) {
+        int chosenOld = -1;
+        for (int oldIdx : keptOldIndices) {
+            if (oldIdx > oldActiveIndex) {
+                chosenOld = oldIdx;
+                break;
+            }
+        }
+        if (chosenOld < 0) {
+            for (int k = keptOldIndices.size() - 1; k >= 0; --k) {
+                if (keptOldIndices.at(k) < oldActiveIndex) {
+                    chosenOld = keptOldIndices.at(k);
+                    break;
+                }
+            }
+        }
+        if (chosenOld < 0 && !keptOldIndices.isEmpty())
+            chosenOld = keptOldIndices.first();
+        if (chosenOld >= 0)
+            nextNew = keptOldIndices.indexOf(chosenOld);
+    }
+
+    m_files = newFiles;
+    m_currentIndex = -1;
+    m_filmstrip->setFiles(m_files, nextNew);
+    if (m_files.isEmpty())
         clearFrame(QStringLiteral("No photos in this folder"));
-        showToast(QStringLiteral("Moved %1 to Trash").arg(name));
+    else
+        showFrame(nextNew >= 0 ? nextNew : 0);
+
+    const int removedCount = removedNames.size();
+    QString message;
+    if (deleteSourceFiles) {
+        message = removedCount == 1 ? QStringLiteral("Moved \"%1\" + source file to Trash").arg(removedNames.first())
+                                    : QStringLiteral("Moved %1 photos + source files to Trash").arg(removedCount);
+    } else {
+        message = removedCount == 1 ? QStringLiteral("Removed \"%1\" from filmstrip (source file kept)").arg(removedNames.first())
+                                    : QStringLiteral("Removed %1 photos from filmstrip (source files kept)").arg(removedCount);
+    }
+    if (!failedNames.isEmpty())
+        message += QStringLiteral(" · failed: %1").arg(failedNames.join(QStringLiteral(", ")));
+    showToast(message, failedNames.isEmpty() ? 3600 : 6000);
+}
+
+void MainWindow::saveSelectedCopies(const QList<int>& rowsIn)
+{
+    if (!m_frame.ok || m_exporting)
+        return;
+    if (m_cropMode) {
+        showToast(QStringLiteral("Apply or cancel the crop before saving"), 2200);
         return;
     }
-    const int next = std::clamp(oldIndex, 0, int(m_files.size()) - 1);
-    m_filmstrip->setFiles(m_files, next);
-    showFrame(next);
-    showToast(QStringLiteral("Moved %1 to Trash").arg(name));
+    QList<int> rows;
+    for (int r : rowsIn) {
+        if (r >= 0 && r < m_files.size() && !rows.contains(r))
+            rows.append(r);
+    }
+    if (rows.isEmpty())
+        return;
+    commitPendingUndo();
+
+    cf::ExportOptions opt;
+    opt.format = QStringLiteral("jpg");
+    opt.quality = m_qualitySpin->value();
+    opt.compression = -1;
+    opt.maxLongEdge = 0;
+    opt.targetSizeKb = 0;
+
+    QList<ExportJob> jobs;
+    for (int r : rows) {
+        const QString src = QFileInfo(m_files.at(r)).absoluteFilePath();
+        if (!QFileInfo::exists(src))
+            continue;
+        ExportJob job;
+        job.sourcePath = src;
+        job.targetPath = cf::ImageIO::editedCopyPath(src);
+        job.params = paramsForPath(src);
+        job.options = opt;
+        job.overwriteOriginal = false;
+        job.isCopy = true;
+        job.requestedQuality = opt.quality;
+        jobs.append(job);
+    }
+    if (jobs.isEmpty())
+        return;
+    enqueueExportJobs(jobs, jobs.size() > 1);
 }
 
 // ===========================================================================
@@ -1500,6 +1994,7 @@ void MainWindow::rebuildImage(bool geometryDirty)
         m_canvas->setImage(m_preview);
     }
     updateHistogram();
+    scheduleActiveThumbnailUpdate();
 }
 
 void MainWindow::updateCompareView()
@@ -2385,53 +2880,139 @@ void MainWindow::requestOverwrite()
 
 void MainWindow::startExport(const QString& targetPath, bool overwriteOriginal)
 {
-    cf::ExportOptions options;
-    options.format = QStringLiteral("jpg");
-    options.quality = m_qualitySpin->value();
-    options.compression = -1;
-    options.maxLongEdge = 0;
-    options.targetSizeKb = 0;
-    startExportWithOptions(targetPath, options, overwriteOriginal);
+    if (!m_frame.ok || m_exporting)
+        return;
+    ExportJob job;
+    job.sourcePath = m_frame.path;
+    job.targetPath = targetPath;
+    job.params = m_params;
+    job.options.format = QStringLiteral("jpg");
+    job.options.quality = m_qualitySpin->value();
+    job.options.compression = -1;
+    job.options.maxLongEdge = 0;
+    job.options.targetSizeKb = 0;
+    job.overwriteOriginal = overwriteOriginal;
+    job.isCopy = !overwriteOriginal;
+    job.requestedQuality = job.options.quality;
+    enqueueExportJobs({job}, false);
 }
 
 void MainWindow::startExportWithOptions(const QString& targetPath, const cf::ExportOptions& options, bool overwriteOriginal)
 {
     if (!m_frame.ok || m_exporting)
         return;
-    const QString source = m_frame.path;
-    const cf::EditParams params = m_params;
-    cf::ExportOptions opts = options;
-    opts.format = cf::ImageIO::defaultExtensionForFormat(opts.format);
+    ExportJob job;
+    job.sourcePath = m_frame.path;
+    job.targetPath = targetPath;
+    job.params = m_params;
+    job.options = options;
+    job.options.format = cf::ImageIO::defaultExtensionForFormat(options.format);
+    job.overwriteOriginal = overwriteOriginal;
+    job.isCopy = !overwriteOriginal;
+    job.requestedQuality = options.quality;
+    enqueueExportJobs({job}, false);
+}
 
+void MainWindow::enqueueExportJobs(const QList<ExportJob>& jobs, bool batchMode)
+{
+    if (jobs.isEmpty() || m_exporting)
+        return;
+    m_exportQueue = jobs;
+    m_batchExport = batchMode;
+    m_batchTotal = jobs.size();
+    m_batchDone = 0;
+    m_batchFailed = 0;
+    m_batchBytes = 0;
+    m_batchErrors.clear();
+    startNextExportJob();
+}
+
+void MainWindow::startNextExportJob()
+{
+    if (m_exportQueue.isEmpty())
+        return;
+    const ExportJob job = m_exportQueue.takeFirst();
+    m_currentExportJob = job;
     m_exporting = true;
-    m_exportTarget = targetPath;
-    m_exportFormat = opts.format;
-    m_exportRequestedQuality = opts.quality;
-    m_exportOverwrite = overwriteOriginal;
-    updateActionStates();
-    const QString fmtName = cf::ImageIO::formatDisplayName(opts.format);
-    showToast(overwriteOriginal
-                  ? QStringLiteral("Overwriting original at full resolution…")
-                  : QStringLiteral("Exporting %1 at full resolution…").arg(fmtName),
-              30000);
+    m_exportTarget = job.targetPath;
+    m_exportFormat = cf::ImageIO::defaultExtensionForFormat(job.options.format);
+    m_exportRequestedQuality = job.requestedQuality;
+    m_exportOverwrite = job.overwriteOriginal;
 
-    m_exportWatcher->setFuture(QtConcurrent::run(m_exportPool, [source, params, opts, targetPath]() -> cf::SaveResult {
-        return cf::ImageIO::exportEditedWithOptions(source, params, opts, targetPath);
+    if (m_exportProgress) {
+        if (m_batchExport) {
+            m_exportProgress->setRange(0, std::max(1, m_batchTotal));
+            m_exportProgress->setValue(m_batchDone);
+        } else {
+            m_exportProgress->setRange(0, 0);
+        }
+    }
+    updateActionStates();
+    if (m_batchExport) {
+        showToast(QStringLiteral("Saving copies… %1 / %2").arg(m_batchDone + 1).arg(m_batchTotal), 30000);
+    } else if (job.overwriteOriginal) {
+        showToast(QStringLiteral("Overwriting original at full resolution…"), 30000);
+    } else {
+        showToast(QStringLiteral("Exporting %1 at full resolution…").arg(cf::ImageIO::formatDisplayName(m_exportFormat)), 30000);
+    }
+    m_exportWatcher->setFuture(QtConcurrent::run(m_exportPool, [job]() -> cf::SaveResult {
+        return cf::ImageIO::exportEditedWithOptions(job.sourcePath, job.params, job.options, job.targetPath);
     }));
 }
 
 void MainWindow::onExportFinished()
 {
     const cf::SaveResult res = m_exportWatcher->result();
-    const bool wasOverwrite = m_exportOverwrite;
-    const QString target = m_exportTarget;
-    const QString requestedFormat = m_exportFormat;
-    const int requestedQuality = m_exportRequestedQuality;
+    const ExportJob job = m_currentExportJob;
+
+    if (m_batchExport) {
+        ++m_batchDone;
+        if (res.ok) {
+            m_batchBytes += res.bytes;
+        } else {
+            ++m_batchFailed;
+            m_batchErrors << QStringLiteral("%1: %2").arg(QFileInfo(job.sourcePath).fileName(), res.error);
+        }
+        if (!m_exportQueue.isEmpty()) {
+            startNextExportJob();
+            return;
+        }
+        // Batch finished.
+        m_exporting = false;
+        m_batchExport = false;
+        m_exportQueue.clear();
+        m_currentExportJob = ExportJob{};
+        m_exportTarget.clear();
+        m_exportOverwrite = false;
+        m_exportFormat = QStringLiteral("jpg");
+        m_exportRequestedQuality = 0;
+        if (m_exportProgress)
+            m_exportProgress->setRange(0, 0);
+        updateActionStates();
+        const int okCount = m_batchTotal - m_batchFailed;
+        if (m_batchFailed == 0) {
+            showToast(okCount == 1 ? QStringLiteral("Saved 1 copy · %1").arg(formatBytes(m_batchBytes))
+                                   : QStringLiteral("Saved %1 copies · %2").arg(okCount).arg(formatBytes(m_batchBytes)), 4800);
+        } else {
+            showToast(QStringLiteral("Saved %1 of %2 copies · %3 failed").arg(okCount).arg(m_batchTotal).arg(m_batchFailed), 6500);
+            if (m_toastLabel)
+                m_toastLabel->setToolTip(m_batchErrors.join(QLatin1Char('\n')));
+        }
+        return;
+    }
+
+    // Single export.
+    const bool wasOverwrite = job.overwriteOriginal;
+    const QString target = job.targetPath;
+    const int requestedQuality = job.requestedQuality;
     m_exporting = false;
     m_exportOverwrite = false;
     m_exportTarget.clear();
     m_exportFormat = QStringLiteral("jpg");
     m_exportRequestedQuality = 0;
+    m_currentExportJob = ExportJob{};
+    if (m_exportProgress)
+        m_exportProgress->setRange(0, 0);
 
     if (!res.ok) {
         updateActionStates();
@@ -2440,7 +3021,7 @@ void MainWindow::onExportFinished()
     }
 
     updateActionStates();
-    const QString fmt = res.format.isEmpty() ? requestedFormat : res.format;
+    const QString fmt = res.format.isEmpty() ? cf::ImageIO::defaultExtensionForFormat(job.options.format) : res.format;
     if (wasOverwrite) {
         showToast(QStringLiteral("Overwrote original · %1 × %2 · %3")
                       .arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4200);
@@ -2470,18 +3051,37 @@ void MainWindow::onExportFinished()
 void MainWindow::afterOriginalOverwritten(const QString& path)
 {
     const QString abs = QFileInfo(path).absoluteFilePath();
+    const bool isCurrent = m_frame.ok && activePathKey() == abs;
     m_frameCache.remove(abs);
     {
         QMutexLocker lock(&m_inflightMutex);
         m_inflightPreloads.remove(abs);
     }
-    // Refresh thumbnails (mtime/size changed on disk).
-    const bool isCurrent = m_frame.ok && QFileInfo(m_frame.path).absoluteFilePath() == abs;
     if (isCurrent) {
+        // The overwritten pixels now contain the edits: drop the old session and
+        // reload the file from disk with neutral settings.
+        if (m_thumbTimer)
+            m_thumbTimer->stop();
+        m_undoTimer->stop();
+        m_gridTimer->stop();
+        m_undoStack.clear();
+        m_params = cf::EditParams{};
+        m_lastCommittedParams = m_params;
+        m_sessions.remove(abs);
+        ++m_thumbTokenCounter;
+        m_thumbTokens.insert(abs, m_thumbTokenCounter);
+        m_filmstrip->clearEditedThumbnail(abs);
+        // Mark the in-memory frame empty so showFrame() does not snapshot the old edits.
+        m_frame = cf::LoadedFrame{};
+        m_geometryFull = QImage();
+        m_geometryRaw = QImage();
+        m_preview = QImage();
+        m_hasPreview = false;
         const int idx = m_currentIndex;
         m_filmstrip->setFiles(m_files, idx);
-        showFrame(idx, true); // reload the freshly overwritten pixels, neutral edits
+        showFrame(idx, true);
     } else {
+        eraseSession(abs);
         m_filmstrip->setFiles(m_files, m_currentIndex);
     }
 }
@@ -2677,6 +3277,14 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         return true;
     }
     if (ctrl && !alt && !meta) {
+        if (key == Qt::Key_A && !shift && !isTextInput(QApplication::focusWidget())) {
+            if (m_filmstrip->count() > 0) {
+                m_filmstrip->selectAll();
+                showToast(QStringLiteral("Selected all %1 photos — right-click a thumbnail to save, copy settings or delete")
+                              .arg(m_filmstrip->count()), 3400);
+            }
+            return true;
+        }
         if (key == Qt::Key_S) {
             if (shift)
                 requestOverwrite();
@@ -2777,8 +3385,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             m_canvas->toggleFitActual();
         return true;
     }
-    if (key == Qt::Key_Delete) {
-        deleteCurrentPhoto();
+    if (key == Qt::Key_Delete || key == Qt::Key_Backspace) {
+        showCurrentPhotoActions();
         return true;
     }
     return QMainWindow::eventFilter(watched, event);
