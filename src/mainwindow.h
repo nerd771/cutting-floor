@@ -12,6 +12,7 @@
 #include <QMainWindow>
 #include <QHash>
 #include <QMutex>
+#include <QPointF>
 #include <QSet>
 #include <QStringList>
 
@@ -34,6 +35,8 @@ class QWidget;
 class HistogramWidget;
 class ParamSlider;
 class FilmstripWidget;
+class WindowButton;
+class QEvent;
 
 struct FolderScanResult {
     int generation = 0;
@@ -124,8 +127,15 @@ private:
 
     // --- rotate / BW ---
     void rotateQuarter(int direction);
+    void onLevelPicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees);
     void onBwToggled(bool checked);
     void resetMoriyamaPreset();
+
+    // --- frameless window chrome ---
+    void toggleMaximized();
+    void updateWindowButtons();
+    bool handleWindowDragEvent(QObject* watched, QEvent* event);
+    bool handleWindowResizePress(QEvent* event);
 
     // --- compare / zoom / fullscreen ---
     bool compareActive() const { return m_compareHeld || m_compareToggled; }
@@ -135,8 +145,10 @@ private:
 
     // --- export ---
     void saveCopy();
+    void exportAs();
     void requestOverwrite();
     void startExport(const QString& targetPath, bool overwriteOriginal);
+    void startExportWithOptions(const QString& targetPath, const cf::ExportOptions& options, bool overwriteOriginal);
     void onExportFinished();
     void afterOriginalOverwritten(const QString& path);
 
@@ -154,8 +166,16 @@ private:
     QLabel* m_zoomLabel = nullptr;
     QPushButton* m_fitBtn = nullptr;
     QPushButton* m_actualBtn = nullptr;
+    WindowButton* m_minBtn = nullptr;
+    WindowButton* m_maxBtn = nullptr;
+    WindowButton* m_closeBtn = nullptr;
+    bool m_dragPending = false;
+    bool m_manualWindowMove = false;
+    QPointF m_dragPressGlobal;
+    QPointF m_windowMoveOffset;
 
     // --- widgets: left panel ---
+    QWidget* m_brandHeader = nullptr;
     QWidget* m_leftPanel = nullptr;
     QSplitter* m_mainSplitter = nullptr;
     QSplitter* m_leftSplitter = nullptr;
@@ -165,6 +185,8 @@ private:
 
     ParamSlider* m_brightness = nullptr;
     ParamSlider* m_contrast = nullptr;
+    ParamSlider* m_highlights = nullptr;
+    ParamSlider* m_shadows = nullptr;
     ParamSlider* m_blackPoint = nullptr;
     ParamSlider* m_whitePoint = nullptr;
     ParamSlider* m_temp = nullptr;
@@ -189,6 +211,7 @@ private:
 
     QPushButton* m_rotLeftBtn = nullptr;
     QPushButton* m_rotRightBtn = nullptr;
+    QPushButton* m_levelBtn = nullptr;
 
     QPushButton* m_bwToggleBtn = nullptr;
     QWidget* m_bwPanel = nullptr;
@@ -197,6 +220,7 @@ private:
 
     QSpinBox* m_qualitySpin = nullptr;
     QPushButton* m_saveCopyBtn = nullptr;
+    QPushButton* m_exportAsBtn = nullptr;
     QPushButton* m_overwriteBtn = nullptr;
     QPushButton* m_resetAllBtn = nullptr;
     QProgressBar* m_exportProgress = nullptr;
@@ -252,5 +276,7 @@ private:
     // --- state: export ---
     bool m_exporting = false;
     QString m_exportTarget;
+    QString m_exportFormat = QStringLiteral("jpg");
+    int m_exportRequestedQuality = 0;
     bool m_exportOverwrite = false;
 };

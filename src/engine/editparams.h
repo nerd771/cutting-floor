@@ -13,6 +13,8 @@ namespace cf {
 struct EditParams {
     int brightness = 0;   // -100..100
     int contrast = 0;     // -100..100
+    int highlights = 0;   // -100..100  (negative recovers/darkens bright areas)
+    int shadows = 0;      // -100..100  (positive lifts shadows, negative deepens them)
     int blackPoint = 0;   // 0..100  (0 = no clipping)
     int whitePoint = 100; // 0..100  (100 = no clipping)
 
@@ -33,6 +35,7 @@ struct EditParams {
     bool operator==(const EditParams& o) const
     {
         return brightness == o.brightness && contrast == o.contrast
+            && highlights == o.highlights && shadows == o.shadows
             && blackPoint == o.blackPoint && whitePoint == o.whitePoint
             && temp == o.temp && tint == o.tint
             && quarterTurns == o.quarterTurns

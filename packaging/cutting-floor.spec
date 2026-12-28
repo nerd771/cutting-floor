@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
-Summary:        Minimal darkroom photo editor with a Daido Moriyama black-and-white look
+Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -21,20 +21,25 @@ BuildRequires:  desktop-file-utils
 
 Requires:       qt6-qtbase
 Requires:       qt6-qtsvg
+Requires:       qt6-qtimageformats
 Requires:       exiv2-libs
 Requires:       libjpeg-turbo
 Requires:       hicolor-icon-theme
 
 %description
 Cutting Floor is a fast, minimalist darkroom for JPEG photos from old digital
-cameras. Everything lives in one pure-black window: a live RGB and luma
-histogram with clipping readouts, levels, white balance, interactive crop and
-straighten, and a Daido Moriyama-inspired black-and-white mode with hard
-contrast and deterministic film grain.
+cameras. Everything lives in one frameless graphite-dark window with custom
+window controls: a live RGB and luma histogram with clipping readouts,
+brightness, contrast, highlights, shadows, levels with Pick Black / Pick White
+eyedroppers, white balance, interactive crop and straighten, a Level horizon
+tool, and a Daido Moriyama-inspired black-and-white mode with hard contrast
+and deterministic film grain.
 
 Proxies are decoded at DCT scale with libjpeg-turbo and kept in an LRU cache,
-while full-resolution export runs on a background thread and preserves EXIF,
-IPTC and XMP metadata through Exiv2. Supports JPEG, PNG, WebP and BMP.
+while full-resolution export runs on a background thread. Save Copy produces a
+JPEG copy; Export As supports JPEG, PNG, WebP and TIFF with long-edge resizing,
+quality / compression control and target file-size fitting. EXIF, IPTC and XMP
+metadata are preserved through Exiv2. Supports JPEG, PNG, WebP and BMP input.
 
 %prep
 %autosetup
@@ -60,5 +65,16 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.1.0-1
+- Add Highlights and Shadows tone controls (colour and Moriyama BW pipelines)
+- Add horizon Level tool: draw a line on the photo to straighten it within frame
+- Add Export As dialog: JPEG/PNG/WebP/TIFF, long-edge resize, quality or PNG
+  compression, optional target file-size fitting with automatic quality search
+- Frameless window with custom minimize/maximize/close controls, drag areas and
+  edge resizing via system move/resize
+- Switch to a dark graphite theme with larger, higher-contrast typography
+- Make Pick Black / Pick White eyedropper buttons explicit in the Levels row
+- Require qt6-qtimageformats for WebP/TIFF export
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.0.0-1
 - Initial release of Cutting Floor 1.0.0

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "imagecanvas.h"
 
+#include <QFontMetrics>
 #include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
@@ -12,6 +13,8 @@
 #include <cmath>
 
 namespace {
+constexpr double kRadToDeg = 57.2957795130823208768;
+const QColor kCanvasBg(0x12, 0x12, 0x12);
 inline double clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
 
 QRectF sanitizeCrop(const QRectF& r)
@@ -219,6 +222,7 @@ void ImageCanvas::setCropMode(bool enabled, const QRectF& currentCropNormalized)
     if (enabled) {
         m_cropNorm = sanitizeCrop(currentCropNormalized);
         m_pickMode = PickMode::None;
+        m_levelDragging = false;
         m_fitMode = true;
         m_zoom = 1.0;
         if (!m_image.isNull())
@@ -268,9 +272,12 @@ void ImageCanvas::setGridVisible(bool visible)
 
 void ImageCanvas::setPickMode(PickMode mode)
 {
+    if (m_cropMode && mode != PickMode::None)
+        mode = PickMode::None;
     m_pickMode = mode;
-    if (mode != PickMode::None && m_cropMode)
-        return;
+    m_levelDragging = false;
+    if (mode != PickMode::None)
+        m_panning = false;
     updateHoverCursor(mapFromGlobal(QCursor::pos()));
     update();
 }
@@ -526,10 +533,10 @@ void ImageCanvas::drawThirds(QPainter& p, const QRectF& r, int alpha) const
 void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter p(this);
-    p.fillRect(rect(), Qt::black);
+    p.fillRect(rect(), kCanvasBg);
 
     if (m_image.isNull()) {
-        p.setPen(QColor(86, 86, 86));
+        p.setPen(QColor(158, 158, 158));
         QFont f = font();
         f.setPointSizeF(f.pointSizeF() * 1.05);
         f.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
@@ -541,6 +548,59 @@ void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
     const QRectF ir = imageRect();
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
     p.drawImage(ir, m_image);
+
+    if (m_pickMode == PickMode::Level && m_levelDragging) {
+        auto toWidget = [&ir](const QPointF& n) {
+            return QPointF(ir.left() + n.x() * ir.width(), ir.top() + n.y() * ir.height());
+        };
+        const QPointF a = toWidget(m_levelStartNorm);
+        const QPointF b = toWidget(m_levelCurrentNorm);
+        const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_image.width();
+        const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_image.height();
+        double angle = std::atan2(dy, dx) * kRadToDeg;
+        if (angle > 90.0)
+            angle -= 180.0;
+        else if (angle < -90.0)
+            angle += 180.0;
+
+        p.save();
+        p.setClipRect(ir);
+        // Dashed horizontal reference through the starting point.
+        QPen guide(QColor(255, 255, 255, 110));
+        guide.setStyle(Qt::DashLine);
+        guide.setWidthF(1.0);
+        p.setPen(guide);
+        p.drawLine(QPointF(ir.left(), a.y()), QPointF(ir.right(), a.y()));
+        // Picked reference line with endpoint dots.
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPen line(QColor(255, 255, 255, 245));
+        line.setWidthF(2.0);
+        p.setPen(line);
+        p.drawLine(a, b);
+        p.setPen(QPen(QColor(20, 20, 20), 1.5));
+        p.setBrush(QColor(255, 255, 255, 250));
+        p.drawEllipse(a, 4.5, 4.5);
+        p.drawEllipse(b, 4.5, 4.5);
+        // Readout badge near the middle of the line.
+        const QString text = QString::number(angle, 'f', 1) + QStringLiteral("°");
+        QFont badgeFont = font();
+        badgeFont.setPointSizeF(9.0);
+        badgeFont.setBold(true);
+        const QFontMetrics fm(badgeFont);
+        const double bw = fm.horizontalAdvance(text) + 14.0;
+        const double bh = fm.height() + 6.0;
+        QPointF badge(a.x() + (b.x() - a.x()) * 0.5 - bw / 2.0, a.y() + (b.y() - a.y()) * 0.5 - bh - 12.0);
+        badge.setX(std::clamp(badge.x(), ir.left() + 4.0, std::max(ir.left() + 4.0, ir.right() - bw - 4.0)));
+        badge.setY(std::clamp(badge.y(), ir.top() + 4.0, std::max(ir.top() + 4.0, ir.bottom() - bh - 4.0)));
+        const QRectF badgeRect(badge.x(), badge.y(), bw, bh);
+        p.setPen(QPen(QColor(84, 84, 84), 1.0));
+        p.setBrush(QColor(30, 30, 30, 238));
+        p.drawRoundedRect(badgeRect, 3.0, 3.0);
+        p.setFont(badgeFont);
+        p.setPen(QColor(250, 250, 250));
+        p.drawText(badgeRect, Qt::AlignCenter, text);
+        p.restore();
+    }
 
     if (m_cropMode) {
         const QRectF cr = normToScreen(m_cropNorm);
@@ -614,6 +674,22 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
     }
     const QPointF pos = event->position();
 
+    if (m_pickMode == PickMode::Level && event->button() == Qt::LeftButton) {
+        const QRectF ir = imageRect();
+        if (!ir.contains(pos)) {
+            event->accept();
+            return;
+        }
+        const QPointF img = widgetToImage(pos);
+        m_levelStartNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+        m_levelCurrentNorm = m_levelStartNorm;
+        m_levelStartWidget = m_levelCurrentWidget = pos;
+        m_levelDragging = true;
+        update();
+        event->accept();
+        return;
+    }
+
     if (m_pickMode != PickMode::None && event->button() == Qt::LeftButton) {
         const QPointF img = widgetToImage(pos);
         const double nx = img.x() / m_image.width();
@@ -677,6 +753,19 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
         return;
     const QPointF pos = event->position();
 
+    if (m_pickMode == PickMode::Level) {
+        if (m_levelDragging) {
+            const QRectF ir = imageRect();
+            const QPointF img = widgetToImage(pos);
+            m_levelCurrentNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+            m_levelCurrentWidget = QPointF(std::clamp(pos.x(), ir.left(), ir.right()),
+                                           std::clamp(pos.y(), ir.top(), ir.bottom()));
+            update();
+        }
+        event->accept();
+        return;
+    }
+
     if (m_panning) {
         const QPointF delta = pos - m_lastPanPos;
         m_lastPanPos = pos;
@@ -710,6 +799,20 @@ void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
 {
     if (event->button() != Qt::LeftButton) {
         QWidget::mouseReleaseEvent(event);
+        return;
+    }
+    if (m_pickMode == PickMode::Level) {
+        if (m_levelDragging) {
+            m_levelDragging = false;
+            const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_image.width();
+            const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_image.height();
+            if (std::hypot(dx, dy) >= 12.0) {
+                const double angle = std::atan2(dy, dx) * kRadToDeg;
+                emit levelLinePicked(m_levelStartNorm, m_levelCurrentNorm, angle);
+            }
+            update();
+        }
+        event->accept();
         return;
     }
     if (m_panning) {

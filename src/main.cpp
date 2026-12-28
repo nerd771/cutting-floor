@@ -24,37 +24,37 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.1.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
 
     if (QStyle* fusion = QStyleFactory::create(QStringLiteral("Fusion")))
         app.setStyle(fusion);
 
     QPalette pal;
-    pal.setColor(QPalette::Window, QColor(0, 0, 0));
-    pal.setColor(QPalette::WindowText, QColor(0xD0, 0xD0, 0xD0));
-    pal.setColor(QPalette::Base, QColor(0, 0, 0));
-    pal.setColor(QPalette::AlternateBase, QColor(0x0B, 0x0B, 0x0B));
-    pal.setColor(QPalette::Text, QColor(0xD0, 0xD0, 0xD0));
-    pal.setColor(QPalette::Button, QColor(0x0F, 0x0F, 0x0F));
-    pal.setColor(QPalette::ButtonText, QColor(0xD0, 0xD0, 0xD0));
+    pal.setColor(QPalette::Window, QColor(0x18, 0x18, 0x18));
+    pal.setColor(QPalette::WindowText, QColor(0xEC, 0xEC, 0xEC));
+    pal.setColor(QPalette::Base, QColor(0x12, 0x12, 0x12));
+    pal.setColor(QPalette::AlternateBase, QColor(0x1C, 0x1C, 0x1C));
+    pal.setColor(QPalette::Text, QColor(0xEC, 0xEC, 0xEC));
+    pal.setColor(QPalette::Button, QColor(0x22, 0x22, 0x22));
+    pal.setColor(QPalette::ButtonText, QColor(0xEC, 0xEC, 0xEC));
     pal.setColor(QPalette::BrightText, QColor(0xFF, 0xFF, 0xFF));
-    pal.setColor(QPalette::Highlight, QColor(0xEA, 0xEA, 0xEA));
-    pal.setColor(QPalette::HighlightedText, QColor(0, 0, 0));
-    pal.setColor(QPalette::ToolTipBase, QColor(0x0B, 0x0B, 0x0B));
-    pal.setColor(QPalette::ToolTipText, QColor(0xC8, 0xC8, 0xC8));
-    pal.setColor(QPalette::PlaceholderText, QColor(0x66, 0x66, 0x66));
-    pal.setColor(QPalette::Mid, QColor(0x22, 0x22, 0x22));
-    pal.setColor(QPalette::Dark, QColor(0, 0, 0));
-    pal.setColor(QPalette::Light, QColor(0x33, 0x33, 0x33));
-    pal.setColor(QPalette::Shadow, QColor(0, 0, 0));
-    pal.setColor(QPalette::Disabled, QPalette::WindowText, QColor(0x55, 0x55, 0x55));
-    pal.setColor(QPalette::Disabled, QPalette::Text, QColor(0x55, 0x55, 0x55));
-    pal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(0x50, 0x50, 0x50));
+    pal.setColor(QPalette::Highlight, QColor(0xF0, 0xF0, 0xF0));
+    pal.setColor(QPalette::HighlightedText, QColor(0x11, 0x11, 0x11));
+    pal.setColor(QPalette::ToolTipBase, QColor(0x22, 0x22, 0x22));
+    pal.setColor(QPalette::ToolTipText, QColor(0xEC, 0xEC, 0xEC));
+    pal.setColor(QPalette::PlaceholderText, QColor(0x9C, 0x9C, 0x9C));
+    pal.setColor(QPalette::Mid, QColor(0x3A, 0x3A, 0x3A));
+    pal.setColor(QPalette::Dark, QColor(0x14, 0x14, 0x14));
+    pal.setColor(QPalette::Light, QColor(0x44, 0x44, 0x44));
+    pal.setColor(QPalette::Shadow, QColor(0x0E, 0x0E, 0x0E));
+    pal.setColor(QPalette::Disabled, QPalette::WindowText, QColor(0x7A, 0x7A, 0x7A));
+    pal.setColor(QPalette::Disabled, QPalette::Text, QColor(0x7A, 0x7A, 0x7A));
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(0x72, 0x72, 0x72));
     app.setPalette(pal);
 
     QFont font(QStringLiteral("Noto Sans"));
-    font.setPointSizeF(9.0);
+    font.setPointSizeF(9.5);
     font.setHintingPreference(QFont::PreferFullHinting);
     app.setFont(font);
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/cutting-floor.svg")));

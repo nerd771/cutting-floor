@@ -3,6 +3,7 @@
 
 #include "engine/histogramdata.h"
 #include "engine/imagepipeline.h"
+#include "ui/exportdialog.h"
 #include "ui/filmstrip.h"
 #include "ui/histogramwidget.h"
 #include "ui/paramslider.h"
@@ -15,6 +16,7 @@
 #include <QCollator>
 #include <QComboBox>
 #include <QDir>
+#include <QEnterEvent>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
@@ -22,11 +24,12 @@
 #include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
-#include <QImageReader>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLineF>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QProgressBar>
 #include <QPushButton>
@@ -41,6 +44,7 @@
 #include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
+#include <QWindow>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
@@ -82,10 +86,97 @@ QPushButton* makeMiniButton(const QString& text, const QString& tip, bool checka
     b->setObjectName(QStringLiteral("miniButton"));
     b->setToolTip(tip);
     b->setCheckable(checkable);
-    b->setFixedHeight(22);
+    b->setFixedHeight(24);
     b->setCursor(Qt::PointingHandCursor);
     return b;
 }
+
+} // namespace
+
+// Compact custom title-bar buttons for the frameless window. Drawn by hand so
+// the glyphs stay crisp at any DPI and invert cleanly on hover.
+class WindowButton : public QAbstractButton {
+public:
+    enum Kind { Minimize, Maximize, Restore, Close };
+
+    explicit WindowButton(Kind kind, QWidget* parent = nullptr)
+        : QAbstractButton(parent), m_kind(kind)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setFixedSize(34, 26);
+        setFocusPolicy(Qt::NoFocus);
+        setAttribute(Qt::WA_Hover, true);
+    }
+
+    void setKind(Kind kind)
+    {
+        if (m_kind != kind) {
+            m_kind = kind;
+            update();
+        }
+    }
+
+protected:
+    void enterEvent(QEnterEvent* event) override
+    {
+        QAbstractButton::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent* event) override
+    {
+        QAbstractButton::leaveEvent(event);
+        update();
+    }
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const bool hover = underMouse();
+        const bool down = isDown();
+        QColor bg(Qt::transparent);
+        QColor fg(0xCE, 0xCE, 0xCE);
+        if (m_kind == Close && hover) {
+            bg = down ? QColor(0xD2, 0xD2, 0xD2) : QColor(0xF0, 0xF0, 0xF0);
+            fg = QColor(0x14, 0x14, 0x14);
+        } else if (hover) {
+            bg = down ? QColor(0x3C, 0x3C, 0x3C) : QColor(0x2E, 0x2E, 0x2E);
+            fg = QColor(0xFF, 0xFF, 0xFF);
+        }
+        p.setPen(Qt::NoPen);
+        p.setBrush(bg);
+        p.drawRoundedRect(QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0), 3.0, 3.0);
+
+        QPen pen(fg);
+        pen.setWidthF(1.6);
+        pen.setCapStyle(Qt::SquareCap);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush);
+        const QPointF c = QRectF(rect()).center();
+        switch (m_kind) {
+        case Minimize:
+            p.drawLine(QPointF(c.x() - 5.0, c.y() + 0.5), QPointF(c.x() + 5.0, c.y() + 0.5));
+            break;
+        case Maximize:
+            p.drawRect(QRectF(c.x() - 4.5, c.y() - 4.5, 9.0, 9.0));
+            break;
+        case Restore: {
+            p.drawRect(QRectF(c.x() - 4.5, c.y() - 2.0, 6.5, 6.5));
+            p.drawLine(QPointF(c.x() - 2.0, c.y() - 4.5), QPointF(c.x() + 4.5, c.y() - 4.5));
+            p.drawLine(QPointF(c.x() + 4.5, c.y() - 4.5), QPointF(c.x() + 4.5, c.y() + 2.0));
+            break;
+        }
+        case Close:
+            p.drawLine(QPointF(c.x() - 4.5, c.y() - 4.5), QPointF(c.x() + 4.5, c.y() + 4.5));
+            p.drawLine(QPointF(c.x() + 4.5, c.y() - 4.5), QPointF(c.x() - 4.5, c.y() + 4.5));
+            break;
+        }
+    }
+
+private:
+    Kind m_kind;
+};
+
+namespace {
 
 // A single-line label that elides its text to the available width.
 class ElidedLabel : public QLabel {
@@ -149,10 +240,13 @@ inline bool isTextInput(QWidget* w)
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
+    // Frameless darkroom window: custom title-bar controls live in the info bar
+    // and the brand header / info bar act as drag areas.
+    setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
     setWindowTitle(QStringLiteral("Cutting Floor"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/cutting-floor.svg")));
-    setMinimumSize(1120, 700);
-    resize(1760, 990);
+    setMinimumSize(1140, 720);
+    resize(1800, 1000);
 
     m_ioPool = new QThreadPool(this);
     m_ioPool->setMaxThreadCount(std::max(2, QThread::idealThreadCount() - 2));
@@ -181,11 +275,12 @@ MainWindow::MainWindow(QWidget* parent)
     QTimer::singleShot(0, this, [this]() {
         if (m_mainSplitter && m_mainSplitter->width() > 0) {
             const int total = m_mainSplitter->width();
-            m_mainSplitter->setSizes({348, std::max(400, total - 348)});
+            const int left = std::clamp(356, 344, std::max(344, total - 480));
+            m_mainSplitter->setSizes({left, std::max(400, total - left)});
         }
         if (m_leftSplitter && m_leftSplitter->height() > 0) {
             const int total = m_leftSplitter->height();
-            const int folder = std::clamp(176, 120, std::max(120, total - 220));
+            const int folder = std::clamp(155, 112, std::max(112, total - 250));
             m_leftSplitter->setSizes({total - folder, folder});
         }
     });
@@ -248,8 +343,8 @@ void MainWindow::buildUi()
     m_mainSplitter->setChildrenCollapsible(false);
 
     m_leftPanel = buildLeftPanel();
-    m_leftPanel->setMinimumWidth(326);
-    m_leftPanel->setMaximumWidth(430);
+    m_leftPanel->setMinimumWidth(346);
+    m_leftPanel->setMaximumWidth(470);
     m_mainSplitter->addWidget(m_leftPanel);
     m_mainSplitter->addWidget(buildRightPanel());
     m_mainSplitter->setStretchFactor(0, 0);
@@ -262,15 +357,16 @@ QWidget* MainWindow::buildInfoBar()
 {
     m_infoBar = new QWidget;
     m_infoBar->setObjectName(QStringLiteral("infoBar"));
-    m_infoBar->setFixedHeight(36);
+    m_infoBar->setFixedHeight(38);
+    m_infoBar->setToolTip(QStringLiteral("Drag to move the window · Double-click to maximize / restore"));
     auto* l = new QHBoxLayout(m_infoBar);
-    l->setContentsMargins(16, 0, 10, 0);
+    l->setContentsMargins(16, 0, 2, 0);
     l->setSpacing(8);
 
     auto* title = new ElidedLabel(Qt::ElideRight, m_infoBar);
     title->setObjectName(QStringLiteral("infoTitle"));
     title->setMinimumWidth(80);
-    title->setMaximumWidth(300);
+    title->setMaximumWidth(320);
     title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     title->setText(QStringLiteral("Cutting Floor"));
     m_infoTitle = title;
@@ -284,34 +380,51 @@ QWidget* MainWindow::buildInfoBar()
     m_beforeBadge = new QLabel(QStringLiteral("BEFORE"), m_infoBar);
     m_beforeBadge->setObjectName(QStringLiteral("badge"));
     m_beforeBadge->setAlignment(Qt::AlignCenter);
-    m_beforeBadge->setFixedHeight(20);
-    m_beforeBadge->setMinimumWidth(58);
+    m_beforeBadge->setFixedHeight(22);
+    m_beforeBadge->setMinimumWidth(62);
     m_beforeBadge->hide();
 
     m_fitBtn = new QPushButton(QStringLiteral("Fit"), m_infoBar);
     m_fitBtn->setObjectName(QStringLiteral("ghostButton"));
-    m_fitBtn->setFixedHeight(24);
+    m_fitBtn->setFixedHeight(26);
     m_fitBtn->setCursor(Qt::PointingHandCursor);
     m_fitBtn->setToolTip(QStringLiteral("Fit to window (Z toggles Fit / 100%)"));
 
     m_actualBtn = new QPushButton(QStringLiteral("1:1"), m_infoBar);
     m_actualBtn->setObjectName(QStringLiteral("ghostButton"));
-    m_actualBtn->setFixedHeight(24);
+    m_actualBtn->setFixedHeight(26);
     m_actualBtn->setCursor(Qt::PointingHandCursor);
     m_actualBtn->setToolTip(QStringLiteral("Actual pixels · 100% (Z)"));
 
     m_zoomLabel = new QLabel(QStringLiteral("FIT · 100%"), m_infoBar);
     m_zoomLabel->setObjectName(QStringLiteral("valueLabel"));
     m_zoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    m_zoomLabel->setFixedWidth(86);
+    m_zoomLabel->setFixedWidth(94);
+
+    m_minBtn = new WindowButton(WindowButton::Minimize, m_infoBar);
+    m_minBtn->setToolTip(QStringLiteral("Minimize"));
+    m_minBtn->setAccessibleName(QStringLiteral("Minimize"));
+    m_maxBtn = new WindowButton(WindowButton::Maximize, m_infoBar);
+    m_maxBtn->setToolTip(QStringLiteral("Maximize / restore"));
+    m_maxBtn->setAccessibleName(QStringLiteral("Maximize / restore"));
+    m_closeBtn = new WindowButton(WindowButton::Close, m_infoBar);
+    m_closeBtn->setToolTip(QStringLiteral("Close Cutting Floor"));
+    m_closeBtn->setAccessibleName(QStringLiteral("Close"));
+    m_infoTitle->installEventFilter(this);
+    m_infoDetails->installEventFilter(this);
+    m_beforeBadge->installEventFilter(this);
 
     l->addWidget(m_infoTitle, 0);
     l->addWidget(m_infoDetails, 1);
     l->addWidget(m_beforeBadge, 0);
-    l->addSpacing(4);
+    l->addSpacing(2);
     l->addWidget(m_fitBtn, 0);
     l->addWidget(m_actualBtn, 0);
     l->addWidget(m_zoomLabel, 0);
+    l->addSpacing(6);
+    l->addWidget(m_minBtn, 0);
+    l->addWidget(m_maxBtn, 0);
+    l->addWidget(m_closeBtn, 0);
     return m_infoBar;
 }
 
@@ -337,30 +450,38 @@ QWidget* MainWindow::buildLeftPanel()
     auto* panel = new QWidget;
     panel->setObjectName(QStringLiteral("leftPanel"));
     auto* root = new QVBoxLayout(panel);
-    root->setContentsMargins(14, 10, 14, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(14, 8, 14, 8);
+    root->setSpacing(6);
 
-    // ---- brand header ----
-    auto* header = new QHBoxLayout;
+    // ---- brand header (also a drag area for the frameless window) ----
+    m_brandHeader = new QWidget(panel);
+    m_brandHeader->setObjectName(QStringLiteral("brandHeader"));
+    m_brandHeader->setToolTip(QStringLiteral("Drag to move the window · Double-click to maximize / restore"));
+    auto* header = new QHBoxLayout(m_brandHeader);
+    header->setContentsMargins(0, 0, 0, 0);
     header->setSpacing(8);
-    auto* iconLabel = new QLabel(panel);
-    iconLabel->setFixedSize(22, 22);
-    iconLabel->setPixmap(QIcon(QStringLiteral(":/icons/cutting-floor.svg")).pixmap(22, 22));
-    auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), panel);
+    auto* iconLabel = new QLabel(m_brandHeader);
+    iconLabel->setFixedSize(24, 24);
+    iconLabel->setPixmap(QIcon(QStringLiteral(":/icons/cutting-floor.svg")).pixmap(24, 24));
+    auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_brandHeader);
     appTitle->setObjectName(QStringLiteral("appTitle"));
-    auto* versionLabel = new QLabel(QStringLiteral("1.0"), panel);
+    auto* versionLabel = new QLabel(QStringLiteral("1.1"), m_brandHeader);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     header->addWidget(iconLabel, 0);
     header->addWidget(appTitle, 0);
     header->addStretch(1);
     header->addWidget(versionLabel, 0);
-    root->addLayout(header, 0);
+    iconLabel->installEventFilter(this);
+    appTitle->installEventFilter(this);
+    versionLabel->installEventFilter(this);
+    m_brandHeader->installEventFilter(this);
+    root->addWidget(m_brandHeader, 0);
 
     // ---- live histogram ----
     auto* histBlock = new QWidget(panel);
     auto* histLayout = new QVBoxLayout(histBlock);
     histLayout->setContentsMargins(0, 0, 0, 0);
-    histLayout->setSpacing(4);
+    histLayout->setSpacing(3);
     auto* histHead = new QHBoxLayout;
     histHead->setSpacing(6);
     auto* histTitle = makeSectionLabel(QStringLiteral("HISTOGRAM"));
@@ -373,7 +494,7 @@ QWidget* MainWindow::buildLeftPanel()
     histHead->addWidget(m_clipLabel, 0);
     histLayout->addLayout(histHead);
     m_histogram = new HistogramWidget(histBlock);
-    m_histogram->setFixedHeight(74);
+    m_histogram->setFixedHeight(68);
     histLayout->addWidget(m_histogram);
     root->addWidget(histBlock, 0);
 
@@ -395,26 +516,35 @@ QWidget* MainWindow::buildLeftPanel()
     content->setObjectName(QStringLiteral("controlsContent"));
     auto* cl = new QVBoxLayout(content);
     cl->setContentsMargins(0, 0, 3, 0);
-    cl->setSpacing(4);
+    cl->setSpacing(3);
 
     const auto fmtSigned = [](int v) { return signedInt(v); };
     const auto fmtPlain = [](int v) { return QString::number(v); };
     const auto fmtDeg = [](int v) { return formatDeg(v); };
+    const int kRow = 25;
 
     // LIGHT
     cl->addWidget(makeSectionLabel(QStringLiteral("LIGHT")));
     m_brightness = new ParamSlider(QStringLiteral("Brightness"), -100, 100, 0, content);
-    m_brightness->setFixedHeight(24);
+    m_brightness->setFixedHeight(kRow);
     m_brightness->setToolTip(QStringLiteral("Exposure / brightness (double-click to reset)"));
     cl->addWidget(m_brightness);
     m_contrast = new ParamSlider(QStringLiteral("Contrast"), -100, 100, 0, content);
-    m_contrast->setFixedHeight(24);
+    m_contrast->setFixedHeight(kRow);
     m_contrast->setToolTip(QStringLiteral("Smooth S-curve contrast (double-click to reset)"));
     cl->addWidget(m_contrast);
+    m_highlights = new ParamSlider(QStringLiteral("Highlights"), -100, 100, 0, content);
+    m_highlights->setFixedHeight(kRow);
+    m_highlights->setToolTip(QStringLiteral("Highlights: negative recovers/darkens bright areas, positive brightens them"));
+    cl->addWidget(m_highlights);
+    m_shadows = new ParamSlider(QStringLiteral("Shadows"), -100, 100, 0, content);
+    m_shadows->setFixedHeight(kRow);
+    m_shadows->setToolTip(QStringLiteral("Shadows: positive lifts dark areas, negative deepens them"));
+    cl->addWidget(m_shadows);
     bindSlider(m_brightness, [](cf::EditParams& p, int v) { p.brightness = v; }, false, fmtSigned);
     bindSlider(m_contrast, [](cf::EditParams& p, int v) { p.contrast = v; }, false, fmtSigned);
-
-    cl->addSpacing(2);
+    bindSlider(m_highlights, [](cf::EditParams& p, int v) { p.highlights = v; }, false, fmtSigned);
+    bindSlider(m_shadows, [](cf::EditParams& p, int v) { p.shadows = v; }, false, fmtSigned);
 
     // LEVELS
     auto* levelsHead = new QHBoxLayout;
@@ -422,22 +552,20 @@ QWidget* MainWindow::buildLeftPanel()
     levelsHead->addWidget(makeSectionLabel(QStringLiteral("LEVELS")));
     levelsHead->addStretch(1);
     m_autoLevelsBtn = makeMiniButton(QStringLiteral("Auto"), QStringLiteral("Auto levels — 0.5% / 99.5% luma percentiles (A)"));
-    m_pickBlackBtn = makeMiniButton(QStringLiteral("Pick B"), QStringLiteral("Pick black point from the photo"), true);
-    m_pickWhiteBtn = makeMiniButton(QStringLiteral("Pick W"), QStringLiteral("Pick white point from the photo"), true);
+    m_pickBlackBtn = makeMiniButton(QStringLiteral("Pick Black"), QStringLiteral("Pick black point: click the darkest area on the photo"), true);
+    m_pickWhiteBtn = makeMiniButton(QStringLiteral("Pick White"), QStringLiteral("Pick white point: click the brightest area on the photo"), true);
     levelsHead->addWidget(m_autoLevelsBtn);
     levelsHead->addWidget(m_pickBlackBtn);
     levelsHead->addWidget(m_pickWhiteBtn);
     cl->addLayout(levelsHead);
     m_blackPoint = new ParamSlider(QStringLiteral("Black point"), 0, 100, 0, content);
-    m_blackPoint->setFixedHeight(24);
+    m_blackPoint->setFixedHeight(kRow);
     cl->addWidget(m_blackPoint);
     m_whitePoint = new ParamSlider(QStringLiteral("White point"), 0, 100, 100, content);
-    m_whitePoint->setFixedHeight(24);
+    m_whitePoint->setFixedHeight(kRow);
     cl->addWidget(m_whitePoint);
     bindSlider(m_blackPoint, [](cf::EditParams& p, int v) { p.blackPoint = v; }, false, fmtPlain);
     bindSlider(m_whitePoint, [](cf::EditParams& p, int v) { p.whitePoint = v; }, false, fmtPlain);
-
-    cl->addSpacing(2);
 
     // WHITE BALANCE
     auto* wbHead = new QHBoxLayout;
@@ -445,22 +573,20 @@ QWidget* MainWindow::buildLeftPanel()
     wbHead->addWidget(makeSectionLabel(QStringLiteral("WHITE BALANCE")));
     wbHead->addStretch(1);
     m_autoWbBtn = makeMiniButton(QStringLiteral("Auto WB"), QStringLiteral("Grey-world auto white balance"));
-    m_pickWbBtn = makeMiniButton(QStringLiteral("Pick grey"), QStringLiteral("Pick a neutral grey area on the photo"), true);
+    m_pickWbBtn = makeMiniButton(QStringLiteral("Pick grey"), QStringLiteral("Pick grey point: click a neutral grey area on the photo"), true);
     wbHead->addWidget(m_autoWbBtn);
     wbHead->addWidget(m_pickWbBtn);
     cl->addLayout(wbHead);
     m_temp = new ParamSlider(QStringLiteral("Temp"), -100, 100, 0, content);
-    m_temp->setFixedHeight(24);
+    m_temp->setFixedHeight(kRow);
     m_temp->setToolTip(QStringLiteral("Temperature: blue (cool) ↔ yellow (warm)"));
     cl->addWidget(m_temp);
     m_tint = new ParamSlider(QStringLiteral("Tint"), -100, 100, 0, content);
-    m_tint->setFixedHeight(24);
+    m_tint->setFixedHeight(kRow);
     m_tint->setToolTip(QStringLiteral("Tint: green ↔ magenta"));
     cl->addWidget(m_tint);
     bindSlider(m_temp, [](cf::EditParams& p, int v) { p.temp = v; }, false, fmtSigned);
     bindSlider(m_tint, [](cf::EditParams& p, int v) { p.tint = v; }, false, fmtSigned);
-
-    cl->addSpacing(2);
 
     // CROP
     auto* cropHead = new QHBoxLayout;
@@ -470,15 +596,15 @@ QWidget* MainWindow::buildLeftPanel()
     m_cropRatioCombo->addItems({QStringLiteral("Free"), QStringLiteral("Original"), QStringLiteral("4:3"),
                                 QStringLiteral("3:2"), QStringLiteral("16:9"), QStringLiteral("1:1"),
                                 QStringLiteral("4:5")});
-    m_cropRatioCombo->setFixedHeight(24);
-    m_cropRatioCombo->setMinimumWidth(96);
+    m_cropRatioCombo->setFixedHeight(26);
+    m_cropRatioCombo->setMinimumWidth(108);
     m_cropRatioCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_cropRatioCombo->setToolTip(QStringLiteral("Crop aspect ratio"));
     cropHead->addWidget(m_cropRatioCombo, 0);
     cropHead->addStretch(1);
     m_cropBtn = new QPushButton(QStringLiteral("Crop"), content);
     m_cropBtn->setCheckable(true);
-    m_cropBtn->setFixedSize(66, 25);
+    m_cropBtn->setFixedSize(72, 26);
     m_cropBtn->setCursor(Qt::PointingHandCursor);
     m_cropBtn->setToolTip(QStringLiteral("Crop on the photo · C enters, C / Enter applies, Esc cancels"));
     cropHead->addWidget(m_cropBtn, 0);
@@ -487,34 +613,39 @@ QWidget* MainWindow::buildLeftPanel()
     auto* cropBtns = new QHBoxLayout;
     cropBtns->setSpacing(6);
     m_cropApplyBtn = new QPushButton(QStringLiteral("Apply"), content);
-    m_cropApplyBtn->setFixedHeight(25);
+    m_cropApplyBtn->setFixedHeight(26);
     m_cropApplyBtn->setToolTip(QStringLiteral("Apply crop (Enter or double-click inside crop frame)"));
     m_cropCancelBtn = new QPushButton(QStringLiteral("Cancel"), content);
-    m_cropCancelBtn->setFixedHeight(25);
+    m_cropCancelBtn->setFixedHeight(26);
     m_cropCancelBtn->setToolTip(QStringLiteral("Discard the crop frame (Esc)"));
     m_cropResetBtn = new QPushButton(QStringLiteral("Reset"), content);
-    m_cropResetBtn->setFixedHeight(25);
+    m_cropResetBtn->setFixedHeight(26);
     m_cropResetBtn->setToolTip(QStringLiteral("Reset crop to the whole frame"));
     cropBtns->addWidget(m_cropApplyBtn);
     cropBtns->addWidget(m_cropCancelBtn);
     cropBtns->addWidget(m_cropResetBtn);
     cl->addLayout(cropBtns);
 
-    cl->addSpacing(2);
-
     // ROTATE / STRAIGHTEN
-    cl->addWidget(makeSectionLabel(QStringLiteral("ROTATE & STRAIGHTEN")));
+    auto* rotTitleRow = new QHBoxLayout;
+    rotTitleRow->setSpacing(6);
+    rotTitleRow->addWidget(makeSectionLabel(QStringLiteral("ROTATE & STRAIGHTEN")));
+    rotTitleRow->addStretch(1);
+    m_levelBtn = makeMiniButton(QStringLiteral("Level"), QStringLiteral("Level horizon: drag a straight line along the horizon or any horizontal/vertical edge (L)"), true);
+    m_levelBtn->setToolTip(QStringLiteral("Level horizon (L): drag a line along the horizon or any edge that should be level"));
+    rotTitleRow->addWidget(m_levelBtn, 0);
+    cl->addLayout(rotTitleRow);
     auto* rotRow = new QHBoxLayout;
     rotRow->setSpacing(6);
     m_rotLeftBtn = new QPushButton(QStringLiteral("-90°"), content);
-    m_rotLeftBtn->setFixedSize(48, 25);
+    m_rotLeftBtn->setFixedSize(52, 26);
     m_rotLeftBtn->setToolTip(QStringLiteral("Rotate 90° counter-clockwise (Shift+R)"));
     m_rotRightBtn = new QPushButton(QStringLiteral("+90°"), content);
-    m_rotRightBtn->setFixedSize(48, 25);
+    m_rotRightBtn->setFixedSize(52, 26);
     m_rotRightBtn->setToolTip(QStringLiteral("Rotate 90° clockwise (R)"));
     m_straighten = new ParamSlider(QString(), -450, 450, 0, content);
     m_straighten->setLabelWidth(0);
-    m_straighten->setFixedHeight(25);
+    m_straighten->setFixedHeight(26);
     m_straighten->setToolTip(QStringLiteral("Straighten −45°…+45° · grid appears while adjusting · double-click to reset"));
     rotRow->addWidget(m_rotLeftBtn, 0);
     rotRow->addWidget(m_rotRightBtn, 0);
@@ -522,13 +653,11 @@ QWidget* MainWindow::buildLeftPanel()
     cl->addLayout(rotRow);
     bindSlider(m_straighten, [](cf::EditParams& p, int v) { p.straighten = v / 10.0; }, true, fmtDeg, true);
 
-    cl->addSpacing(2);
-
     // BW · DAIDO MORIYAMA
     m_bwToggleBtn = new QPushButton(QStringLiteral("BW  ·  DAIDO MORIYAMA"), content);
     m_bwToggleBtn->setObjectName(QStringLiteral("bwToggleButton"));
     m_bwToggleBtn->setCheckable(true);
-    m_bwToggleBtn->setFixedHeight(34);
+    m_bwToggleBtn->setFixedHeight(36);
     m_bwToggleBtn->setCursor(Qt::PointingHandCursor);
     m_bwToggleBtn->setToolTip(QStringLiteral("Daido Moriyama black & white — high contrast, crushed blacks, hard whites, film grain (B)"));
     cl->addWidget(m_bwToggleBtn);
@@ -537,21 +666,21 @@ QWidget* MainWindow::buildLeftPanel()
     m_bwPanel->setObjectName(QStringLiteral("bwPanel"));
     auto* bl = new QVBoxLayout(m_bwPanel);
     bl->setContentsMargins(0, 0, 0, 0);
-    bl->setSpacing(4);
+    bl->setSpacing(3);
     m_bwPunch = new ParamSlider(QStringLiteral("Punch"), 0, 100, 70, m_bwPanel);
-    m_bwPunch->setFixedHeight(24);
+    m_bwPunch->setFixedHeight(kRow);
     m_bwPunch->setToolTip(QStringLiteral("Hard S-curve intensity"));
     bl->addWidget(m_bwPunch);
     m_bwCrush = new ParamSlider(QStringLiteral("Crush"), 0, 100, 55, m_bwPanel);
-    m_bwCrush->setFixedHeight(24);
+    m_bwCrush->setFixedHeight(kRow);
     m_bwCrush->setToolTip(QStringLiteral("Crushed blacks and hard whites"));
     bl->addWidget(m_bwCrush);
     m_bwGrain = new ParamSlider(QStringLiteral("Grain"), 0, 100, 28, m_bwPanel);
-    m_bwGrain->setFixedHeight(24);
+    m_bwGrain->setFixedHeight(kRow);
     m_bwGrain->setToolTip(QStringLiteral("Monochrome film grain strength"));
     bl->addWidget(m_bwGrain);
     m_bwGrainSize = new ParamSlider(QStringLiteral("Grain size"), 0, 100, 35, m_bwPanel);
-    m_bwGrainSize->setFixedHeight(24);
+    m_bwGrainSize->setFixedHeight(kRow);
     m_bwGrainSize->setToolTip(QStringLiteral("Film grain cell size"));
     bl->addWidget(m_bwGrainSize);
 
@@ -559,26 +688,19 @@ QWidget* MainWindow::buildLeftPanel()
     filterRow->setSpacing(6);
     auto* filterLabel = new QLabel(QStringLiteral("Filter"), m_bwPanel);
     filterLabel->setObjectName(QStringLiteral("sliderLabel"));
-    filterLabel->setFixedWidth(86);
-    filterLabel->setStyleSheet(QStringLiteral("color:#B0B0B0; background:transparent;"));
+    filterLabel->setFixedWidth(90);
     m_filterCombo = new QComboBox(m_bwPanel);
     m_filterCombo->addItems({QStringLiteral("Neutral"), QStringLiteral("Orange"), QStringLiteral("Red")});
-    m_filterCombo->setFixedHeight(24);
+    m_filterCombo->setFixedHeight(26);
     m_filterCombo->setToolTip(QStringLiteral("Colour filter mix before monochrome conversion"));
+    m_bwResetBtn = new QPushButton(QStringLiteral("Reset"), m_bwPanel);
+    m_bwResetBtn->setFixedSize(64, 26);
+    m_bwResetBtn->setCursor(Qt::PointingHandCursor);
+    m_bwResetBtn->setToolTip(QStringLiteral("Reset Moriyama preset to defaults"));
     filterRow->addWidget(filterLabel, 0);
     filterRow->addWidget(m_filterCombo, 1);
+    filterRow->addWidget(m_bwResetBtn, 0);
     bl->addLayout(filterRow);
-
-    auto* presetRow = new QHBoxLayout;
-    presetRow->setSpacing(6);
-    presetRow->addStretch(1);
-    m_bwResetBtn = new QPushButton(QStringLiteral("Reset Moriyama preset"), m_bwPanel);
-    m_bwResetBtn->setObjectName(QStringLiteral("ghostButton"));
-    m_bwResetBtn->setFixedHeight(22);
-    m_bwResetBtn->setCursor(Qt::PointingHandCursor);
-    m_bwResetBtn->setToolTip(QStringLiteral("Restore the default Daido Moriyama settings"));
-    presetRow->addWidget(m_bwResetBtn, 0);
-    bl->addLayout(presetRow);
     m_bwPanel->setVisible(false);
     cl->addWidget(m_bwPanel);
 
@@ -593,10 +715,10 @@ QWidget* MainWindow::buildLeftPanel()
     // ---- folder tree ----
     auto* folderPanel = new QWidget(m_leftSplitter);
     folderPanel->setObjectName(QStringLiteral("folderPanel"));
-    folderPanel->setMinimumHeight(118);
+    folderPanel->setMinimumHeight(108);
     auto* fl = new QVBoxLayout(folderPanel);
     fl->setContentsMargins(0, 2, 0, 0);
-    fl->setSpacing(4);
+    fl->setSpacing(3);
     auto* folderHead = new QHBoxLayout;
     folderHead->addWidget(makeSectionLabel(QStringLiteral("FOLDERS")));
     folderHead->addStretch(1);
@@ -627,10 +749,10 @@ QWidget* MainWindow::buildLeftPanel()
     m_folderTree->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_folderTree->setSelectionMode(QAbstractItemView::SingleSelection);
     m_folderTree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_folderTree->setIconSize(QSize(14, 14));
+    m_folderTree->setIconSize(QSize(16, 16));
     m_folderTree->setFrameShape(QFrame::NoFrame);
     m_folderTree->setToolTip(QStringLiteral("Single-click a folder to open it"));
-    m_folderTree->setMinimumHeight(88);
+    m_folderTree->setMinimumHeight(78);
     fl->addWidget(m_folderTree, 1);
 
     m_leftSplitter->addWidget(m_controlsScroll);
@@ -643,16 +765,16 @@ QWidget* MainWindow::buildLeftPanel()
     auto* footer = new QWidget(panel);
     footer->setObjectName(QStringLiteral("saveFooter"));
     auto* ft = new QVBoxLayout(footer);
-    ft->setContentsMargins(0, 8, 0, 0);
-    ft->setSpacing(6);
+    ft->setContentsMargins(0, 7, 0, 0);
+    ft->setSpacing(5);
 
     auto* qualityRow = new QHBoxLayout;
     qualityRow->setSpacing(6);
-    qualityRow->addWidget(makeSectionLabel(QStringLiteral("JPEG QUALITY")), 0);
+    qualityRow->addWidget(makeSectionLabel(QStringLiteral("QUICK SAVE · JPEG")), 0);
     qualityRow->addStretch(1);
     m_resetAllBtn = new QPushButton(QStringLiteral("Reset All"), footer);
     m_resetAllBtn->setObjectName(QStringLiteral("ghostButton"));
-    m_resetAllBtn->setFixedHeight(22);
+    m_resetAllBtn->setFixedHeight(24);
     m_resetAllBtn->setCursor(Qt::PointingHandCursor);
     m_resetAllBtn->setToolTip(QStringLiteral("Reset all edits on this photo (Ctrl+Z brings them back)"));
     qualityRow->addWidget(m_resetAllBtn, 0);
@@ -661,24 +783,30 @@ QWidget* MainWindow::buildLeftPanel()
     m_qualitySpin->setValue(92);
     m_qualitySpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_qualitySpin->setAlignment(Qt::AlignCenter);
-    m_qualitySpin->setFixedSize(44, 24);
-    m_qualitySpin->setToolTip(QStringLiteral("JPEG export quality (default 92)"));
+    m_qualitySpin->setFixedSize(48, 26);
+    m_qualitySpin->setToolTip(QStringLiteral("Quick Save Copy / Overwrite JPEG quality (default 92). Use Export As for more options."));
     qualityRow->addWidget(m_qualitySpin, 0);
     ft->addLayout(qualityRow);
 
     auto* saveRow = new QHBoxLayout;
-    saveRow->setSpacing(6);
+    saveRow->setSpacing(5);
     m_saveCopyBtn = new QPushButton(QStringLiteral("Save Copy"), footer);
     m_saveCopyBtn->setObjectName(QStringLiteral("primaryButton"));
-    m_saveCopyBtn->setFixedHeight(30);
+    m_saveCopyBtn->setFixedHeight(32);
     m_saveCopyBtn->setCursor(Qt::PointingHandCursor);
-    m_saveCopyBtn->setToolTip(QStringLiteral("Export full resolution as <name>_edited.jpg (Ctrl+S)"));
+    m_saveCopyBtn->setToolTip(QStringLiteral("Quick JPEG copy at full resolution: <name>_edited.jpg (Ctrl+S)"));
+    m_exportAsBtn = new QPushButton(QStringLiteral("Export As…"), footer);
+    m_exportAsBtn->setObjectName(QStringLiteral("exportAsButton"));
+    m_exportAsBtn->setFixedSize(98, 32);
+    m_exportAsBtn->setCursor(Qt::PointingHandCursor);
+    m_exportAsBtn->setToolTip(QStringLiteral("Export with detailed options: JPEG / PNG / WebP / TIFF, size, quality and target file size (Ctrl+Shift+E)"));
     m_overwriteBtn = new QPushButton(QStringLiteral("Overwrite"), footer);
-    m_overwriteBtn->setFixedHeight(30);
-    m_overwriteBtn->setFixedWidth(86);
+    m_overwriteBtn->setFixedHeight(32);
+    m_overwriteBtn->setFixedWidth(84);
     m_overwriteBtn->setCursor(Qt::PointingHandCursor);
     m_overwriteBtn->setToolTip(QStringLiteral("Replace the original JPEG — asks for confirmation (Ctrl+Shift+S)"));
     saveRow->addWidget(m_saveCopyBtn, 1);
+    saveRow->addWidget(m_exportAsBtn, 0);
     saveRow->addWidget(m_overwriteBtn, 0);
     ft->addLayout(saveRow);
 
@@ -788,6 +916,7 @@ void MainWindow::connectSignals()
 
     connect(m_canvas, &ImageCanvas::zoomChanged, this, &MainWindow::updateZoomLabel);
     connect(m_canvas, &ImageCanvas::colorPicked, this, &MainWindow::onColorPicked);
+    connect(m_canvas, &ImageCanvas::levelLinePicked, this, &MainWindow::onLevelPicked);
     connect(m_canvas, &ImageCanvas::cropCommittedByDoubleClick, this, [this]() {
         if (m_cropMode)
             exitCropMode(true);
@@ -822,6 +951,9 @@ void MainWindow::connectSignals()
         if (!m_cropMode)
             m_canvas->setActualSize();
     });
+    connect(m_minBtn, &QAbstractButton::clicked, this, [this]() { showMinimized(); });
+    connect(m_maxBtn, &QAbstractButton::clicked, this, &MainWindow::toggleMaximized);
+    connect(m_closeBtn, &QAbstractButton::clicked, this, [this]() { close(); });
 
     // levels / WB
     connect(m_autoLevelsBtn, &QPushButton::clicked, this, &MainWindow::autoLevels);
@@ -837,9 +969,10 @@ void MainWindow::connectSignals()
     connect(m_cropResetBtn, &QPushButton::clicked, this, &MainWindow::onCropResetClicked);
     connect(m_cropRatioCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onCropRatioChanged);
 
-    // rotate
+    // rotate / level
     connect(m_rotLeftBtn, &QPushButton::clicked, this, [this]() { rotateQuarter(-1); });
     connect(m_rotRightBtn, &QPushButton::clicked, this, [this]() { rotateQuarter(+1); });
+    connect(m_levelBtn, &QPushButton::clicked, this, [this]() { togglePick(ImageCanvas::PickMode::Level); });
 
     // BW
     connect(m_bwToggleBtn, &QPushButton::clicked, this, &MainWindow::onBwToggled);
@@ -859,6 +992,7 @@ void MainWindow::connectSignals()
     // save footer
     connect(m_qualitySpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { saveQualitySetting(); });
     connect(m_saveCopyBtn, &QPushButton::clicked, this, &MainWindow::saveCopy);
+    connect(m_exportAsBtn, &QPushButton::clicked, this, &MainWindow::exportAs);
     connect(m_overwriteBtn, &QPushButton::clicked, this, &MainWindow::requestOverwrite);
     connect(m_resetAllBtn, &QPushButton::clicked, this, &MainWindow::resetAll);
 }
@@ -1415,10 +1549,10 @@ void MainWindow::updateClipLabel(const cf::HistogramData& data)
         return;
     const double sh = data.empty ? 0.0 : data.shadowClipped * 100.0;
     const double hi = data.empty ? 0.0 : data.highlightClipped * 100.0;
-    const QString shColor = sh >= 0.5 ? QStringLiteral("#EAEAEA") : QStringLiteral("#6A6A6A");
-    const QString hiColor = hi >= 0.5 ? QStringLiteral("#EAEAEA") : QStringLiteral("#6A6A6A");
+    const QString shColor = sh >= 0.5 ? QStringLiteral("#FFFFFF") : QStringLiteral("#B0B0B0");
+    const QString hiColor = hi >= 0.5 ? QStringLiteral("#FFFFFF") : QStringLiteral("#B0B0B0");
     m_clipLabel->setText(QStringLiteral("<span style='color:%1'>SHADOWS %2%</span>"
-                                        "<span style='color:#4A4A4A'>&nbsp;·&nbsp;</span>"
+                                        "<span style='color:#858585'>&nbsp;·&nbsp;</span>"
                                         "<span style='color:%3'>HIGHLIGHTS %4%</span>")
                              .arg(shColor, QString::number(sh, 'f', 1), hiColor, QString::number(hi, 'f', 1)));
 }
@@ -1486,7 +1620,7 @@ void MainWindow::updateActionStates()
 
     // Editable controls
     const bool editable = loaded && !m_cropMode;
-    for (ParamSlider* s : {m_brightness, m_contrast, m_blackPoint, m_whitePoint, m_temp, m_tint}) {
+    for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_blackPoint, m_whitePoint, m_temp, m_tint}) {
         if (s)
             s->setEnabled(loaded);
     }
@@ -1521,6 +1655,10 @@ void MainWindow::updateActionStates()
         m_pickWbBtn->setEnabled(pickAvailable);
         m_pickWbBtn->setChecked(m_pickMode == ImageCanvas::PickMode::WhiteBalance);
     }
+    if (m_levelBtn) {
+        m_levelBtn->setEnabled(pickAvailable);
+        m_levelBtn->setChecked(m_pickMode == ImageCanvas::PickMode::Level);
+    }
 
     // Crop
     if (m_cropBtn) {
@@ -1553,6 +1691,8 @@ void MainWindow::updateActionStates()
     // Save footer
     if (m_saveCopyBtn)
         m_saveCopyBtn->setEnabled(loaded && !exporting && !m_cropMode);
+    if (m_exportAsBtn)
+        m_exportAsBtn->setEnabled(loaded && !exporting && !m_cropMode);
     if (m_overwriteBtn)
         m_overwriteBtn->setEnabled(loaded && !exporting && !m_cropMode && cf::ImageIO::isJpegPath(m_frame.path));
     if (m_resetAllBtn)
@@ -1682,6 +1822,8 @@ void MainWindow::syncControlsFromParams()
     };
     setSlider(m_brightness, m_params.brightness);
     setSlider(m_contrast, m_params.contrast);
+    setSlider(m_highlights, m_params.highlights);
+    setSlider(m_shadows, m_params.shadows);
     setSlider(m_blackPoint, m_params.blackPoint);
     setSlider(m_whitePoint, m_params.whitePoint);
     setSlider(m_temp, m_params.temp);
@@ -1864,6 +2006,9 @@ void MainWindow::setPickMode(ImageCanvas::PickMode mode)
     case ImageCanvas::PickMode::WhitePoint:
         showToast(QStringLiteral("Eyedropper: click the brightest area for white point"), 4000);
         break;
+    case ImageCanvas::PickMode::Level:
+        showToast(QStringLiteral("Level horizon: drag a straight line along the horizon or any edge that should be level"), 5200);
+        break;
     case ImageCanvas::PickMode::None:
         break;
     }
@@ -1872,7 +2017,7 @@ void MainWindow::setPickMode(ImageCanvas::PickMode mode)
 
 void MainWindow::onColorPicked(const QColor& /*displayed*/, double nx, double ny)
 {
-    if (m_pickMode == ImageCanvas::PickMode::None || !m_frame.ok)
+    if (m_pickMode == ImageCanvas::PickMode::None || m_pickMode == ImageCanvas::PickMode::Level || !m_frame.ok)
         return;
     const ImageCanvas::PickMode mode = m_pickMode;
     m_pickMode = ImageCanvas::PickMode::None;
@@ -2052,6 +2197,51 @@ void MainWindow::rotateQuarter(int direction)
     showToast(direction >= 0 ? QStringLiteral("Rotated +90°") : QStringLiteral("Rotated −90°"), 1400);
 }
 
+void MainWindow::onLevelPicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees)
+{
+    Q_UNUSED(startNorm);
+    Q_UNUSED(endNorm);
+    if (!m_frame.ok)
+        return;
+    m_pickMode = ImageCanvas::PickMode::None;
+    m_canvas->setPickMode(ImageCanvas::PickMode::None);
+
+    double angle = angleDegrees;
+    while (angle > 90.0)
+        angle -= 180.0;
+    while (angle < -90.0)
+        angle += 180.0;
+    const double delta = -angle;
+    if (std::abs(delta) < 0.05) {
+        updateActionStates();
+        showToast(QStringLiteral("Horizon already level"), 1800);
+        return;
+    }
+
+    const double wanted = m_params.straighten + delta;
+    double target = std::clamp(wanted, -45.0, 45.0);
+    target = std::round(target * 10.0) / 10.0; // keep in sync with 0.1° slider steps
+    const bool limited = std::abs(target - wanted) > 0.08;
+
+    pushDiscreteUndo();
+    m_params.straighten = target;
+    m_lastCommittedParams = m_params;
+    m_syncingUi = true;
+    syncControlsFromParams();
+    m_syncingUi = false;
+    if (!m_cropMode) {
+        m_canvas->setGridVisible(true);
+        m_gridTimer->start(900);
+    }
+    rebuildImage(true);
+    updateInfoBar();
+    updateActionStates();
+    if (limited)
+        showToast(QStringLiteral("Line too steep — limited to %1°").arg(QString::number(target, 'f', 1)), 3400);
+    else
+        showToast(QStringLiteral("Horizon leveled · straighten %1°").arg(QString::number(target, 'f', 1)), 2300);
+}
+
 void MainWindow::onBwToggled(bool checked)
 {
     if (m_syncingUi || !m_frame.ok)
@@ -2142,6 +2332,29 @@ void MainWindow::saveCopy()
     startExport(target, false);
 }
 
+void MainWindow::exportAs()
+{
+    if (!m_frame.ok || m_exporting)
+        return;
+    if (m_cropMode) {
+        showToast(QStringLiteral("Apply or cancel the crop before exporting"), 2200);
+        return;
+    }
+    commitPendingUndo();
+
+    const QSize fullOut = cf::ImagePipeline::outputPixelSize(orientedFullSize(), m_params);
+    ExportDialog dlg(m_frame.path, fullOut, m_qualitySpin->value(), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString target = QFileInfo(dlg.outputPath()).absoluteFilePath();
+    const QString sourceAbs = QFileInfo(m_frame.path).absoluteFilePath();
+    if (target == sourceAbs) {
+        showToast(QStringLiteral("Export As cannot overwrite the original — use Overwrite or pick another name"), 3800);
+        return;
+    }
+    startExportWithOptions(target, dlg.options(), false);
+}
+
 void MainWindow::requestOverwrite()
 {
     if (!m_frame.ok || m_exporting)
@@ -2172,21 +2385,38 @@ void MainWindow::requestOverwrite()
 
 void MainWindow::startExport(const QString& targetPath, bool overwriteOriginal)
 {
+    cf::ExportOptions options;
+    options.format = QStringLiteral("jpg");
+    options.quality = m_qualitySpin->value();
+    options.compression = -1;
+    options.maxLongEdge = 0;
+    options.targetSizeKb = 0;
+    startExportWithOptions(targetPath, options, overwriteOriginal);
+}
+
+void MainWindow::startExportWithOptions(const QString& targetPath, const cf::ExportOptions& options, bool overwriteOriginal)
+{
     if (!m_frame.ok || m_exporting)
         return;
     const QString source = m_frame.path;
     const cf::EditParams params = m_params;
-    const int quality = m_qualitySpin->value();
+    cf::ExportOptions opts = options;
+    opts.format = cf::ImageIO::defaultExtensionForFormat(opts.format);
 
     m_exporting = true;
     m_exportTarget = targetPath;
+    m_exportFormat = opts.format;
+    m_exportRequestedQuality = opts.quality;
     m_exportOverwrite = overwriteOriginal;
     updateActionStates();
-    showToast(overwriteOriginal ? QStringLiteral("Overwriting original at full resolution…")
-                                : QStringLiteral("Exporting full resolution…"), 30000);
+    const QString fmtName = cf::ImageIO::formatDisplayName(opts.format);
+    showToast(overwriteOriginal
+                  ? QStringLiteral("Overwriting original at full resolution…")
+                  : QStringLiteral("Exporting %1 at full resolution…").arg(fmtName),
+              30000);
 
-    m_exportWatcher->setFuture(QtConcurrent::run(m_exportPool, [source, params, quality, targetPath]() -> cf::SaveResult {
-        return cf::ImageIO::exportEdited(source, params, quality, targetPath);
+    m_exportWatcher->setFuture(QtConcurrent::run(m_exportPool, [source, params, opts, targetPath]() -> cf::SaveResult {
+        return cf::ImageIO::exportEditedWithOptions(source, params, opts, targetPath);
     }));
 }
 
@@ -2195,9 +2425,13 @@ void MainWindow::onExportFinished()
     const cf::SaveResult res = m_exportWatcher->result();
     const bool wasOverwrite = m_exportOverwrite;
     const QString target = m_exportTarget;
+    const QString requestedFormat = m_exportFormat;
+    const int requestedQuality = m_exportRequestedQuality;
     m_exporting = false;
     m_exportOverwrite = false;
     m_exportTarget.clear();
+    m_exportFormat = QStringLiteral("jpg");
+    m_exportRequestedQuality = 0;
 
     if (!res.ok) {
         updateActionStates();
@@ -2206,14 +2440,31 @@ void MainWindow::onExportFinished()
     }
 
     updateActionStates();
+    const QString fmt = res.format.isEmpty() ? requestedFormat : res.format;
     if (wasOverwrite) {
         showToast(QStringLiteral("Overwrote original · %1 × %2 · %3")
                       .arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4200);
         afterOriginalOverwritten(target);
-    } else {
-        showToast(QStringLiteral("Saved %1 · %2 × %3 · %4")
-                      .arg(QFileInfo(res.outputPath).fileName()).arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4200);
+        return;
     }
+
+    QString info = QFileInfo(res.outputPath).fileName();
+    if (fmt == QStringLiteral("png")) {
+        info += QStringLiteral(" · PNG");
+        if (res.compressionUsed >= 0)
+            info += QStringLiteral(" · comp %1").arg(res.compressionUsed);
+    } else if (fmt == QStringLiteral("webp")) {
+        info += QStringLiteral(" · WebP · q%1").arg(res.qualityUsed);
+    } else if (fmt == QStringLiteral("tif") || fmt == QStringLiteral("tiff")) {
+        info += QStringLiteral(" · TIFF");
+    } else if (fmt == QStringLiteral("jpg") || fmt == QStringLiteral("jpeg")) {
+        if (requestedQuality > 0 && res.qualityUsed > 0 && res.qualityUsed != requestedQuality)
+            info += QStringLiteral(" · JPEG · q%1").arg(res.qualityUsed);
+    } else if (!fmt.isEmpty()) {
+        info += QStringLiteral(" · ") + fmt.toUpper();
+    }
+    showToast(QStringLiteral("Saved %1 · %2 × %3 · %4")
+                  .arg(info).arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4600);
 }
 
 void MainWindow::afterOriginalOverwritten(const QString& path)
@@ -2249,16 +2500,137 @@ void MainWindow::showToast(const QString& message, int msec)
     m_toastTimer->start(msec);
 }
 
+void MainWindow::toggleMaximized()
+{
+    if (isFullScreen()) {
+        showNormal();
+    } else if (isMaximized()) {
+        showNormal();
+    } else {
+        showMaximized();
+    }
+    updateWindowButtons();
+}
+
+void MainWindow::updateWindowButtons()
+{
+    if (m_maxBtn)
+        m_maxBtn->setKind((isMaximized() || isFullScreen()) ? WindowButton::Restore : WindowButton::Maximize);
+}
+
+bool MainWindow::handleWindowDragEvent(QObject* watched, QEvent* event)
+{
+    auto* w = qobject_cast<QWidget*>(watched);
+    const bool inBrand = w && m_brandHeader && (w == m_brandHeader || m_brandHeader->isAncestorOf(w));
+    const bool inInfo = w && (w == m_infoBar || w == m_infoTitle || w == m_infoDetails || w == m_beforeBadge);
+    if (!inBrand && !inInfo)
+        return false;
+
+    const QEvent::Type type = event->type();
+    if (type == QEvent::MouseButtonDblClick) {
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (me->button() == Qt::LeftButton) {
+            m_dragPending = false;
+            toggleMaximized();
+            return true;
+        }
+        return false;
+    }
+    if (type == QEvent::MouseButtonPress) {
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (me->button() != Qt::LeftButton)
+            return false;
+        if (isMaximized() || isFullScreen())
+            return true; // double-click still restores; drag-to-restore is not intercepted
+        // Defer the system move until the pointer actually travels past the
+        // drag threshold, so double-clicks on the header still arrive.
+        m_dragPending = true;
+        m_dragPressGlobal = me->globalPosition();
+        m_windowMoveOffset = me->globalPosition() - QPointF(frameGeometry().topLeft());
+        return true;
+    }
+    if (type == QEvent::MouseMove) {
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (!(me->buttons() & Qt::LeftButton))
+            return false;
+        if (m_dragPending) {
+            if (QLineF(m_dragPressGlobal, me->globalPosition()).length() < QApplication::startDragDistance())
+                return true;
+            m_dragPending = false;
+            if (QWindow* wh = windowHandle(); wh && wh->startSystemMove())
+                return true;
+            m_manualWindowMove = true;
+        }
+        if (m_manualWindowMove) {
+            move((me->globalPosition() - m_windowMoveOffset).toPoint());
+            return true;
+        }
+        return false;
+    }
+    if (type == QEvent::MouseButtonRelease) {
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (me->button() == Qt::LeftButton && (m_dragPending || m_manualWindowMove)) {
+            m_dragPending = false;
+            m_manualWindowMove = false;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool MainWindow::handleWindowResizePress(QEvent* event)
+{
+    if (event->type() != QEvent::MouseButtonPress || isMaximized() || isFullScreen())
+        return false;
+    auto* me = static_cast<QMouseEvent*>(event);
+    if (me->button() != Qt::LeftButton)
+        return false;
+    if (QApplication::activeWindow() != this || QApplication::activeModalWidget() || QApplication::activePopupWidget())
+        return false;
+    const QPoint local = me->globalPosition().toPoint() - frameGeometry().topLeft();
+    const int margin = 6;
+    Qt::Edges edges;
+    if (local.x() <= margin)
+        edges |= Qt::LeftEdge;
+    if (local.x() >= width() - margin)
+        edges |= Qt::RightEdge;
+    if (local.y() <= margin)
+        edges |= Qt::TopEdge;
+    if (local.y() >= height() - margin)
+        edges |= Qt::BottomEdge;
+    if (!edges)
+        return false;
+    if (QWindow* wh = windowHandle()) {
+        wh->startSystemResize(edges);
+        return true;
+    }
+    return false;
+}
+
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == this && event->type() == QEvent::WindowDeactivate) {
-        if (m_compareHeld) {
-            m_compareHeld = false;
-            updateCompareView();
+    if (watched == this) {
+        if (event->type() == QEvent::WindowDeactivate) {
+            if (m_compareHeld) {
+                m_compareHeld = false;
+                updateCompareView();
+            }
+        } else if (event->type() == QEvent::WindowStateChange) {
+            updateWindowButtons();
         }
     }
 
     const QEvent::Type type = event->type();
+    if (type == QEvent::MouseButtonPress || type == QEvent::MouseMove || type == QEvent::MouseButtonRelease
+        || type == QEvent::MouseButtonDblClick) {
+        if (handleWindowDragEvent(watched, event))
+            return true;
+        if (type == QEvent::MouseButtonPress && handleWindowResizePress(event))
+            return true;
+        return false;
+    }
+
     if (type != QEvent::KeyPress && type != QEvent::KeyRelease)
         return QMainWindow::eventFilter(watched, event);
     if (QApplication::activeWindow() != this || QApplication::activeModalWidget() || QApplication::activePopupWidget())
@@ -2310,6 +2682,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                 requestOverwrite();
             else
                 saveCopy();
+            return true;
+        }
+        if (key == Qt::Key_E && shift) {
+            exportAs();
             return true;
         }
         if (key == Qt::Key_Z && !shift) {
@@ -2390,6 +2766,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     }
     if (key == Qt::Key_A && !shift) {
         autoLevels();
+        return true;
+    }
+    if (key == Qt::Key_L && !shift) {
+        togglePick(ImageCanvas::PickMode::Level);
         return true;
     }
     if (key == Qt::Key_Z && !shift) {

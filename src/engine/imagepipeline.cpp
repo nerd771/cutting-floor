@@ -217,6 +217,19 @@ inline double scurve(double x, double exponent)
     return 1.0 - 0.5 * std::pow(2.0 * (1.0 - x), exponent);
 }
 
+// Shadow / highlight tone regions, baked into the 8-bit (colour) or 12-bit
+// (Moriyama) tone LUTs so there is no per-pixel cost. Both masks use the
+// original x: shadows lift or deepen shadows when s > 0 / s < 0, highlights
+// recover (darken) bright areas when h < 0 and brighten them when h > 0.
+inline double applyToneRegions(double x, int shadows, int highlights)
+{
+    const double s = std::clamp(shadows, -100, 100) / 100.0;
+    const double h = std::clamp(highlights, -100, 100) / 100.0;
+    const double y = x + s * 0.28 * (1.0 - x) * (1.0 - x)
+                     + h * 0.28 * x * x;
+    return std::clamp(y, 0.0, 1.0);
+}
+
 inline void wbGains(const EditParams& p, double& wbR, double& wbG, double& wbB)
 {
     const double t = std::clamp(p.temp, -100, 100) / 100.0;
@@ -291,6 +304,7 @@ QImage applyColorPath(const QImage& src, const EditParams& p)
         for (int i = 0; i < 256; ++i) {
             double x = (i / 255.0) * gain * expGain;
             x = std::clamp((x - bp) * invRange, 0.0, 1.0);
+            x = applyToneRegions(x, p.shadows, p.highlights);
             const double y = scurve(x, exponent);
             lut[static_cast<size_t>(i)] = clampByteFromDouble(y * 255.0);
         }
@@ -367,7 +381,8 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
         lutB[static_cast<size_t>(i)] = gB * v;
     }
 
-    // Baked tone curve: levels -> general contrast -> Moriyama crush -> punch.
+    // Baked tone curve: levels -> shadow/highlight regions -> general contrast
+    // -> Moriyama crush -> punch.
     const double bp = std::clamp(p.blackPoint, 0, 100) / 100.0;
     double wp = std::clamp(p.whitePoint, 0, 100) / 100.0;
     if (wp <= bp + 0.01)
@@ -388,6 +403,7 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
     for (int k = 0; k < kToneSize; ++k) {
         double x = (k / static_cast<double>(kToneSize - 1)) * toneDomain;
         x = std::clamp((x - bp) * invRange, 0.0, 1.0);
+        x = applyToneRegions(x, p.shadows, p.highlights);
         x = scurve(x, contrastExp);
         x = std::clamp((x - crushOffset) * invCrushRange, 0.0, 1.0);
         x = scurve(x, punchExp);
@@ -558,8 +574,8 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
         return QImage();
 
     if (!p.bw) {
-        if (p.brightness == 0 && p.contrast == 0 && p.blackPoint == 0 && p.whitePoint == 100
-            && p.temp == 0 && p.tint == 0) {
+        if (p.brightness == 0 && p.contrast == 0 && p.highlights == 0 && p.shadows == 0
+            && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0) {
             return src; // shallow copy, already RGB888
         }
         return applyColorPath(src, p);

@@ -16,9 +16,9 @@
 
 namespace {
 
-constexpr int kDefaultLabelWidth = 86;
-constexpr int kDefaultValueWidth = 48;
-constexpr int kRowHeight = 24;
+constexpr int kDefaultLabelWidth = 90;
+constexpr int kDefaultValueWidth = 52;
+constexpr int kRowHeight = 25;
 constexpr int kSpacing = 8;
 
 } // namespace
@@ -46,10 +46,10 @@ ParamSlider::ParamSlider(const QString& label, int minimum, int maximum, int def
     m_label->setToolTip(label);
     {
         QFont f = m_label->font();
-        f.setPointSizeF(9.0);
+        f.setPointSizeF(9.5);
         m_label->setFont(f);
         QPalette pal = m_label->palette();
-        pal.setColor(QPalette::WindowText, QColor(0xB0, 0xB0, 0xB0));
+        pal.setColor(QPalette::WindowText, QColor(0xDC, 0xDC, 0xDC));
         m_label->setPalette(pal);
     }
 
@@ -76,10 +76,10 @@ ParamSlider::ParamSlider(const QString& label, int minimum, int maximum, int def
                                   QStringLiteral("monospace")});
         f.setStyleHint(QFont::Monospace);
         f.setFixedPitch(true);
-        f.setPointSizeF(8.5);
+        f.setPointSizeF(9.0);
         m_valueLabel->setFont(f);
         QPalette pal = m_valueLabel->palette();
-        pal.setColor(QPalette::WindowText, QColor(0xE8, 0xE8, 0xE8));
+        pal.setColor(QPalette::WindowText, QColor(0xF5, 0xF5, 0xF5));
         m_valueLabel->setPalette(pal);
     }
 

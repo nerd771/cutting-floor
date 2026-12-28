@@ -9,7 +9,7 @@
 class ImageCanvas : public QWidget {
     Q_OBJECT
 public:
-    enum class PickMode { None, WhiteBalance, BlackPoint, WhitePoint };
+    enum class PickMode { None, WhiteBalance, BlackPoint, WhitePoint, Level };
 
     explicit ImageCanvas(QWidget* parent = nullptr);
 
@@ -41,6 +41,10 @@ public:
 signals:
     void zoomChanged(double percent, bool fit);
     void colorPicked(const QColor& displayedColor, double nx, double ny);
+    // Emitted when the user finishes drawing a straighten/horizon reference
+    // line on the photo (normalised image coordinates + angle in degrees,
+    // positive = line descends to the right).
+    void levelLinePicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees);
     void cropChanged();
     void cropCommittedByDoubleClick();
 
@@ -86,6 +90,11 @@ private:
     bool m_gridSticky = false; // crop mode always shows the grid
 
     PickMode m_pickMode = PickMode::None;
+    bool m_levelDragging = false;
+    QPointF m_levelStartNorm;
+    QPointF m_levelCurrentNorm;
+    QPointF m_levelStartWidget;
+    QPointF m_levelCurrentWidget;
 
     bool m_panning = false;
     QPointF m_lastPanPos;

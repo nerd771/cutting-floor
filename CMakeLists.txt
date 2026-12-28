@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.0.0 LANGUAGES CXX)
+project(cutting-floor VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,6 +45,8 @@ qt_add_executable(cutting-floor
     src/ui/paramslider.h
     src/ui/filmstrip.cpp
     src/ui/filmstrip.h
+    src/ui/exportdialog.cpp
+    src/ui/exportdialog.h
     src/resources/resources.qrc
 )
 target_include_directories(cutting-floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

@@ -6,11 +6,13 @@
 
 #include <jpeglib.h>
 
+#include <QBuffer>
 #include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QImageWriter>
 #include <QScopeGuard>
 #include <QTemporaryFile>
 
@@ -584,7 +586,10 @@ bool encodeJpegFile(const QImage& image, const QString& path, int quality, QStri
 
 // Copies EXIF / IPTC / XMP from sourcePath to the freshly encoded tempPath,
 // strips the stale EXIF thumbnail, forces Orientation=1 and updates dimensions.
-bool transferJpegMetadata(const QString& sourcePath, const QString& tempPath, int width, int height, QString& error)
+// For JPEG `required` is true (metadata failures abort the save as before); for
+// other formats the transfer is best effort and never fails the export.
+bool transferImageMetadata(const QString& sourcePath, const QString& tempPath,
+                           int width, int height, bool required, QString& error)
 {
     try {
         Exiv2::ExifData exif;
@@ -612,8 +617,11 @@ bool transferJpegMetadata(const QString& sourcePath, const QString& tempPath, in
         const QByteArray nativeTmp = QFile::encodeName(tempPath);
         auto dst = Exiv2::ImageFactory::open(std::string(nativeTmp.constData()));
         if (!dst) {
-            error = QStringLiteral("Cannot open temporary JPEG for metadata");
-            return false;
+            if (required)
+                error = QStringLiteral("Cannot open temporary JPEG for metadata");
+            else
+                error.clear();
+            return !required;
         }
         dst->readMetadata();
 
@@ -646,15 +654,93 @@ bool transferJpegMetadata(const QString& sourcePath, const QString& tempPath, in
         dst->writeMetadata();
         return true;
     } catch (const Exiv2::Error& e) {
+        if (!required) {
+            error.clear();
+            return true;
+        }
         error = QStringLiteral("Metadata error: %1").arg(QString::fromUtf8(e.what()));
         return false;
     } catch (const std::exception& e) {
+        if (!required) {
+            error.clear();
+            return true;
+        }
         error = QStringLiteral("Metadata error: %1").arg(QString::fromUtf8(e.what()));
         return false;
     } catch (...) {
+        if (!required) {
+            error.clear();
+            return true;
+        }
         error = QStringLiteral("Unknown metadata error");
         return false;
     }
+}
+
+bool transferJpegMetadata(const QString& sourcePath, const QString& tempPath, int width, int height, QString& error)
+{
+    return transferImageMetadata(sourcePath, tempPath, width, height, true, error);
+}
+
+QString canonicalExportFormat(const QString& format)
+{
+    QString f = format.trimmed().toLower();
+    while (f.startsWith(QLatin1Char('.')))
+        f.remove(0, 1);
+    if (f == QLatin1String("jpeg"))
+        return QStringLiteral("jpg");
+    if (f == QLatin1String("tiff"))
+        return QStringLiteral("tif");
+    if (f == QLatin1String("jpg") || f == QLatin1String("png")
+        || f == QLatin1String("webp") || f == QLatin1String("tif")) {
+        return f;
+    }
+    return {};
+}
+
+bool encodeWithQtWriter(const QImage& image, const QString& path, const QByteArray& format,
+                        int quality, int compression, QString& error)
+{
+    QImageWriter writer(path, format);
+    if (!writer.canWrite()) {
+        error = QStringLiteral("Image writer for %1 is not available").arg(QString::fromLatin1(format));
+        return false;
+    }
+    if (quality >= 0)
+        writer.setQuality(quality);
+    if (compression >= 0)
+        writer.setCompression(compression);
+    if (!writer.write(image)) {
+        const QString e = writer.errorString();
+        error = e.isEmpty() ? QStringLiteral("Failed to encode %1 image").arg(QString::fromLatin1(format)) : e;
+        return false;
+    }
+    return true;
+}
+
+// Quality probe for WebP target-size fitting (keeps intermediate encodes in
+// memory instead of touching the filesystem).
+bool encodeWebpToMemory(const QImage& image, int quality, qint64& bytes, QString& error)
+{
+    QByteArray data;
+    QBuffer buffer(&data);
+    if (!buffer.open(QIODevice::WriteOnly)) {
+        error = QStringLiteral("Cannot allocate WebP encoding buffer");
+        return false;
+    }
+    QImageWriter writer(&buffer, QByteArrayLiteral("webp"));
+    if (!writer.canWrite()) {
+        error = QStringLiteral("WebP image writer is not available");
+        return false;
+    }
+    writer.setQuality(quality);
+    if (!writer.write(image)) {
+        const QString e = writer.errorString();
+        error = e.isEmpty() ? QStringLiteral("WebP encoding failed") : e;
+        return false;
+    }
+    bytes = data.size();
+    return true;
 }
 
 } // namespace
@@ -999,10 +1085,85 @@ SaveResult saveJpeg(const QImage& image, const QString& sourcePath, const QStrin
     return result;
 }
 
-SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath)
+QStringList writableExportFormats()
+{
+    const QList<QByteArray> supported = QImageWriter::supportedImageFormats();
+    const auto has = [&supported](const char* name) {
+        return supported.contains(QByteArray(name));
+    };
+    QStringList formats;
+    formats.reserve(4);
+    formats << QStringLiteral("jpg") << QStringLiteral("png");
+    if (has("webp"))
+        formats << QStringLiteral("webp");
+    if (has("tif") || has("tiff"))
+        formats << QStringLiteral("tif");
+    return formats;
+}
+
+bool isWritableExportFormat(const QString& format)
+{
+    const QString c = canonicalExportFormat(format);
+    if (c.isEmpty())
+        return false;
+    return writableExportFormats().contains(c);
+}
+
+QString defaultExtensionForFormat(const QString& format)
+{
+    const QString c = canonicalExportFormat(format);
+    return c.isEmpty() ? QStringLiteral("jpg") : c;
+}
+
+QString formatDisplayName(const QString& format)
+{
+    const QString c = canonicalExportFormat(format);
+    if (c == QLatin1String("jpg"))
+        return QStringLiteral("JPEG");
+    if (c == QLatin1String("png"))
+        return QStringLiteral("PNG");
+    if (c == QLatin1String("webp"))
+        return QStringLiteral("WebP");
+    if (c == QLatin1String("tif"))
+        return QStringLiteral("TIFF");
+    QString raw = format.trimmed();
+    while (raw.startsWith(QLatin1Char('.')))
+        raw.remove(0, 1);
+    return raw.toUpper();
+}
+
+SaveResult exportEditedWithOptions(const QString& sourcePath, const EditParams& params,
+                                   const ExportOptions& options, const QString& outputPath)
 {
     SaveResult result;
     result.outputPath = outputPath;
+
+    const QString format = canonicalExportFormat(options.format);
+    if (format.isEmpty()) {
+        result.error = QStringLiteral("Unsupported export format: %1").arg(options.format);
+        return result;
+    }
+    result.format = format;
+
+    if (!isWritableExportFormat(format)) {
+        result.error = QStringLiteral("%1 export is not available").arg(formatDisplayName(format));
+        return result;
+    }
+    if (outputPath.isEmpty()) {
+        result.error = QStringLiteral("Empty output path");
+        return result;
+    }
+
+    const QFileInfo outInfo(outputPath);
+    const QDir outDir = outInfo.absoluteDir();
+    if (!outDir.exists()) {
+        result.error = QStringLiteral("Output folder does not exist: %1").arg(outDir.absolutePath());
+        return result;
+    }
+    if (outInfo.exists() && outInfo.isDir()) {
+        result.error = QStringLiteral("Output path is a directory: %1").arg(outputPath);
+        return result;
+    }
 
     QString decodeError;
     QImage base = decodeFull(sourcePath, &decodeError);
@@ -1019,15 +1180,275 @@ SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int
         return result;
     }
 
-    const double fullLongSide = static_cast<double>(std::max(base.width(), base.height()));
-    const double grainScale = std::max(1.0, fullLongSide / static_cast<double>(kProxyMaxDim));
-    QImage rendered = ImagePipeline::applyColor(geometry, params, grainScale);
+    // Optional downsample of the geometry output (never upscales). Long edge is
+    // pinned to maxLongEdge; the short edge keeps aspect with at least 1 px.
+    const int fullLongSide = std::max(geometry.width(), geometry.height());
+    QImage geometryForRender = geometry;
+    if (options.maxLongEdge > 0 && fullLongSide > options.maxLongEdge) {
+        const int targetLong = std::max(1, options.maxLongEdge);
+        int targetW = 0;
+        int targetH = 0;
+        if (geometry.width() >= geometry.height()) {
+            targetW = std::min(geometry.width(), targetLong);
+            targetH = std::clamp(static_cast<int>(std::lround(
+                                     static_cast<double>(geometry.height()) * targetW / geometry.width())),
+                                 1, geometry.height());
+        } else {
+            targetH = std::min(geometry.height(), targetLong);
+            targetW = std::clamp(static_cast<int>(std::lround(
+                                     static_cast<double>(geometry.width()) * targetH / geometry.height())),
+                                 1, geometry.width());
+        }
+        QImage scaled = geometry.scaled(targetW, targetH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (scaled.isNull()) {
+            result.error = QStringLiteral("Image resize failed");
+            return result;
+        }
+        geometryForRender = std::move(scaled);
+    }
+
+    const int renderLongSide = std::max(geometryForRender.width(), geometryForRender.height());
+    const double grainScale = std::max(0.5, static_cast<double>(renderLongSide) / static_cast<double>(kProxyMaxDim));
+    QImage rendered = ImagePipeline::applyColor(geometryForRender, params, grainScale);
     if (rendered.isNull()) {
         result.error = QStringLiteral("Colour processing failed");
         return result;
     }
+    if (rendered.format() != QImage::Format_RGB888) {
+        rendered = rendered.convertToFormat(QImage::Format_RGB888);
+        if (rendered.isNull()) {
+            result.error = QStringLiteral("Colour processing failed");
+            return result;
+        }
+    }
 
-    return saveJpeg(rendered, sourcePath, outputPath, quality);
+    // Unique temp file in the destination directory with a format suffix so
+    // Exiv2 detects the container reliably; atomically renamed at the end.
+    QTemporaryFile tempFile(outDir.filePath(QStringLiteral(".cf-export-XXXXXX.") + format));
+    tempFile.setAutoRemove(false);
+    if (!tempFile.open()) {
+        result.error = QStringLiteral("Cannot create temporary file in %1").arg(outDir.absolutePath());
+        return result;
+    }
+    const QString tempPath = tempFile.fileName();
+    tempFile.close();
+    auto cleanup = qScopeGuard([&tempPath]() {
+        if (!tempPath.isEmpty())
+            QFile::remove(tempPath);
+    });
+
+    const int chosenQuality = std::clamp(options.quality, 1, 100);
+    const bool targetMode = options.targetSizeKb > 0 && (format == QLatin1String("jpg") || format == QLatin1String("webp"));
+    const qint64 targetBytes = targetMode ? static_cast<qint64>(options.targetSizeKb) * 1024 : 0;
+    constexpr qint64 kMetadataHeadroom = 2048;
+
+    int qualityUsed = 0;
+    int compressionUsed = -1;
+    QString encodeError;
+
+    if (format == QLatin1String("jpg") || format == QLatin1String("webp")) {
+        const bool isJpeg = format == QLatin1String("jpg");
+        const int minSearchQuality = std::min(10, chosenQuality);
+        qualityUsed = chosenQuality;
+
+        if (targetMode) {
+            auto probeSize = [&](int q, qint64& bytes, QString& err) -> bool {
+                if (isJpeg) {
+                    if (!encodeJpegFile(rendered, tempPath, q, err))
+                        return false;
+                    const QFileInfo probe(tempPath);
+                    if (!probe.exists()) {
+                        err = QStringLiteral("JPEG probe failed");
+                        return false;
+                    }
+                    bytes = probe.size();
+                    return true;
+                }
+                return encodeWebpToMemory(rendered, q, bytes, err);
+            };
+            auto fitsProbe = [&](qint64 bytes) {
+                return bytes + kMetadataHeadroom <= targetBytes;
+            };
+
+            qint64 chosenBytes = 0;
+            if (!probeSize(chosenQuality, chosenBytes, encodeError)) {
+                result.error = encodeError.isEmpty()
+                    ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                    : encodeError;
+                return result;
+            }
+
+            if (fitsProbe(chosenBytes)) {
+                qualityUsed = chosenQuality;
+            } else if (minSearchQuality == chosenQuality) {
+                qualityUsed = chosenQuality;
+            } else {
+                qint64 minBytes = 0;
+                if (!probeSize(minSearchQuality, minBytes, encodeError)) {
+                    result.error = encodeError.isEmpty()
+                        ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                        : encodeError;
+                    return result;
+                }
+                if (!fitsProbe(minBytes)) {
+                    // Even the lowest quality is above target: keep it and succeed.
+                    qualityUsed = minSearchQuality;
+                } else {
+                    int lo = minSearchQuality;
+                    int hi = chosenQuality - 1;
+                    int best = minSearchQuality;
+                    while (lo <= hi) {
+                        const int mid = lo + (hi - lo + 1) / 2;
+                        qint64 midBytes = 0;
+                        if (!probeSize(mid, midBytes, encodeError)) {
+                            result.error = encodeError.isEmpty()
+                                ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                                : encodeError;
+                            return result;
+                        }
+                        if (fitsProbe(midBytes)) {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    qualityUsed = best;
+                }
+            }
+        }
+
+        auto encodeFinal = [&](int q, QString& err) -> bool {
+            if (isJpeg) {
+                if (!encodeJpegFile(rendered, tempPath, q, err))
+                    return false;
+                return transferImageMetadata(sourcePath, tempPath, rendered.width(), rendered.height(), true, err);
+            }
+            if (!encodeWithQtWriter(rendered, tempPath, QByteArrayLiteral("webp"), q, -1, err))
+                return false;
+            return transferImageMetadata(sourcePath, tempPath, rendered.width(), rendered.height(), false, err);
+        };
+
+        if (!encodeFinal(qualityUsed, encodeError)) {
+            result.error = encodeError.isEmpty()
+                ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                : encodeError;
+            return result;
+        }
+
+        if (targetMode) {
+            const qint64 finalBytes = QFileInfo(tempPath).size();
+            if (finalBytes > targetBytes && qualityUsed > minSearchQuality) {
+                // Metadata pushed the estimate over target; fit using actual
+                // encoded+metadata sizes while still never going above `chosen`.
+                if (!encodeFinal(minSearchQuality, encodeError)) {
+                    result.error = encodeError.isEmpty()
+                        ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                        : encodeError;
+                    return result;
+                }
+                if (QFileInfo(tempPath).size() <= targetBytes) {
+                    int lo = minSearchQuality;
+                    int hi = qualityUsed - 1;
+                    int best = minSearchQuality;
+                    while (lo <= hi) {
+                        const int mid = lo + (hi - lo + 1) / 2;
+                        if (!encodeFinal(mid, encodeError)) {
+                            result.error = encodeError.isEmpty()
+                                ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                                : encodeError;
+                            return result;
+                        }
+                        if (QFileInfo(tempPath).size() <= targetBytes) {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    qualityUsed = best;
+                    if (!encodeFinal(best, encodeError)) {
+                        result.error = encodeError.isEmpty()
+                            ? QStringLiteral("%1 encoding failed").arg(formatDisplayName(format))
+                            : encodeError;
+                        return result;
+                    }
+                } else {
+                    // Lowest quality still exceeds target: keep it and succeed.
+                    qualityUsed = minSearchQuality;
+                }
+            }
+        }
+    } else if (format == QLatin1String("png")) {
+        const int level = options.compression < 0 ? 6 : std::clamp(options.compression, 0, 9);
+        qualityUsed = 0;
+        compressionUsed = level;
+        // Qt 6's PNG writer treats setCompression() as a 0..100 compression
+        // ratio: 0..10 maps to deflate level 0 and each following bucket of 10
+        // maps to level 1..9. Map our 0..9 deflate level into its bucket so the
+        // requested zlib level is actually applied.
+        const int qtCompression = level * 10 + 1;
+        if (!encodeWithQtWriter(rendered, tempPath, QByteArrayLiteral("png"), -1, qtCompression, encodeError)) {
+            result.error = encodeError.isEmpty() ? QStringLiteral("PNG encoding failed") : encodeError;
+            return result;
+        }
+        if (!transferImageMetadata(sourcePath, tempPath, rendered.width(), rendered.height(), false, encodeError)) {
+            result.error = encodeError.isEmpty() ? QStringLiteral("Writing metadata failed") : encodeError;
+            return result;
+        }
+    } else { // tif
+        qualityUsed = 0;
+        compressionUsed = -1;
+        if (!encodeWithQtWriter(rendered, tempPath, QByteArrayLiteral("tif"), -1, -1, encodeError)) {
+            result.error = encodeError.isEmpty() ? QStringLiteral("TIFF encoding failed") : encodeError;
+            return result;
+        }
+        if (!transferImageMetadata(sourcePath, tempPath, rendered.width(), rendered.height(), false, encodeError)) {
+            result.error = encodeError.isEmpty() ? QStringLiteral("Writing metadata failed") : encodeError;
+            return result;
+        }
+    }
+
+    // Preserve permissions of an existing destination, else use 0644.
+    QFileDevice::Permissions perms;
+    if (outInfo.exists()) {
+        perms = outInfo.permissions();
+    } else {
+        perms = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther;
+    }
+    QFile::setPermissions(tempPath, perms);
+
+    const QByteArray from = QFile::encodeName(tempPath);
+    const QByteArray to = QFile::encodeName(outputPath);
+    if (std::rename(from.constData(), to.constData()) != 0) {
+        result.error = QStringLiteral("Cannot replace %1: %2")
+                           .arg(outputPath, QString::fromLocal8Bit(std::strerror(errno)));
+        return result;
+    }
+    cleanup.dismiss();
+
+    result.ok = true;
+    result.error.clear();
+    result.outputPath = outputPath;
+    result.width = rendered.width();
+    result.height = rendered.height();
+    result.format = format;
+    result.qualityUsed = qualityUsed;
+    result.compressionUsed = compressionUsed;
+    const QFileInfo written(outputPath);
+    result.bytes = written.exists() ? written.size() : 0;
+    return result;
+}
+
+SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath)
+{
+    ExportOptions options;
+    options.format = QStringLiteral("jpg");
+    options.quality = std::clamp(quality, 1, 100);
+    options.compression = -1;
+    options.maxLongEdge = 0;
+    options.targetSizeKb = 0;
+    return exportEditedWithOptions(sourcePath, params, options, outputPath);
 }
 
 QString editedCopyPath(const QString& sourcePath)

@@ -29,12 +29,12 @@
 
 namespace {
 
-constexpr int kStripHeight = 96;
+constexpr int kStripHeight = 98;
 constexpr int kTopHairline = 1;
-constexpr int kItemWidth = 112;
-constexpr int kItemHeight = kStripHeight - kTopHairline; // 95
-constexpr int kThumbWidth = 104;
-constexpr int kThumbHeight = 62;
+constexpr int kItemWidth = 116;
+constexpr int kItemHeight = kStripHeight - kTopHairline; // 97
+constexpr int kThumbWidth = 108;
+constexpr int kThumbHeight = 64;
 constexpr int kThumbTop = 5;
 constexpr int kThumbDecodeDim = 280;
 constexpr int kMaxInFlight = 12; // 3 running + short queue, keeps near-first priority effective
@@ -214,23 +214,23 @@ public:
         const QRect item = option.rect;
         p->save();
         p->setRenderHint(QPainter::Antialiasing, false);
-        p->fillRect(item, QColor(0x00, 0x00, 0x00));
+        p->fillRect(item, QColor(0x17, 0x17, 0x17));
 
         const QRect thumb(item.x() + (item.width() - kThumbWidth) / 2, item.y() + kThumbTop,
                           kThumbWidth, kThumbHeight);
 
-        // Crisp frame colours: active #F0F0F0 (2px), hover #4A4A4A (1px), idle #222222 (1px).
-        QColor border(0x22, 0x22, 0x22);
+        // Crisp frame colours: active #F5F5F5 (2px), hover #787878 (1px), idle #3A3A3A (1px).
+        QColor border(0x3A, 0x3A, 0x3A);
         if (active)
-            border = QColor(0xF0, 0xF0, 0xF0);
+            border = QColor(0xF5, 0xF5, 0xF5);
         else if (hovered)
-            border = QColor(0x4A, 0x4A, 0x4A);
+            border = QColor(0x78, 0x78, 0x78);
 
         if (e.state == ThumbReady && !e.thumb.isNull()) {
             const int bw = active ? 2 : 1;
             p->fillRect(thumb, border);
             const QRect inner = thumb.adjusted(bw, bw, -bw, -bw);
-            p->fillRect(inner, QColor(0x00, 0x00, 0x00)); // letterbox ground
+            p->fillRect(inner, QColor(0x10, 0x10, 0x10)); // letterbox ground
             const QSize src = e.thumb.size();
             if (!src.isEmpty() && inner.width() > 0 && inner.height() > 0) {
                 const QSize scaled = src.scaled(inner.size(), Qt::KeepAspectRatio);
@@ -246,25 +246,25 @@ public:
             // Loading (blank dark tile) or failed ("!").
             const int bw = active ? 2 : 1;
             p->fillRect(thumb, border);
-            p->fillRect(thumb.adjusted(bw, bw, -bw, -bw), QColor(0x09, 0x09, 0x09));
+            p->fillRect(thumb.adjusted(bw, bw, -bw, -bw), QColor(0x22, 0x22, 0x22));
             if (e.state == ThumbFailed) {
                 QFont f = option.font;
                 f.setBold(true);
-                f.setPointSizeF(11.0);
+                f.setPointSizeF(11.5);
                 p->setFont(f);
-                p->setPen(QColor(0x7A, 0x7A, 0x7A));
+                p->setPen(QColor(0xC0, 0xC0, 0xC0));
                 p->drawText(thumb, Qt::AlignCenter, QStringLiteral("!"));
             }
         }
 
         // Filename, elided on the right so camera prefixes / frame numbers stay visible.
         QFont textFont = option.font;
-        textFont.setPointSizeF(8.0);
-        textFont.setWeight(active ? QFont::Medium : QFont::Normal);
+        textFont.setPointSizeF(8.6);
+        textFont.setWeight(active ? QFont::DemiBold : QFont::Normal);
         p->setFont(textFont);
-        p->setPen(active ? QColor(0xEA, 0xEA, 0xEA)
-                         : (hovered ? QColor(0x9E, 0x9E, 0x9E) : QColor(0x7A, 0x7A, 0x7A)));
-        const QRect textRect(item.x() + 5, thumb.bottom() + 5, item.width() - 10, 14);
+        p->setPen(active ? QColor(0xFF, 0xFF, 0xFF)
+                         : (hovered ? QColor(0xE4, 0xE4, 0xE4) : QColor(0xB8, 0xB8, 0xB8)));
+        const QRect textRect(item.x() + 5, thumb.bottom() + 5, item.width() - 10, 16);
         const QString elided = QFontMetrics(textFont).elidedText(e.fileName, Qt::ElideRight, textRect.width());
         p->setRenderHint(QPainter::TextAntialiasing, true);
         p->drawText(textRect, Qt::AlignHCenter | Qt::AlignVCenter, elided);
@@ -363,9 +363,9 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
 
     // Fallback palette for when the app stylesheet is not active.
     QPalette viewPal = m_view->palette();
-    viewPal.setColor(QPalette::Base, QColor(0x00, 0x00, 0x00));
-    viewPal.setColor(QPalette::Window, QColor(0x00, 0x00, 0x00));
-    viewPal.setColor(QPalette::Text, QColor(0xD0, 0xD0, 0xD0));
+    viewPal.setColor(QPalette::Base, QColor(0x17, 0x17, 0x17));
+    viewPal.setColor(QPalette::Window, QColor(0x17, 0x17, 0x17));
+    viewPal.setColor(QPalette::Text, QColor(0xE0, 0xE0, 0xE0));
     m_view->setPalette(viewPal);
 
     auto* layout = new QVBoxLayout(this);
@@ -598,8 +598,8 @@ bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
 void FilmstripWidget::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter p(this);
-    p.fillRect(rect(), QColor(0x00, 0x00, 0x00));
-    p.fillRect(QRect(0, 0, width(), kTopHairline), QColor(0x16, 0x16, 0x16));
+    p.fillRect(rect(), QColor(0x17, 0x17, 0x17));
+    p.fillRect(QRect(0, 0, width(), kTopHairline), QColor(0x2E, 0x2E, 0x2E));
 }
 
 void FilmstripWidget::resizeEvent(QResizeEvent* event)

@@ -25,14 +25,16 @@ constexpr TintSpec kRedTint{224, 52, 42, 100};
 constexpr TintSpec kGreenTint{48, 182, 76, 96};
 constexpr TintSpec kBlueTint{54, 92, 224, 100};
 
-const QColor kBackground(0x00, 0x00, 0x00);
-const QColor kFrameColor(0x18, 0x18, 0x18);
-const QColor kBaselineColor(0x2A, 0x2A, 0x2A);
-const QColor kLumaColor(0xD8, 0xD8, 0xD8);
+const QColor kBackground(0x13, 0x13, 0x13);
+const QColor kFrameColor(0x2E, 0x2E, 0x2E);
+const QColor kBaselineColor(0x3C, 0x3C, 0x3C);
+const QColor kLumaColor(0xF0, 0xF0, 0xF0);
 const QColor kMarkerColor(0xFF, 0xFF, 0xFF);
 
-constexpr QRgb kOpaqueBlack = 0xFF000000u;
-constexpr QRgb kGridPixel = 0xFF0F0F0Fu;
+// Opaque dark-grey plot ground (ARGB32 premultiplied bytes). Additive channel
+// tints are OR-ed/added onto the low RGB bytes without carries.
+constexpr QRgb kPlotBase = 0xFF131313u;
+constexpr QRgb kGridPixel = 0xFF232323u;
 
 // Coverage 0..256 -> premultiplied, packed additive RGB. Every component sum
 // stays below 256, so the three packed values can be added without carries.
@@ -110,7 +112,7 @@ void HistogramWidget::paintEvent(QPaintEvent* /*event*/)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, false);
 
-    // 1. Pure black ground and a crisp 1px frame on the outer pixels.
+    // 1. Dark graphite ground and a crisp 1px frame on the outer pixels.
     p.fillRect(r, kBackground);
     p.setPen(kFrameColor);
     p.setBrush(Qt::NoBrush);
@@ -197,7 +199,7 @@ void HistogramWidget::paintEvent(QPaintEvent* /*event*/)
     //    tops. Blitting this opaque buffer is far cheaper than three >256-point
     //    anti-aliased polygons in CompositionMode_Plus.
     QImage buf(pw, ph, QImage::Format_ARGB32_Premultiplied);
-    buf.fill(kOpaqueBlack);
+    buf.fill(kPlotBase);
     {
         uchar* const bits = buf.bits();
         const int bpl = static_cast<int>(buf.bytesPerLine());
@@ -238,7 +240,7 @@ void HistogramWidget::paintEvent(QPaintEvent* /*event*/)
                 const QRgb add = kRedTable.lut[clampCoverage(hr - shift)]
                                  + kGreenTable.lut[clampCoverage(hg - shift)]
                                  + kBlueTable.lut[clampCoverage(hb - shift)];
-                *reinterpret_cast<QRgb*>(row + x * 4) = kOpaqueBlack | add;
+                *reinterpret_cast<QRgb*>(row + x * 4) = kPlotBase | add;
             }
         }
     }

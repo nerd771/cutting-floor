@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace cf;
@@ -85,6 +86,42 @@ static QImage makeGradient(int w, int h)
             row[3 * x] = static_cast<unsigned char>((x * 255) / std::max(1, w - 1));
             row[3 * x + 1] = static_cast<unsigned char>((y * 255) / std::max(1, h - 1));
             row[3 * x + 2] = static_cast<unsigned char>(((x * 7 + y * 13) * 3) & 255);
+        }
+    }
+    return img;
+}
+
+static QImage makeGrayRamp(int w, int h = 4)
+{
+    QImage img(w, h, QImage::Format_RGB888);
+    for (int y = 0; y < h; ++y) {
+        unsigned char* row = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const unsigned char v = (w <= 1) ? 0 : static_cast<unsigned char>((x * 255) / (w - 1));
+            row[3 * x] = v;
+            row[3 * x + 1] = v;
+            row[3 * x + 2] = v;
+        }
+    }
+    return img;
+}
+
+// Deterministic textured gradient/noise for JPEG/WebP target-size tests.
+static QImage makeNoiseGradient(int w, int h)
+{
+    QImage img(w, h, QImage::Format_RGB888);
+    quint32 s = 0x12345678u;
+    for (int y = 0; y < h; ++y) {
+        unsigned char* row = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            s = s * 1664525u + 1013904223u;
+            const int n = static_cast<int>((s >> 24) & 63) - 32;
+            const int r = (x * 255) / std::max(1, w - 1) + n;
+            const int g = (y * 255) / std::max(1, h - 1) + n / 2;
+            const int b = ((x * 7 + y * 13) * 3) + n;
+            row[3 * x] = static_cast<unsigned char>(std::clamp(r, 0, 255));
+            row[3 * x + 1] = static_cast<unsigned char>(std::clamp(g, 0, 255));
+            row[3 * x + 2] = static_cast<unsigned char>(std::clamp(b, 0, 255));
         }
     }
     return img;
@@ -1182,6 +1219,238 @@ static void testMoriyama()
 }
 
 // ---------------------------------------------------------------------------
+// Highlights / shadows tone regions
+// ---------------------------------------------------------------------------
+
+static void testToneRegions()
+{
+    section("highlights / shadows tone regions (colour + Moriyama)");
+
+    // Neutral defaults stay a shallow-copy identity; tone controls force a render.
+    {
+        const QImage base = makeFlat(16, 16, 90, 130, 170);
+        EditParams neutral;
+        const QImage out = IP::applyColor(base, neutral);
+        CHECK(out.constBits() == base.constBits());
+        CHECK(sameRgbBytes(out, base));
+
+        EditParams zeroTone;
+        zeroTone.highlights = 0;
+        zeroTone.shadows = 0;
+        CHECK(IP::applyColor(base, zeroTone).constBits() == base.constBits());
+
+        EditParams withTone;
+        withTone.shadows = 10;
+        withTone.highlights = -10;
+        const QImage toneOut = IP::applyColor(base, withTone);
+        CHECK(toneOut.constBits() != base.constBits());
+        CHECK(!sameRgbBytes(toneOut, base));
+        CHECK(!IP::isNeutral(withTone));
+        CHECK(IP::isNeutral(neutral));
+    }
+
+    auto flat = [](int v) { return makeFlat(8, 8, v, v, v); };
+    auto outVal = [](const QImage& src, int shadows, int highlights, bool bw = false) {
+        EditParams p;
+        p.bw = bw;
+        p.shadows = shadows;
+        p.highlights = highlights;
+        if (bw) {
+            p.bwPunch = 0;
+            p.bwCrush = 0;
+            p.bwGrain = 0;
+        }
+        const QImage out = IP::applyColor(src, p);
+        return static_cast<int>(out.constScanLine(0)[0]);
+    };
+
+    // Colour path.
+    {
+        const int dark = 30;
+        const int darkMid = 64;
+        const int bright = 235;
+        const int brightMid = 200;
+        const QImage qDark = flat(dark);
+        const QImage qBright = flat(bright);
+
+        // Shadows positive lifts shadows, barely touching whites/bright.
+        const int lifted = outVal(qDark, 80, 0);
+        CHECK(lifted > dark + 10);
+        CHECK(lifted <= 255);
+        CHECK(outVal(flat(245), 80, 0) <= 248);
+        CHECK(outVal(flat(255), 80, 0) == 255);
+        CHECK(std::abs(outVal(flat(240), 100, 0) - 240) <= 4);
+
+        // Shadows negative deepens shadows; pure black stays black.
+        const int deepened = outVal(qDark, -80, 0);
+        CHECK(deepened < dark - 5);
+        CHECK(outVal(flat(0), -100, 0) == 0);
+        CHECK(outVal(flat(darkMid), -50, 0) < darkMid);
+
+        // Highlights negative recovers bright areas, barely touching blacks.
+        const int recovered = outVal(qBright, 0, -80);
+        CHECK(recovered < bright - 10);
+        CHECK(outVal(flat(15), 0, -80) <= 17);
+        CHECK(outVal(flat(0), 0, -100) == 0);
+        CHECK(std::abs(outVal(flat(10), 0, 100) - 10) <= 4);
+        CHECK(outVal(flat(brightMid), 0, -50) < brightMid);
+
+        // Highlights positive brightens highlights; pure black is untouched.
+        const int brightened = outVal(qBright, 0, 80);
+        CHECK(brightened > bright + 4);
+        CHECK(brightened <= 255);
+        CHECK(outVal(flat(0), 0, 80) == 0);
+        CHECK(outVal(flat(brightMid), 0, 40) > brightMid);
+
+        // Combined controls move dark up and bright down independently.
+        CHECK(outVal(qDark, 60, -60) > dark + 5);
+        CHECK(outVal(qBright, 60, -60) < bright - 5);
+        CHECK(outVal(flat(darkMid), 40, 0) > darkMid);
+
+        // Monotonic slider response on dark (shadows) and bright (highlights).
+        int prev = -1;
+        for (int s = -100; s <= 100; s += 25) {
+            const int v = outVal(qDark, s, 0);
+            CHECK(prev < 0 || v >= prev);
+            prev = v;
+        }
+        prev = -1;
+        for (int h = -100; h <= 100; h += 25) {
+            const int v = outVal(qBright, 0, h);
+            CHECK(prev < 0 || v >= prev);
+            prev = v;
+        }
+
+        // Spatial monotonicity across a ramp for several tone combinations.
+        const QImage ramp = makeGrayRamp(256, 4);
+        const std::pair<int, int> combos[] = {
+            {100, 0}, {0, -100}, {100, -100}, {-100, 100}, {60, 40}, {0, 0}};
+        for (const auto& combo : combos) {
+            EditParams p;
+            p.shadows = combo.first;
+            p.highlights = combo.second;
+            const QImage out = IP::applyColor(ramp, p);
+            CHECK(out.size() == ramp.size());
+            bool mono = true;
+            for (int y = 0; y < out.height() && mono; ++y) {
+                const uchar* row = out.constScanLine(y);
+                for (int x = 1; x < out.width(); ++x) {
+                    if (row[3 * x] < row[3 * (x - 1)]) {
+                        mono = false;
+                        break;
+                    }
+                }
+            }
+            CHECK(mono);
+        }
+    }
+
+    // Per-channel colour LUTs still apply white balance around tone regions.
+    {
+        const QImage gray = makeFlat(12, 12, 128, 128, 128);
+        EditParams warm;
+        warm.temp = 50;
+        warm.shadows = 30;
+        warm.highlights = -20;
+        const QImage warmOut = IP::applyColor(gray, warm);
+        CHECK(warmOut.format() == QImage::Format_RGB888);
+        const QColor c = px(warmOut, 3, 3);
+        CHECK(c.red() > c.green());
+        CHECK(c.green() > c.blue());
+
+        bool flatOut = true;
+        const uchar* firstRow = warmOut.constScanLine(0);
+        for (int y = 1; y < warmOut.height(); ++y) {
+            if (std::memcmp(warmOut.constScanLine(y), firstRow,
+                            static_cast<size_t>(warmOut.width()) * 3) != 0) {
+                flatOut = false;
+                break;
+            }
+        }
+        CHECK(flatOut);
+
+        EditParams magenta;
+        magenta.tint = 50;
+        magenta.shadows = 25;
+        const QColor m = px(IP::applyColor(gray, magenta), 3, 3);
+        CHECK(m.red() == m.blue());
+        CHECK(m.red() > m.green());
+    }
+
+    // Moriyama BW path: clean curve and default look both respond in the LUT.
+    {
+        const QImage qDark = flat(51);   // ~0.2
+        const QImage qBright = flat(204); // ~0.8
+
+        const int darkBase = outVal(qDark, 0, 0, true);
+        CHECK(darkBase >= 50 && darkBase <= 52);
+        const int darkLift = outVal(qDark, 80, 0, true);
+        CHECK(darkLift > darkBase + 5);
+        CHECK(outVal(qDark, -80, 0, true) < darkBase);
+
+        const int brightBase = outVal(qBright, 0, 0, true);
+        CHECK(brightBase >= 203 && brightBase <= 205);
+        const int brightRecover = outVal(qBright, 0, -80, true);
+        CHECK(brightRecover < brightBase - 5);
+        const int brightLift = outVal(qBright, 0, 80, true);
+        CHECK(brightLift > brightBase + 2);
+        CHECK(outVal(flat(0), -100, 0, true) == 0);
+        CHECK(outVal(flat(0), 0, -100, true) == 0);
+        CHECK(outVal(flat(255), 100, 0, true) == 255);
+
+        int prev = -1;
+        for (int s = -100; s <= 100; s += 25) {
+            const int v = outVal(qDark, s, 0, true);
+            CHECK(prev < 0 || v >= prev);
+            prev = v;
+        }
+        prev = -1;
+        for (int h = -100; h <= 100; h += 25) {
+            const int v = outVal(qBright, 0, h, true);
+            CHECK(prev < 0 || v >= prev);
+            prev = v;
+        }
+
+        // Default Moriyama look (punch/crush on, grain off for determinism):
+        // shadows lift dark pixels, highlights recover bright pixels, grayscale.
+        EditParams bwDefault;
+        bwDefault.bw = true;
+        bwDefault.bwGrain = 0;
+        const int defDarkBase = IP::applyColor(qDark, bwDefault).constScanLine(0)[0];
+        EditParams bwLift = bwDefault;
+        bwLift.shadows = 80;
+        const QImage bwLiftOut = IP::applyColor(qDark, bwLift);
+        CHECK(isGrayscaleImage(bwLiftOut, 0));
+        CHECK(static_cast<int>(bwLiftOut.constScanLine(0)[0]) > defDarkBase);
+
+        const int defBrightBase = IP::applyColor(qBright, bwDefault).constScanLine(0)[0];
+        EditParams bwRecover = bwDefault;
+        bwRecover.highlights = -80;
+        const QImage bwRecoverOut = IP::applyColor(qBright, bwRecover);
+        CHECK(isGrayscaleImage(bwRecoverOut, 0));
+        CHECK(static_cast<int>(bwRecoverOut.constScanLine(0)[0]) < defBrightBase);
+
+        EditParams bwRamp;
+        bwRamp.bw = true;
+        bwRamp.bwGrain = 0;
+        bwRamp.shadows = 50;
+        bwRamp.highlights = -50;
+        const QImage rampOut = IP::applyColor(makeGrayRamp(256, 4), bwRamp);
+        bool mono = true;
+        for (int y = 0; y < rampOut.height() && mono; ++y) {
+            const uchar* row = rampOut.constScanLine(y);
+            for (int x = 1; x < rampOut.width(); ++x) {
+                if (row[3 * x] < row[3 * (x - 1)]) {
+                    mono = false;
+                    break;
+                }
+            }
+        }
+        CHECK(mono);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Histogram tests
 // ---------------------------------------------------------------------------
 
@@ -1872,6 +2141,553 @@ static void testJpegExifAndSave()
     }
 }
 
+static void testExportOptions()
+{
+    section("Export As engine (formats / resize / target size / metadata)");
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    const QString fixture = dir.filePath("fixture.jpg");
+    const QString thumb = dir.filePath("thumb.jpg");
+    CHECK(writeJpegRgb(fixture, makeQuadrants(120, 80), 98));
+    CHECK(writeJpegRgb(thumb, makeQuadrants(24, 16), 80));
+    CHECK(addRichMetadata(fixture, thumb, 6)); // raw 120x80 -> oriented 80x120
+
+    {
+        QString err;
+        const QImage full = IO::decodeFull(fixture, &err);
+        CHECK(err.isEmpty());
+        CHECK(full.size() == QSize(80, 120));
+        const MetaSummary m = inspectJpeg(fixture);
+        CHECK(m.orientation == 6);
+        CHECK(m.hasThumbKey);
+    }
+
+    // Format helper contract.
+    {
+        CHECK(IO::formatDisplayName("jpg") == "JPEG");
+        CHECK(IO::formatDisplayName("jpeg") == "JPEG");
+        CHECK(IO::formatDisplayName("JPEG") == "JPEG");
+        CHECK(IO::formatDisplayName("png") == "PNG");
+        CHECK(IO::formatDisplayName("webp") == "WebP");
+        CHECK(IO::formatDisplayName("tif") == "TIFF");
+        CHECK(IO::formatDisplayName("tiff") == "TIFF");
+        CHECK(IO::defaultExtensionForFormat("jpg") == "jpg");
+        CHECK(IO::defaultExtensionForFormat("jpeg") == "jpg");
+        CHECK(IO::defaultExtensionForFormat("JPEG") == "jpg");
+        CHECK(IO::defaultExtensionForFormat(".png") == "png");
+        CHECK(IO::defaultExtensionForFormat("webp") == "webp");
+        CHECK(IO::defaultExtensionForFormat("tif") == "tif");
+        CHECK(IO::defaultExtensionForFormat("tiff") == "tif");
+        CHECK(IO::defaultExtensionForFormat("") == "jpg");
+        CHECK(IO::defaultExtensionForFormat("bmp") == "jpg");
+
+        const QStringList fmts = IO::writableExportFormats();
+        CHECK(fmts.contains("jpg"));
+        CHECK(fmts.contains("png"));
+        CHECK(fmts.count("jpg") == 1 && fmts.count("png") == 1);
+        CHECK(!fmts.contains("jpeg") && !fmts.contains("tiff"));
+        const QList<QByteArray> qtFormats = QImageWriter::supportedImageFormats();
+        const bool expectWebp = qtFormats.contains("webp");
+        const bool expectTif = qtFormats.contains("tif") || qtFormats.contains("tiff");
+        CHECK(fmts.contains("webp") == expectWebp);
+        CHECK(fmts.contains("tif") == expectTif);
+        CHECK(fmts.count("webp") <= 1 && fmts.count("tif") <= 1);
+        CHECK(IO::isWritableExportFormat("jpg"));
+        CHECK(IO::isWritableExportFormat("jpeg"));
+        CHECK(IO::isWritableExportFormat("PNG"));
+        CHECK(IO::isWritableExportFormat("png"));
+        CHECK(!IO::isWritableExportFormat("bmp"));
+        CHECK(!IO::isWritableExportFormat("garbage"));
+        CHECK(!IO::isWritableExportFormat(""));
+        std::printf("   writable formats: %s\n", fmts.join(", ").toUtf8().constData());
+    }
+
+    EditParams edit;
+    edit.brightness = 12;
+    edit.contrast = 8;
+    edit.highlights = -25;
+    edit.shadows = 35;
+    edit.temp = 14;
+    edit.tint = -8;
+
+    QImage expectedFull;
+    {
+        const QImage base = IO::decodeFull(fixture);
+        CHECK(!base.isNull());
+        const QImage geom = IP::applyGeometry(base, edit, true);
+        const double grainScale = std::max(0.5, static_cast<double>(std::max(geom.width(), geom.height()))
+                                                    / static_cast<double>(IO::kProxyMaxDim));
+        expectedFull = IP::applyColor(geom, edit, grainScale);
+        CHECK(expectedFull.format() == QImage::Format_RGB888);
+        CHECK(expectedFull.size() == QSize(80, 120));
+    }
+
+    // PNG export: lossless, valid, metadata preserved, orientation reset.
+    {
+        ExportOptions opt;
+        opt.format = "png";
+        opt.compression = 6;
+        const QString out = dir.filePath("export.png");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, edit, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.error.isEmpty());
+        CHECK(sr.outputPath == out);
+        CHECK(sr.format == "png");
+        CHECK(sr.qualityUsed == 0);
+        CHECK(sr.compressionUsed == 6);
+        CHECK(sr.width == 80 && sr.height == 120);
+        CHECK(sr.bytes > 0);
+        CHECK(QFileInfo(out).size() == sr.bytes);
+        CHECK(QFileInfo::exists(out));
+
+        const QImage rd = IO::decodeFull(out);
+        CHECK(!rd.isNull());
+        CHECK(rd.size() == QSize(80, 120));
+        CHECK(rd.format() == QImage::Format_RGB888);
+        CHECK(sameRgbBytes(rd, expectedFull));
+
+        const MetaSummary m = inspectJpeg(out);
+        CHECK(m.ok);
+        CHECK(m.orientation == 1);
+        CHECK(m.pxW == 80 && m.pxH == 120);
+        CHECK(m.imgW == 80 && m.imgH == 120);
+        CHECK(!m.hasThumbKey);
+        CHECK(m.title.contains("Test Title"));
+        CHECK(m.caption == "Test Caption");
+        CHECK(IO::readOrientation(out) == 1);
+        int ori = 9;
+        const ExifInfo info = IO::readExif(out, &ori);
+        CHECK(ori == 1);
+        CHECK(info.camera == "TestCam X100");
+        CHECK(info.exposure == "1/250 s");
+        CHECK(info.aperture == "f/2.8");
+        CHECK(info.iso == "ISO 400");
+        CHECK(info.focal == "35 mm");
+        CHECK(info.lens == "TestLens 50mm");
+        CHECK(info.dateTime == "2024:05:12 14:30:45");
+    }
+
+    // PNG compression level is honoured (0 = fastest/largest, 9 = smallest),
+    // -1 defaults to 6 and targetSizeKb is ignored for lossless output.
+    {
+        ExportOptions o0;
+        o0.format = "png";
+        o0.compression = 0;
+        ExportOptions o9;
+        o9.format = "png";
+        o9.compression = 9;
+        ExportOptions od;
+        od.format = "png";
+        od.compression = -1;
+        od.targetSizeKb = 1;
+        const QString p0 = dir.filePath("c0.png");
+        const QString p9 = dir.filePath("c9.png");
+        const QString pd = dir.filePath("cd.png");
+        const SaveResult r0 = IO::exportEditedWithOptions(fixture, edit, o0, p0);
+        const SaveResult r9 = IO::exportEditedWithOptions(fixture, edit, o9, p9);
+        const SaveResult rd = IO::exportEditedWithOptions(fixture, edit, od, pd);
+        CHECK(r0.ok && r9.ok && rd.ok);
+        CHECK(r0.compressionUsed == 0);
+        CHECK(r9.compressionUsed == 9);
+        CHECK(rd.compressionUsed == 6);
+        CHECK(rd.qualityUsed == 0);
+        CHECK(r9.bytes > 0 && r0.bytes > 0);
+        CHECK(r9.bytes < r0.bytes);
+        CHECK(sameRgbBytes(IO::decodeFull(p0), expectedFull));
+        CHECK(sameRgbBytes(IO::decodeFull(p9), expectedFull));
+        CHECK(rd.bytes > 1024);
+    }
+
+    // maxLongEdge resize (80x120 -> 40x60), smooth scaling + grainScale floor;
+    // never upscales when the limit exceeds the full output long edge.
+    {
+        ExportOptions opt;
+        opt.format = "png";
+        opt.compression = 6;
+        opt.maxLongEdge = 60;
+        const QString out = dir.filePath("resize60.png");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, edit, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.width == 40 && sr.height == 60);
+        CHECK(sr.format == "png");
+        const QImage rd = IO::decodeFull(out);
+        CHECK(rd.size() == QSize(40, 60));
+        const Avg a = averageRgb(rd);
+        CHECK(a.r + a.g + a.b > 30.0);
+
+        const QImage base = IO::decodeFull(fixture);
+        const QImage geom = IP::applyGeometry(base, edit, true);
+        const QImage scaled = geom.scaled(40, 60, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const QImage expected = IP::applyColor(scaled, edit, 0.5);
+        CHECK(sameRgbBytes(rd, expected));
+
+        ExportOptions bigOpt = opt;
+        bigOpt.maxLongEdge = 500;
+        const QString big = dir.filePath("resize500.png");
+        const SaveResult srb = IO::exportEditedWithOptions(fixture, edit, bigOpt, big);
+        CHECK(srb.ok);
+        CHECK(srb.width == 80 && srb.height == 120);
+        CHECK(IO::decodeFull(big).size() == QSize(80, 120));
+    }
+
+    // Moriyama BW export resized: grayscale, grainScale matches pipeline.
+    {
+        EditParams bw = edit;
+        bw.bw = true;
+        bw.bwGrain = 20;
+        bw.bwGrainSize = 35;
+        ExportOptions opt;
+        opt.format = "png";
+        opt.compression = 6;
+        opt.maxLongEdge = 60;
+        const QString out = dir.filePath("bw60.png");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, bw, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.width == 40 && sr.height == 60);
+        const QImage rd = IO::decodeFull(out);
+        CHECK(isGrayscaleImage(rd, 0));
+        const Avg a = averageRgb(rd);
+        CHECK(a.r > 5.0 && a.r < 250.0);
+        const QImage base = IO::decodeFull(fixture);
+        const QImage geom = IP::applyGeometry(base, bw, true);
+        const QImage scaled = geom.scaled(40, 60, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const QImage expected = IP::applyColor(scaled, bw, 0.5);
+        CHECK(sameRgbBytes(rd, expected));
+        CHECK(IO::readExif(out).camera == "TestCam X100");
+        CHECK(inspectJpeg(out).orientation == 1);
+    }
+
+    // WebP export (conditional on Qt writer plugin).
+    if (!IO::isWritableExportFormat("webp")) {
+        std::printf("   (webp writer unavailable; skipped)\n");
+    } else {
+        ExportOptions opt;
+        opt.format = "webp";
+        opt.quality = 85;
+        const QString out = dir.filePath("export.webp");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, edit, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.error.isEmpty());
+        CHECK(sr.format == "webp");
+        CHECK(sr.qualityUsed == 85);
+        CHECK(sr.compressionUsed == -1);
+        CHECK(sr.width == 80 && sr.height == 120);
+        CHECK(sr.bytes == QFileInfo(out).size() && sr.bytes > 0);
+        const QImage rd = IO::decodeFull(out);
+        CHECK(rd.size() == QSize(80, 120));
+        const Avg got = averageRgb(rd);
+        const Avg want = averageRgb(expectedFull);
+        CHECK(std::abs(got.r - want.r) < 12.0);
+        CHECK(std::abs(got.g - want.g) < 12.0);
+        CHECK(std::abs(got.b - want.b) < 14.0);
+        const MetaSummary m = inspectJpeg(out);
+        CHECK(m.ok);
+        CHECK(m.orientation == 1);
+        CHECK(m.pxW == 80 && m.pxH == 120);
+        CHECK(m.imgW == 80 && m.imgH == 120);
+        CHECK(!m.hasThumbKey);
+        CHECK(m.title.contains("Test Title"));
+        // IPTC is not part of the WebP container; Exiv2 keeps EXIF/XMP.
+        CHECK(IO::readOrientation(out) == 1);
+        int ori = 9;
+        const ExifInfo info = IO::readExif(out, &ori);
+        CHECK(ori == 1);
+        CHECK(info.camera == "TestCam X100");
+        CHECK(info.lens == "TestLens 50mm");
+    }
+
+    // TIFF export (conditional on Qt writer plugin).
+    if (!IO::isWritableExportFormat("tif")) {
+        std::printf("   (tiff writer unavailable; skipped)\n");
+    } else {
+        ExportOptions opt;
+        opt.format = "tif";
+        opt.compression = 5; // ignored: default TIFF writer is lossless
+        opt.targetSizeKb = 1; // ignored for lossless formats
+        const QString out = dir.filePath("export.tif");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, edit, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.error.isEmpty());
+        CHECK(sr.format == "tif");
+        CHECK(sr.qualityUsed == 0);
+        CHECK(sr.compressionUsed == -1);
+        CHECK(sr.width == 80 && sr.height == 120);
+        CHECK(sr.bytes == QFileInfo(out).size() && sr.bytes > 0);
+        const QImage rd = IO::decodeFull(out);
+        CHECK(rd.size() == QSize(80, 120));
+        CHECK(sameRgbBytes(rd, expectedFull));
+        const MetaSummary m = inspectJpeg(out);
+        CHECK(m.ok);
+        CHECK(m.orientation == 1);
+        CHECK(m.pxW == 80 && m.pxH == 120);
+        CHECK(m.imgW == 80 && m.imgH == 120);
+        CHECK(!m.hasThumbKey);
+        CHECK(m.title.contains("Test Title"));
+        CHECK(m.caption == "Test Caption");
+        CHECK(IO::readOrientation(out) == 1);
+        const ExifInfo info = IO::readExif(out);
+        CHECK(info.camera == "TestCam X100");
+    }
+
+    // Format alias + quality clamping through options.
+    {
+        ExportOptions opt;
+        opt.format = "JPEG";
+        opt.quality = 150;
+        const QString out = dir.filePath("alias.jpg");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, edit, opt, out);
+        CHECK(sr.ok);
+        CHECK(sr.format == "jpg");
+        CHECK(sr.qualityUsed == 100);
+        CHECK(sr.compressionUsed == -1);
+        CHECK(IO::decodeFull(out).size() == QSize(80, 120));
+    }
+
+    // exportEdited wrapper is byte-identical to exportEditedWithOptions jpg.
+    {
+        const QString oldOut = dir.filePath("wrapper_old.jpg");
+        const QString newOut = dir.filePath("wrapper_new.jpg");
+        const SaveResult oldSr = IO::exportEdited(fixture, edit, 87, oldOut);
+        ExportOptions opt;
+        opt.format = "jpg";
+        opt.quality = 87;
+        const SaveResult newSr = IO::exportEditedWithOptions(fixture, edit, opt, newOut);
+        CHECK(oldSr.ok && newSr.ok);
+        CHECK(oldSr.width == 80 && oldSr.height == 120);
+        CHECK(newSr.format == "jpg");
+        CHECK(newSr.qualityUsed == 87);
+        CHECK(newSr.compressionUsed == -1);
+        QFile f1(oldOut);
+        QFile f2(newOut);
+        CHECK(f1.open(QIODevice::ReadOnly) && f2.open(QIODevice::ReadOnly));
+        CHECK(f1.readAll() == f2.readAll());
+        const MetaSummary jm = inspectJpeg(newOut);
+        CHECK(jm.ok && jm.orientation == 1);
+        CHECK(jm.pxW == 80 && jm.pxH == 120);
+        CHECK(jm.imgW == 80 && jm.imgH == 120);
+        CHECK(!jm.hasThumbKey);
+        CHECK(jm.title.contains("Test Title") && jm.caption == "Test Caption");
+        CHECK(IO::readExif(newOut).camera == "TestCam X100");
+
+        const QString clampedOut = dir.filePath("wrapper_clamped.jpg");
+        const SaveResult c = IO::exportEdited(fixture, edit, 200, clampedOut);
+        CHECK(c.ok);
+        CHECK(IO::decodeFull(clampedOut).size() == QSize(80, 120));
+    }
+
+    // Target file size (JPEG always, WebP when available).
+    {
+        const QString bigSrc = dir.filePath("big.jpg");
+        CHECK(writeJpegRgb(bigSrc, makeNoiseGradient(360, 270), 98));
+        CHECK(addRichMetadata(bigSrc, thumb, 1));
+        EditParams p;
+        p.brightness = 5;
+        p.shadows = 15;
+        p.highlights = -10;
+
+        auto exportWith = [&](const QString& format, int quality, int target, const QString& name) {
+            ExportOptions o;
+            o.format = format;
+            o.quality = quality;
+            o.targetSizeKb = target;
+            return IO::exportEditedWithOptions(bigSrc, p, o, dir.filePath(name));
+        };
+
+        const SaveResult j92 = exportWith("jpg", 92, 0, "big_q92.jpg");
+        const SaveResult j30 = exportWith("jpg", 30, 0, "big_q30.jpg");
+        CHECK(j92.ok && j30.ok);
+        CHECK(j92.qualityUsed == 92);
+        CHECK(j30.qualityUsed == 30);
+        CHECK(j92.bytes > j30.bytes + 4096);
+        if (j92.bytes > j30.bytes + 4096) {
+            const qint64 mid = (j92.bytes + j30.bytes) / 2;
+            int targetKb = static_cast<int>(mid / 1024);
+            while (targetKb > 1 && qint64(targetKb) * 1024 >= j92.bytes)
+                --targetKb;
+            while (qint64(targetKb + 1) * 1024 <= j30.bytes)
+                ++targetKb;
+            const qint64 targetBytes = static_cast<qint64>(targetKb) * 1024;
+            CHECK(targetBytes >= j30.bytes);
+            CHECK(targetBytes < j92.bytes);
+
+            const SaveResult fit = exportWith("jpg", 92, targetKb, "big_fit.jpg");
+            CHECK(fit.ok);
+            CHECK(fit.error.isEmpty());
+            CHECK(fit.format == "jpg");
+            CHECK(fit.qualityUsed >= 10 && fit.qualityUsed < 92);
+            CHECK(fit.width == 360 && fit.height == 270);
+            CHECK(fit.bytes <= targetBytes);
+            CHECK(fit.bytes == QFileInfo(fit.outputPath).size());
+            CHECK(IO::decodeFull(fit.outputPath).size() == QSize(360, 270));
+            const MetaSummary fm = inspectJpeg(fit.outputPath);
+            CHECK(fm.ok);
+            CHECK(fm.orientation == 1);
+            CHECK(fm.pxW == 360 && fm.pxH == 270);
+            CHECK(fm.imgW == 360 && fm.imgH == 270);
+            CHECK(!fm.hasThumbKey);
+            CHECK(fm.title.contains("Test Title"));
+            CHECK(fm.caption == "Test Caption");
+            CHECK(IO::readExif(fit.outputPath).camera == "TestCam X100");
+            std::printf("   JPEG target %d KB: q92=%lld B q30=%lld B -> q%d=%lld B\n",
+                        targetKb, static_cast<long long>(j92.bytes), static_cast<long long>(j30.bytes),
+                        fit.qualityUsed, static_cast<long long>(fit.bytes));
+
+            // Impossible target: still succeeds at q=10, reporting q=10.
+            const SaveResult tiny = exportWith("jpg", 92, 1, "big_tiny.jpg");
+            CHECK(tiny.ok);
+            CHECK(tiny.qualityUsed == 10);
+            CHECK(tiny.bytes > 0);
+            CHECK(IO::decodeFull(tiny.outputPath).size() == QSize(360, 270));
+        }
+
+        // Target larger than the chosen quality keeps the chosen quality.
+        {
+            const SaveResult huge = exportWith("jpg", 80, 50000, "big_huge.jpg");
+            CHECK(huge.ok);
+            CHECK(huge.qualityUsed == 80);
+        }
+
+        if (IO::isWritableExportFormat("webp")) {
+            const SaveResult w92 = exportWith("webp", 92, 0, "big_q92.webp");
+            const SaveResult w30 = exportWith("webp", 30, 0, "big_q30.webp");
+            CHECK(w92.ok && w30.ok);
+            CHECK(w92.qualityUsed == 92 && w30.qualityUsed == 30);
+            CHECK(w92.bytes > w30.bytes);
+            if (w92.bytes > w30.bytes + 2048) {
+                const qint64 mid = (w92.bytes + w30.bytes) / 2;
+                int targetKb = static_cast<int>(mid / 1024);
+                while (targetKb > 1 && qint64(targetKb) * 1024 >= w92.bytes)
+                    --targetKb;
+                while (qint64(targetKb + 1) * 1024 <= w30.bytes)
+                    ++targetKb;
+                const qint64 targetBytes = static_cast<qint64>(targetKb) * 1024;
+                const SaveResult fit = exportWith("webp", 92, targetKb, "big_fit.webp");
+                CHECK(fit.ok);
+                CHECK(fit.format == "webp");
+                CHECK(fit.qualityUsed >= 10 && fit.qualityUsed < 92);
+                CHECK(fit.bytes <= targetBytes);
+                CHECK(fit.bytes == QFileInfo(fit.outputPath).size());
+                CHECK(IO::decodeFull(fit.outputPath).size() == QSize(360, 270));
+                CHECK(inspectJpeg(fit.outputPath).orientation == 1);
+                std::printf("   WebP target %d KB: q92=%lld B q30=%lld B -> q%d=%lld B\n",
+                            targetKb, static_cast<long long>(w92.bytes), static_cast<long long>(w30.bytes),
+                            fit.qualityUsed, static_cast<long long>(fit.bytes));
+            }
+        }
+    }
+
+    // In-place overwrite of a non-JPEG file: metadata read before replacement.
+    {
+        ExportOptions opt;
+        opt.format = "png";
+        opt.compression = 6;
+        const QString out = dir.filePath("export.png");
+        const QString inplace = dir.filePath("inplace.png");
+        CHECK(QFile::copy(out, inplace));
+        EditParams crop;
+        crop.crop = QRectF(0.0, 0.0, 0.5, 0.5); // 40x60
+        crop.highlights = 20;
+        const SaveResult sr = IO::exportEditedWithOptions(inplace, crop, opt, inplace);
+        CHECK(sr.ok);
+        CHECK(sr.width == 40 && sr.height == 60);
+        CHECK(IO::decodeFull(inplace).size() == QSize(40, 60));
+        const MetaSummary m = inspectJpeg(inplace);
+        CHECK(m.ok);
+        CHECK(m.orientation == 1);
+        CHECK(m.pxW == 40 && m.pxH == 60);
+        CHECK(m.imgW == 40 && m.imgH == 60);
+        CHECK(!m.hasThumbKey);
+        CHECK(m.title.contains("Test Title"));
+        CHECK(m.caption == "Test Caption");
+        CHECK(IO::readExif(inplace).camera == "TestCam X100");
+    }
+
+    // Overwrite an existing file and preserve its permissions.
+    {
+        const QString existing = dir.filePath("existing.png");
+        {
+            QFile f(existing);
+            CHECK(f.open(QIODevice::WriteOnly));
+            f.write("old content");
+        }
+        CHECK(QFile::setPermissions(existing, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        ExportOptions opt;
+        opt.format = "png";
+        opt.compression = 6;
+        EditParams p;
+        p.crop = QRectF(0.0, 0.0, 0.5, 0.5);
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, p, opt, existing);
+        CHECK(sr.ok);
+        CHECK(sr.width == 40 && sr.height == 60);
+        CHECK(IO::decodeFull(existing).size() == QSize(40, 60));
+        const QFileDevice::Permissions perms = QFileInfo(existing).permissions();
+        CHECK(perms.testFlag(QFileDevice::ReadOwner));
+        CHECK(perms.testFlag(QFileDevice::WriteOwner));
+        CHECK(!perms.testFlag(QFileDevice::ReadGroup));
+        CHECK(!perms.testFlag(QFileDevice::ReadOther));
+    }
+
+    // Concurrent independent option exports (thread safety).
+    {
+        std::atomic<int> okCount{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 3; ++t) {
+            threads.emplace_back([&, t]() {
+                ExportOptions opt;
+                opt.format = (t % 2 == 0) ? QStringLiteral("png") : QStringLiteral("jpg");
+                opt.quality = 85;
+                opt.compression = 6;
+                const QString out = dir.filePath(QStringLiteral("thread_export_%1.%2").arg(t).arg(opt.format));
+                EditParams p;
+                p.brightness = 10 + t * 5;
+                p.shadows = 20;
+                p.highlights = -15;
+                const SaveResult sr = IO::exportEditedWithOptions(fixture, p, opt, out);
+                if (!sr.ok || sr.width != 80 || sr.height != 120)
+                    return;
+                if (IO::readExif(out).camera != "TestCam X100" || IO::readOrientation(out) != 1)
+                    return;
+                if (IO::decodeFull(out).size() != QSize(80, 120))
+                    return;
+                ++okCount;
+            });
+        }
+        for (auto& th : threads)
+            th.join();
+        CHECK(okCount.load() == 3);
+    }
+
+    // Error paths and cleanup: no partial outputs or temp leftovers.
+    {
+        const QString never = dir.filePath("never.png");
+        ExportOptions badFmt;
+        badFmt.format = "bmp";
+        SaveResult sr = IO::exportEditedWithOptions(fixture, edit, badFmt, never);
+        CHECK(!sr.ok && !sr.error.isEmpty());
+        CHECK(!QFileInfo::exists(never));
+
+        ExportOptions good;
+        good.format = "png";
+        sr = IO::exportEditedWithOptions(fixture, edit, good, dir.filePath("no_such_dir/out.png"));
+        CHECK(!sr.ok && !sr.error.isEmpty());
+        CHECK(!QFileInfo::exists(dir.filePath("no_such_dir/out.png")));
+        sr = IO::exportEditedWithOptions(fixture, edit, good, dir.path());
+        CHECK(!sr.ok && !sr.error.isEmpty());
+        sr = IO::exportEditedWithOptions(dir.filePath("missing_source.jpg"), edit, good,
+                                         dir.filePath("never_source.png"));
+        CHECK(!sr.ok && !sr.error.isEmpty());
+        CHECK(!QFileInfo::exists(dir.filePath("never_source.png")));
+
+        const QDir d(dir.path());
+        const QStringList leftovers = d.entryList(
+            QStringList() << QStringLiteral(".cf-export-*") << QStringLiteral(".cf-probe-*"),
+            QDir::Files | QDir::Hidden);
+        CHECK(leftovers.isEmpty());
+        if (!leftovers.isEmpty())
+            std::printf("   leftovers: %s\n", leftovers.join(", ").toUtf8().constData());
+    }
+}
+
 static char classifyColor(const QColor& c)
 {
     const bool r = c.red() > 150;
@@ -2282,6 +3098,32 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(colMs < 250.0);
 
+    // Colour path with highlights/shadows active (still single LUT pass).
+    EditParams colTone = col;
+    colTone.highlights = -35;
+    colTone.shadows = 45;
+    warm = IP::applyColor(perf, colTone, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, colTone, 1.0);
+    const double colToneMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor colour + highlights/shadows 1920x1280: %.2f ms/frame\n", colToneMs);
+    CHECK(last.size() == perf.size());
+    CHECK(colToneMs < 250.0);
+
+    // Moriyama with highlights/shadows active (baked into 4096-entry LUT).
+    EditParams bwTone = bw;
+    bwTone.highlights = -30;
+    bwTone.shadows = 35;
+    warm = IP::applyColor(perf, bwTone, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, bwTone, 1.0);
+    const double bwToneMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor Moriyama + highlights/shadows 1920x1280: %.2f ms/frame\n", bwToneMs);
+    CHECK(last.size() == perf.size());
+    CHECK(bwToneMs < 250.0);
+
     // Histogram timing (sample step 2).
     timer.restart();
     HistogramData hist;
@@ -2320,10 +3162,12 @@ int main(int argc, char** argv)
     testAutoWhiteBalance();
     testAutoLevels();
     testMoriyama();
+    testToneRegions();
     testHistogram();
     testFrameCache();
     testIoHelpers();
     testJpegExifAndSave();
+    testExportOptions();
     testExifOrientations();
     testNonJpegAndCorrupt();
     testPerformance();
