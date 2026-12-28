@@ -115,6 +115,7 @@ QPushButton* makeTableToggle(const QString& text, const QString& tip, QWidget* p
     b->setCheckable(true);
     b->setAutoExclusive(false);
     b->setFixedHeight(26);
+    b->setFocusPolicy(Qt::NoFocus);
     b->setCursor(Qt::PointingHandCursor);
     b->setToolTip(tip);
     return b;
@@ -451,7 +452,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.3"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.4"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -463,12 +464,14 @@ QWidget* MainWindow::buildHeaderBar()
     m_tableTabBtn->setObjectName(QStringLiteral("tabButton"));
     m_tableTabBtn->setCheckable(true);
     m_tableTabBtn->setFixedHeight(46);
+    m_tableTabBtn->setFocusPolicy(Qt::NoFocus);
     m_tableTabBtn->setCursor(Qt::PointingHandCursor);
     m_tableTabBtn->setToolTip(QStringLiteral("Contact sheet table — cull and pick frames (G)"));
     m_developTabBtn = new QPushButton(QStringLiteral("DEVELOP"), m_headerBar);
     m_developTabBtn->setObjectName(QStringLiteral("tabButton"));
     m_developTabBtn->setCheckable(true);
     m_developTabBtn->setFixedHeight(46);
+    m_developTabBtn->setFocusPolicy(Qt::NoFocus);
     m_developTabBtn->setCursor(Qt::PointingHandCursor);
     m_developTabBtn->setToolTip(QStringLiteral("Develop the selected photo (D / Enter from TABLE)"));
     l->addWidget(m_tableTabBtn, 0);
@@ -618,6 +621,7 @@ QWidget* MainWindow::buildHeaderTable()
         b->setObjectName(QStringLiteral("densityButton"));
         b->setCheckable(true);
         b->setFixedSize(28, 26);
+        b->setFocusPolicy(Qt::NoFocus);
         b->setCursor(Qt::PointingHandCursor);
         b->setToolTip(QStringLiteral("%1 frames per film strip (Ctrl+wheel)").arg(cols));
         m_densityGroup->addButton(b, cols);
@@ -760,13 +764,15 @@ QWidget* MainWindow::buildTableSidePanel()
     m_clearPicksBtn = new QPushButton(QStringLiteral("Clear Picks"), info);
     m_clearPicksBtn->setObjectName(QStringLiteral("tableSmallButton"));
     m_clearPicksBtn->setFixedHeight(27);
+    m_clearPicksBtn->setFocusPolicy(Qt::NoFocus);
     m_clearPicksBtn->setCursor(Qt::PointingHandCursor);
     m_clearPicksBtn->setToolTip(QStringLiteral("Clear all picks in the current folder"));
     connect(m_clearPicksBtn, &QPushButton::clicked, this, &MainWindow::clearCurrentFolderPicks);
     il->addWidget(m_clearPicksBtn, 0, Qt::AlignLeft);
 
-    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · P: Mark"), info);
+    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · Hold Space: Preview\n· P: Mark"), info);
     hint->setObjectName(QStringLiteral("tableHint"));
+    hint->setWordWrap(true);
     il->addWidget(hint);
 
     auto* toast = new ElidedLabel(Qt::ElideRight, info);
@@ -1196,6 +1202,8 @@ void MainWindow::connectTableSignals()
 
 void MainWindow::setMode(AppMode mode)
 {
+    if (m_contactSheet)
+        m_contactSheet->stopPreview();
     if (mode == m_mode) {
         if (mode == AppMode::Table && m_contactSheet)
             m_contactSheet->setFocus(Qt::OtherFocusReason);
@@ -1420,6 +1428,8 @@ void MainWindow::togglePickAtTableRow(int row)
 
 void MainWindow::clearCurrentFolderPicks()
 {
+    if (m_contactSheet)
+        m_contactSheet->stopPreview();
     const int picks = m_picksStore.countInPaths(m_files);
     if (picks <= 0)
         return;
@@ -1690,6 +1700,8 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
         showToast(QStringLiteral("Folder not found: %1").arg(folder), 4500);
         return;
     }
+    if (m_contactSheet)
+        m_contactSheet->stopPreview();
     const QString absFolder = QDir(fi.absoluteFilePath()).absolutePath();
 
     // Keep unsaved edits of the outgoing photo and its filmstrip preview.
@@ -3933,6 +3945,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             updateWindowButtons();
         }
     }
+    if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ApplicationDeactivate
+        || event->type() == QEvent::WindowStateChange) {
+        if (m_contactSheet)
+            m_contactSheet->stopPreview();
+    }
 
     const QEvent::Type type = event->type();
     if (type == QEvent::MouseButtonPress || type == QEvent::MouseMove || type == QEvent::MouseButtonRelease
@@ -3959,6 +3976,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     const bool autoRepeat = ke->isAutoRepeat();
 
     if (type == QEvent::KeyRelease) {
+        if (m_mode == AppMode::Table && key == Qt::Key_Space) {
+            if (!autoRepeat && m_contactSheet)
+                m_contactSheet->stopPreview();
+            return true;
+        }
         if (m_mode == AppMode::Develop && key == Qt::Key_Space) {
             if (!autoRepeat && m_compareHeld) {
                 setCompareHeld(false);
@@ -4024,6 +4046,44 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         return QMainWindow::eventFilter(watched, event);
 
     if (m_mode == AppMode::Table) {
+        if (key == Qt::Key_Space) {
+            if (autoRepeat)
+                return true;
+            if (m_contactSheet && !m_contactSheet->isPreviewActive())
+                m_contactSheet->startPreview();
+            return true;
+        }
+        if (m_contactSheet && m_contactSheet->isPreviewActive()) {
+            if (key == Qt::Key_Escape) {
+                m_contactSheet->stopPreview();
+                return true;
+            }
+            if (key == Qt::Key_Left || key == Qt::Key_Up) {
+                m_contactSheet->navigatePreview(-1);
+                return true;
+            }
+            if (key == Qt::Key_Right || key == Qt::Key_Down) {
+                m_contactSheet->navigatePreview(+1);
+                return true;
+            }
+            if (key == Qt::Key_P && !shift) {
+                if (autoRepeat)
+                    return true;
+                if (m_contactSheet->currentRow() >= 0)
+                    togglePickAtTableRow(m_contactSheet->currentRow());
+                return true;
+            }
+            if ((key == Qt::Key_D && !shift) || key == Qt::Key_Return || key == Qt::Key_Enter) {
+                if (autoRepeat)
+                    return true;
+                const int row = m_contactSheet->currentRow();
+                m_contactSheet->stopPreview();
+                if (row >= 0)
+                    openInDevelop(row);
+                return true;
+            }
+            return true;
+        }
         if (key == Qt::Key_P && !shift) {
             if (m_contactSheet->currentRow() >= 0)
                 togglePickAtTableRow(m_contactSheet->currentRow());

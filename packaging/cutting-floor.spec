@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.3.0
+Version:        1.4.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
@@ -46,7 +46,10 @@ Copy/Paste Settings, batch Save Copy for multi-selected photos, Remove Photo
 and Delete Photo + Source File (to Trash). Cutting Floor 1.3 adds a two-tab
 workflow: TABLE is a virtualised 35 mm contact sheet with film perforations,
 frame numbers, rebate text, red wax-pencil picks and JSON-persisted picks;
-DEVELOP is the full editor.
+DEVELOP is the full editor. Cutting Floor 1.4 adds a hold-Space Quick Look
+preview on TABLE with background screen-sized decoding, neighbour prefetch,
+keyboard navigation and pick/develop actions while held, plus crisper,
+higher-contrast film strip typography and spacing clear of the perforations.
 
 %prep
 %autosetup
@@ -72,6 +75,19 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.4.0-1
+- Add hold-Space Quick Look preview overlay on TABLE: instant cached-thumbnail
+  first frame, background DCT-scaled 1920 px fade-in with neighbour prefetch,
+  BW Sheet support, auto-repeat guard, focus/deactivate/Esc cancellation
+- Navigate Left/Right/Up/Down, toggle Pick with P and open Develop with
+  Enter/D while holding Space; show frame info, EXIF, wax ring and PICK badge
+- Improve TABLE film strip readability: 10-12 px medium/demi-bold monospace
+  labels, brighter frame numbers, filenames, camera/ISO rebate and status bar,
+  taller film bands clear of sprocket perforations, compact 8-row rebate
+- Raise contrast of TABLE side panel counts/hint and update hotkey hint with
+  Hold Space: Preview; toolbar buttons no longer steal Space focus
+- Bump version to 1.4.0, update README/spec/screenshots
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.3.0-1
 - Add two-tab architecture: TABLE (contact sheet) and DEVELOP (editor)
 - Add virtualised 35 mm film contact sheet widget: continuous strips with

@@ -14,6 +14,8 @@
 #include <memory>
 
 class QEvent;
+class QFocusEvent;
+class QHideEvent;
 class QKeyEvent;
 class QObject;
 struct ContactSheetImpl;
@@ -65,6 +67,13 @@ public:
     void setEditedPaths(const QSet<QString>& editedPaths);
     void updateItemEdited(const QString& path, bool edited);
 
+    // Hold-to-preview (Space) overlay over the contact sheet. Shows the cached
+    // thumbnail immediately and fades in a screen-sized background decode.
+    void startPreview();
+    void stopPreview();
+    bool isPreviewActive() const;
+    void navigatePreview(int delta); // previous/next visible frame (All/Picks aware)
+
     // Global coordinates near the centre of a cell (if the row is currently
     // hidden by the filter, returns the viewport centre mapped to global).
     QPoint cellCenterGlobal(int row) const;
@@ -79,6 +88,9 @@ signals:
 private:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 
     std::unique_ptr<ContactSheetImpl> d;
 };
