@@ -1,0 +1,71 @@
+cmake_minimum_required(VERSION 3.21)
+project(cutting-floor VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_INCLUDE_CURRENT_DIR ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Concurrent Svg)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(EXIV2 REQUIRED IMPORTED_TARGET exiv2)
+pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
+
+add_library(cf_engine STATIC
+    src/engine/framecache.cpp
+    src/engine/imageio.cpp
+    src/engine/imagepipeline.cpp
+)
+target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG)
+target_compile_options(cf_engine PRIVATE -Wall -Wextra -Wpedantic)
+
+qt_add_executable(cutting-floor
+    src/main.cpp
+    src/mainwindow.cpp
+    src/mainwindow.h
+    src/engine/editparams.h
+    src/engine/histogramdata.h
+    src/engine/imageio.h
+    src/engine/imagepipeline.h
+    src/engine/framecache.h
+    src/ui/imagecanvas.cpp
+    src/ui/imagecanvas.h
+    src/ui/histogramwidget.cpp
+    src/ui/histogramwidget.h
+    src/ui/paramslider.cpp
+    src/ui/paramslider.h
+    src/ui/filmstrip.cpp
+    src/ui/filmstrip.h
+    src/resources/resources.qrc
+)
+target_include_directories(cutting-floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(cutting-floor PRIVATE cf_engine Qt6::Widgets Qt6::Concurrent Qt6::Svg)
+target_compile_definitions(cutting-floor PRIVATE CF_VERSION="${PROJECT_VERSION}")
+target_compile_options(cutting-floor PRIVATE -Wall -Wextra -Wpedantic)
+
+include(GNUInstallDirs)
+install(TARGETS cutting-floor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES assets/cutting-floor.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES assets/cutting-floor.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES assets/cutting-floor-48.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps RENAME cutting-floor.png)
+install(FILES assets/cutting-floor-128.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/128x128/apps RENAME cutting-floor.png)
+install(FILES assets/cutting-floor-256.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps RENAME cutting-floor.png)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(cutting-floor-tests tests/test_engine.cpp)
+    target_include_directories(cutting-floor-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+    target_link_libraries(cutting-floor-tests PRIVATE cf_engine Qt6::Core Qt6::Gui)
+    target_compile_options(cutting-floor-tests PRIVATE -Wall -Wextra)
+    add_test(NAME engine COMMAND cutting-floor-tests)
+    set_tests_properties(engine PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

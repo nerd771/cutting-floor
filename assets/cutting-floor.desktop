@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Cutting Floor
+GenericName=Photo Editor
+Comment=Minimal darkroom photo editor for quick corrections and black-and-white film looks
+Exec=cutting-floor %f
+Icon=cutting-floor
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=image/jpeg;image/png;image/webp;image/bmp;
+StartupNotify=true
+StartupWMClass=cutting-floor
+Keywords=photo;editor;darkroom;jpeg;png;webp;bmp;black and white;monochrome;film;grain;

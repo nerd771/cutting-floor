@@ -1,0 +1,15 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+  <qresource prefix="/">
+    <file>style.qss</file>
+    <file>icons/chevron-down.svg</file>
+    <file>icons/chevron-right.svg</file>
+    <file>icons/chevron-up.svg</file>
+    <file>icons/close.svg</file>
+    <file>icons/x.svg</file>
+    <file>icons/folder.svg</file>
+    <file>icons/eyedropper.svg</file>
+    <file>icons/cutting-floor.svg</file>
+    <file alias="icons/cutting-floor-256.png">../../assets/cutting-floor-256.png</file>
+  </qresource>
+</RCC>

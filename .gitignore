@@ -1,0 +1,61 @@
+# Build trees and CMake output
+build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+install_manifest.txt
+*.ninja
+.ninja_*
+
+# Packaged artifacts (attached to GitHub Releases, not committed)
+dist/
+*.rpm
+*.src.rpm
+*.tar.gz
+*.tar.xz
+*.zip
+*.AppImage
+
+# Editor / IDE / user settings
+*.user
+*.user.*
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Test fixtures and temporary photos (never commit test images)
+testdata/
+tests/output/
+tests/tmp/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.bmp
+*.tif
+*.tiff
+!assets/cutting-floor-48.png
+!assets/cutting-floor-128.png
+!assets/cutting-floor-256.png
+!docs/screenshot.png
+!packaging/cutting-floor-128.png
+
+# Credentials, tokens, caches
+.env
+.env.*
+*.token
+*.secret
+*.key
+*.pem
+*.p12
+secrets/
+credentials/
+.cache/
+__pycache__/
+*.pyc

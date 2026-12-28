@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cutting Floor - application icon.
+     Dark rounded tile with a subtle light keyline and a white filmstrip glyph.
+     Designed on a 256px grid to stay legible from 16px to 256px. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- tile -->
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="#0D0D0D" stroke="#E8E8E8" stroke-width="12"/>
+  <!-- filmstrip body -->
+  <rect x="40" y="60" width="176" height="136" rx="16" fill="#FFFFFF"/>
+  <!-- sprocket perforations (top and bottom rows) -->
+  <g fill="#0D0D0D">
+    <rect x="62" y="74" width="30" height="20" rx="5"/>
+    <rect x="113" y="74" width="30" height="20" rx="5"/>
+    <rect x="164" y="74" width="30" height="20" rx="5"/>
+    <rect x="62" y="162" width="30" height="20" rx="5"/>
+    <rect x="113" y="162" width="30" height="20" rx="5"/>
+    <rect x="164" y="162" width="30" height="20" rx="5"/>
+  </g>
+  <!-- centre frame -->
+  <rect x="61" y="108" width="134" height="40" rx="6" fill="none" stroke="#0D0D0D" stroke-width="12"/>
+</svg>

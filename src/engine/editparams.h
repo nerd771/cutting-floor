@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <QRectF>
+#include <QtGlobal>
+#include <cmath>
+
+namespace cf {
+
+// All interactive edit settings for one photo. The original image on disk is
+// never modified by these parameters; they are re-applied to a proxy for
+// editing and to the full-resolution decode when exporting.
+struct EditParams {
+    int brightness = 0;   // -100..100
+    int contrast = 0;     // -100..100
+    int blackPoint = 0;   // 0..100  (0 = no clipping)
+    int whitePoint = 100; // 0..100  (100 = no clipping)
+
+    int temp = 0; // -100..100  cool/blue .. warm/yellow
+    int tint = 0; // -100..100  green .. magenta
+
+    int quarterTurns = 0;     // 0..3, clockwise, applied to EXIF-oriented base
+    double straighten = 0.0;  // -45..45 degrees, positive = clockwise
+    QRectF crop{0.0, 0.0, 1.0, 1.0}; // normalised rectangle in straightened space
+
+    bool bw = false;       // Daido Moriyama black & white mode
+    int bwPunch = 70;      // 0..100 hard S-curve intensity
+    int bwCrush = 55;      // 0..100 crushed blacks / hard whites
+    int bwGrain = 28;      // 0..100 monochrome film grain strength
+    int bwGrainSize = 35;  // 0..100 grain cell size
+    int bwFilter = 0;      // 0 Neutral, 1 Orange, 2 Red
+
+    bool operator==(const EditParams& o) const
+    {
+        return brightness == o.brightness && contrast == o.contrast
+            && blackPoint == o.blackPoint && whitePoint == o.whitePoint
+            && temp == o.temp && tint == o.tint
+            && quarterTurns == o.quarterTurns
+            && qFuzzyCompare(straighten + 1.0, o.straighten + 1.0)
+            && qFuzzyCompare(crop.x() + 1.0, o.crop.x() + 1.0)
+            && qFuzzyCompare(crop.y() + 1.0, o.crop.y() + 1.0)
+            && qFuzzyCompare(crop.width() + 1.0, o.crop.width() + 1.0)
+            && qFuzzyCompare(crop.height() + 1.0, o.crop.height() + 1.0)
+            && bw == o.bw && bwPunch == o.bwPunch && bwCrush == o.bwCrush
+            && bwGrain == o.bwGrain && bwGrainSize == o.bwGrainSize
+            && bwFilter == o.bwFilter;
+    }
+    bool operator!=(const EditParams& o) const { return !(*this == o); }
+};
+
+} // namespace cf

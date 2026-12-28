@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "imagecanvas.h"
+
+#include <QLineF>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QResizeEvent>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+
+namespace {
+inline double clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
+
+QRectF sanitizeCrop(const QRectF& r)
+{
+    QRectF c = r.normalized();
+    c.setX(clamp01(c.x()));
+    c.setY(clamp01(c.y()));
+    c.setWidth(std::clamp(c.width(), 0.01, 1.0 - c.x()));
+    c.setHeight(std::clamp(c.height(), 0.01, 1.0 - c.y()));
+    return c;
+}
+} // namespace
+
+ImageCanvas::ImageCanvas(QWidget* parent)
+    : QWidget(parent)
+{
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setAttribute(Qt::WA_OpaquePaintEvent, true);
+    setMinimumSize(320, 240);
+    setCursor(Qt::ArrowCursor);
+}
+
+void ImageCanvas::setImage(const QImage& image)
+{
+    m_image = image;
+    if (!m_image.isNull()) {
+        if (m_fitMode) {
+            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        } else if (m_center.isNull()) {
+            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        }
+        clampCenter();
+    }
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    notifyZoom();
+    update();
+}
+
+void ImageCanvas::setPlaceholderText(const QString& text)
+{
+    m_placeholder = text;
+    update();
+}
+
+void ImageCanvas::resetView()
+{
+    m_fitMode = true;
+    m_zoom = 1.0;
+    if (!m_image.isNull())
+        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    else
+        m_center = QPointF();
+    m_panning = false;
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    notifyZoom();
+    update();
+}
+
+double ImageCanvas::fitScale() const
+{
+    if (m_image.isNull())
+        return 1.0;
+    const double hPad = 16.0;
+    const double vPad = 12.0;
+    const double aw = std::max(1.0, width() - 2.0 * hPad);
+    const double ah = std::max(1.0, height() - 2.0 * vPad);
+    const double sx = aw / m_image.width();
+    const double sy = ah / m_image.height();
+    // Fit shrinks large images, but does not blow up small ones past 100%.
+    return std::clamp(std::min({sx, sy, 1.0}), 0.01, 1.0);
+}
+
+double ImageCanvas::currentScale() const
+{
+    return m_fitMode ? fitScale() : m_zoom;
+}
+
+QRectF ImageCanvas::imageRect() const
+{
+    if (m_image.isNull())
+        return QRectF();
+    const double s = currentScale();
+    const double sw = m_image.width() * s;
+    const double sh = m_image.height() * s;
+    QPointF c = m_center;
+    if (m_fitMode || c.isNull())
+        c = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    return QRectF(width() / 2.0 - c.x() * s, height() / 2.0 - c.y() * s, sw, sh);
+}
+
+QPointF ImageCanvas::widgetToImage(const QPointF& pos) const
+{
+    const QRectF ir = imageRect();
+    const double s = currentScale();
+    if (s <= 0.0)
+        return QPointF();
+    return QPointF((pos.x() - ir.left()) / s, (pos.y() - ir.top()) / s);
+}
+
+void ImageCanvas::clampCenter()
+{
+    if (m_image.isNull())
+        return;
+    if (m_fitMode) {
+        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        return;
+    }
+    const double s = currentScale();
+    const double halfW = width() / (2.0 * s);
+    const double halfH = height() / (2.0 * s);
+    const double iw = m_image.width();
+    const double ih = m_image.height();
+    if (iw <= 2.0 * halfW)
+        m_center.setX(iw / 2.0);
+    else
+        m_center.setX(std::clamp(m_center.x(), halfW, iw - halfW));
+    if (ih <= 2.0 * halfH)
+        m_center.setY(ih / 2.0);
+    else
+        m_center.setY(std::clamp(m_center.y(), halfH, ih - halfH));
+}
+
+void ImageCanvas::notifyZoom()
+{
+    emit zoomChanged(zoomPercent(), m_fitMode);
+}
+
+void ImageCanvas::setFitMode()
+{
+    m_fitMode = true;
+    if (!m_image.isNull())
+        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    m_panning = false;
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    notifyZoom();
+    update();
+}
+
+void ImageCanvas::setActualSize()
+{
+    if (m_fitMode || m_center.isNull()) {
+        if (!m_image.isNull())
+            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    }
+    m_fitMode = false;
+    m_zoom = 1.0;
+    clampCenter();
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    notifyZoom();
+    update();
+}
+
+void ImageCanvas::toggleFitActual()
+{
+    if (m_fitMode)
+        setActualSize();
+    else
+        setFitMode();
+}
+
+// ---------------------------------------------------------------------------
+// Crop helpers
+// ---------------------------------------------------------------------------
+
+QRectF ImageCanvas::normToScreen(const QRectF& norm) const
+{
+    const QRectF ir = imageRect();
+    return QRectF(ir.left() + norm.x() * ir.width(), ir.top() + norm.y() * ir.height(),
+                  norm.width() * ir.width(), norm.height() * ir.height());
+}
+
+QRectF ImageCanvas::screenCropRect() const
+{
+    return normToScreen(m_cropNorm);
+}
+
+QRectF ImageCanvas::fitLargestCentered(double aspect, const QPointF& around) const
+{
+    if (m_image.isNull() || aspect <= 0.0)
+        return QRectF(0.0, 0.0, 1.0, 1.0);
+    const double imgAspect = double(m_image.width()) / double(m_image.height());
+    if (std::abs(aspect - imgAspect) / imgAspect < 0.004)
+        return QRectF(0.0, 0.0, 1.0, 1.0);
+    const double rN = aspect * double(m_image.height()) / double(m_image.width());
+    double w, h;
+    if (rN <= 1.0) {
+        w = rN;
+        h = 1.0;
+    } else {
+        w = 1.0;
+        h = 1.0 / rN;
+    }
+    const double cx = std::clamp(around.x(), w / 2.0, 1.0 - w / 2.0);
+    const double cy = std::clamp(around.y(), h / 2.0, 1.0 - h / 2.0);
+    return QRectF(cx - w / 2.0, cy - h / 2.0, w, h);
+}
+
+void ImageCanvas::setCropMode(bool enabled, const QRectF& currentCropNormalized)
+{
+    m_cropMode = enabled;
+    m_draggingCrop = false;
+    m_dragHandle = Handle::None;
+    m_hoverHandle = Handle::None;
+    if (enabled) {
+        m_cropNorm = sanitizeCrop(currentCropNormalized);
+        m_pickMode = PickMode::None;
+        m_fitMode = true;
+        m_zoom = 1.0;
+        if (!m_image.isNull())
+            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        notifyZoom();
+        setCursor(Qt::ArrowCursor);
+    } else {
+        updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    }
+    update();
+}
+
+void ImageCanvas::setCropAspect(double aspect)
+{
+    m_cropAspect = std::max(0.0, aspect);
+    if (m_cropMode && !m_image.isNull() && m_cropAspect > 0.0) {
+        const double cur = (m_cropNorm.width() * m_image.width()) / (m_cropNorm.height() * m_image.height());
+        if (std::abs(cur - m_cropAspect) / m_cropAspect > 0.01)
+            m_cropNorm = fitLargestCentered(m_cropAspect, m_cropNorm.center());
+        emit cropChanged();
+        update();
+    }
+}
+
+void ImageCanvas::resetCropRect()
+{
+    m_cropNorm = QRectF(0.0, 0.0, 1.0, 1.0);
+    m_cropAspect = 0.0;
+    if (!m_image.isNull())
+        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    emit cropChanged();
+    update();
+}
+
+QRectF ImageCanvas::cropRectNormalized() const
+{
+    return sanitizeCrop(m_cropNorm);
+}
+
+void ImageCanvas::setGridVisible(bool visible)
+{
+    if (m_gridVisible == visible)
+        return;
+    m_gridVisible = visible;
+    update();
+}
+
+void ImageCanvas::setPickMode(PickMode mode)
+{
+    m_pickMode = mode;
+    if (mode != PickMode::None && m_cropMode)
+        return;
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    update();
+}
+
+// ---------------------------------------------------------------------------
+// Crop hit-testing / interaction
+// ---------------------------------------------------------------------------
+
+ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos) const
+{
+    if (!m_cropMode || m_image.isNull())
+        return Handle::None;
+    const QRectF cr = screenCropRect();
+    struct Hit {
+        Handle h;
+        QPointF p;
+    };
+    const QPointF c = cr.center();
+    const Hit hits[] = {
+        {Handle::TopLeft, cr.topLeft()},
+        {Handle::TopRight, cr.topRight()},
+        {Handle::BottomRight, cr.bottomRight()},
+        {Handle::BottomLeft, cr.bottomLeft()},
+        {Handle::Top, QPointF(c.x(), cr.top())},
+        {Handle::Right, QPointF(c.x() * 0.0 + cr.right(), c.y())},
+        {Handle::Bottom, QPointF(c.x(), cr.bottom())},
+        {Handle::Left, QPointF(cr.left(), c.y())},
+    };
+    Handle best = Handle::None;
+    double bestDist = 11.0 * 11.0;
+    for (const auto& hit : hits) {
+        const double dx = pos.x() - hit.p.x();
+        const double dy = pos.y() - hit.p.y();
+        const double d2 = dx * dx + dy * dy;
+        if (d2 <= bestDist) {
+            bestDist = d2;
+            best = hit.h;
+        }
+    }
+    if (best != Handle::None)
+        return best;
+    if (cr.contains(pos))
+        return Handle::Move;
+    return Handle::None;
+}
+
+void ImageCanvas::updateHoverCursor(const QPointF& widgetPos)
+{
+    if (m_image.isNull()) {
+        setCursor(Qt::ArrowCursor);
+        return;
+    }
+    if (m_pickMode != PickMode::None) {
+        setCursor(Qt::CrossCursor);
+        return;
+    }
+    if (m_cropMode) {
+        const Handle h = m_draggingCrop ? m_dragHandle : handleAt(widgetPos);
+        if (!m_draggingCrop)
+            m_hoverHandle = h;
+        switch (h) {
+        case Handle::TopLeft:
+        case Handle::BottomRight:
+            setCursor(Qt::SizeFDiagCursor);
+            break;
+        case Handle::TopRight:
+        case Handle::BottomLeft:
+            setCursor(Qt::SizeBDiagCursor);
+            break;
+        case Handle::Left:
+        case Handle::Right:
+            setCursor(Qt::SizeHorCursor);
+            break;
+        case Handle::Top:
+        case Handle::Bottom:
+            setCursor(Qt::SizeVerCursor);
+            break;
+        case Handle::Move:
+            setCursor(Qt::SizeAllCursor);
+            break;
+        case Handle::NewRect:
+            setCursor(Qt::CrossCursor);
+            break;
+        default:
+            setCursor(Qt::ArrowCursor);
+            break;
+        }
+        return;
+    }
+    if (m_panning) {
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
+    const double s = currentScale();
+    const bool canPan = !m_fitMode
+        && (!m_image.isNull())
+        && (m_image.width() * s > width() + 0.5 || m_image.height() * s > height() + 0.5);
+    setCursor(canPan ? Qt::OpenHandCursor : Qt::ArrowCursor);
+}
+
+QRectF ImageCanvas::rectFromAnchor(const QPointF& anchor, const QPointF& pos,
+                                   double aspect, double minW, double minH) const
+{
+    if (m_image.isNull())
+        return m_dragStartRect;
+    const double ax = clamp01(anchor.x());
+    const double ay = clamp01(anchor.y());
+    const double dx = pos.x() - ax;
+    const double dy = pos.y() - ay;
+    const int dirX = dx >= 0.0 ? 1 : -1;
+    const int dirY = dy >= 0.0 ? 1 : -1;
+    const double maxW = dirX > 0 ? 1.0 - ax : ax;
+    const double maxH = dirY > 0 ? 1.0 - ay : ay;
+    double w = 0.0;
+    double h = 0.0;
+    if (aspect <= 0.0) {
+        w = std::clamp(std::abs(dx), std::min(minW, maxW), maxW);
+        h = std::clamp(std::abs(dy), std::min(minH, maxH), maxH);
+    } else {
+        const double rN = aspect * double(m_image.height()) / double(m_image.width());
+        const double reqW = std::abs(dx);
+        const double reqH = std::abs(dy);
+        h = std::max(reqH, reqW / rN);
+        const double maxAllowedH = std::min(maxH, maxW / rN);
+        const double minAllowedH = std::min(std::max(minH, minW / rN), maxAllowedH);
+        h = std::clamp(h, minAllowedH, maxAllowedH);
+        w = rN * h;
+    }
+    const double x = dirX > 0 ? ax : ax - w;
+    const double y = dirY > 0 ? ay : ay - h;
+    return sanitizeCrop(QRectF(x, y, w, h));
+}
+
+void ImageCanvas::applyCropResize(const QPointF& pn)
+{
+    if (m_image.isNull() || !m_draggingCrop)
+        return;
+
+    const double imgW = m_image.width();
+    const double imgH = m_image.height();
+    const double minW = std::max(0.025, 44.0 / imgW);
+    const double minH = std::max(0.025, 44.0 / imgH);
+    const QRectF s = m_dragStartRect;
+    QRectF r = s;
+
+    switch (m_dragHandle) {
+    case Handle::Move: {
+        const double dx = pn.x() - m_pressNorm.x();
+        const double dy = pn.y() - m_pressNorm.y();
+        r.moveTo(std::clamp(s.x() + dx, 0.0, 1.0 - s.width()),
+                 std::clamp(s.y() + dy, 0.0, 1.0 - s.height()));
+        break;
+    }
+    case Handle::NewRect:
+        r = rectFromAnchor(m_pressNorm, pn, m_cropAspect, minW, minH);
+        break;
+    case Handle::TopLeft:
+        r = rectFromAnchor(s.bottomRight(), pn, m_cropAspect, minW, minH);
+        break;
+    case Handle::TopRight:
+        r = rectFromAnchor(s.bottomLeft(), pn, m_cropAspect, minW, minH);
+        break;
+    case Handle::BottomRight:
+        r = rectFromAnchor(s.topLeft(), pn, m_cropAspect, minW, minH);
+        break;
+    case Handle::BottomLeft:
+        r = rectFromAnchor(s.topRight(), pn, m_cropAspect, minW, minH);
+        break;
+    case Handle::Left:
+    case Handle::Right: {
+        if (m_cropAspect <= 0.0) {
+            if (m_dragHandle == Handle::Left) {
+                const double nx = std::clamp(pn.x(), 0.0, s.right() - minW);
+                r = QRectF(nx, s.y(), s.right() - nx, s.height());
+            } else {
+                const double nx = std::clamp(pn.x(), s.left() + minW, 1.0);
+                r = QRectF(s.x(), s.y(), nx - s.x(), s.height());
+            }
+        } else {
+            const double rN = m_cropAspect * imgH / imgW;
+            const double minHLock = std::max(minH, minW / rN);
+            const double anchorX = m_dragHandle == Handle::Left ? s.right() : s.left();
+            const double maxW = m_dragHandle == Handle::Left ? anchorX : 1.0 - anchorX;
+            const double cy = s.center().y();
+            const double maxHByCenter = std::min(1.0, 2.0 * std::min(cy, 1.0 - cy));
+            const double maxAllowedH = std::max(1e-4, std::min(maxHByCenter, maxW / rN));
+            const double rawW = m_dragHandle == Handle::Left ? (anchorX - pn.x()) : (pn.x() - anchorX);
+            const double h = std::clamp(rawW / rN, std::min(minHLock, maxAllowedH), maxAllowedH);
+            const double w = h * rN;
+            const double x = m_dragHandle == Handle::Left ? anchorX - w : anchorX;
+            r = QRectF(x, cy - h / 2.0, w, h);
+        }
+        break;
+    }
+    case Handle::Top:
+    case Handle::Bottom: {
+        if (m_cropAspect <= 0.0) {
+            if (m_dragHandle == Handle::Top) {
+                const double ny = std::clamp(pn.y(), 0.0, s.bottom() - minH);
+                r = QRectF(s.x(), ny, s.width(), s.bottom() - ny);
+            } else {
+                const double ny = std::clamp(pn.y(), s.top() + minH, 1.0);
+                r = QRectF(s.x(), s.y(), s.width(), ny - s.y());
+            }
+        } else {
+            const double rN = m_cropAspect * imgH / imgW;
+            const double minHLock = std::max(minH, minW / rN);
+            const double anchorY = m_dragHandle == Handle::Top ? s.bottom() : s.top();
+            const double maxH = m_dragHandle == Handle::Top ? anchorY : 1.0 - anchorY;
+            const double cx = s.center().x();
+            const double maxWByCenter = std::min(1.0, 2.0 * std::min(cx, 1.0 - cx));
+            const double maxAllowedH = std::max(1e-4, std::min(maxH, maxWByCenter / rN));
+            const double rawH = m_dragHandle == Handle::Top ? (anchorY - pn.y()) : (pn.y() - anchorY);
+            const double h = std::clamp(rawH, std::min(minHLock, maxAllowedH), maxAllowedH);
+            const double w = h * rN;
+            const double y = m_dragHandle == Handle::Top ? anchorY - h : anchorY;
+            r = QRectF(cx - w / 2.0, y, w, h);
+        }
+        break;
+    }
+    default:
+        return;
+    }
+
+    if (r.width() < 0.005 || r.height() < 0.005)
+        return;
+    m_cropNorm = sanitizeCrop(r);
+    emit cropChanged();
+    update();
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+void ImageCanvas::drawThirds(QPainter& p, const QRectF& r, int alpha) const
+{
+    if (r.width() <= 2.0 || r.height() <= 2.0)
+        return;
+    QPen pen(QColor(235, 235, 235, alpha));
+    pen.setWidthF(1.0);
+    pen.setCosmetic(true);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    for (int i = 1; i <= 2; ++i) {
+        const double fx = r.left() + r.width() * i / 3.0;
+        const double fy = r.top() + r.height() * i / 3.0;
+        p.drawLine(QPointF(std::round(fx) + 0.5, r.top()), QPointF(std::round(fx) + 0.5, r.bottom()));
+        p.drawLine(QPointF(r.left(), std::round(fy) + 0.5), QPointF(r.right(), std::round(fy) + 0.5));
+    }
+}
+
+void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
+{
+    QPainter p(this);
+    p.fillRect(rect(), Qt::black);
+
+    if (m_image.isNull()) {
+        p.setPen(QColor(86, 86, 86));
+        QFont f = font();
+        f.setPointSizeF(f.pointSizeF() * 1.05);
+        f.setLetterSpacing(QFont::AbsoluteSpacing, 0.8);
+        p.setFont(f);
+        p.drawText(rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, m_placeholder);
+        return;
+    }
+
+    const QRectF ir = imageRect();
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.drawImage(ir, m_image);
+
+    if (m_cropMode) {
+        const QRectF cr = normToScreen(m_cropNorm);
+
+        // Dim everything outside the crop frame.
+        p.setRenderHint(QPainter::Antialiasing, false);
+        const QColor dim(0, 0, 0, 158);
+        const QRectF irClip = ir.intersected(QRectF(rect()));
+        const QRectF topBand(irClip.left(), irClip.top(), irClip.width(), std::max(0.0, cr.top() - irClip.top()));
+        const QRectF bottomBand(irClip.left(), cr.bottom(), irClip.width(), std::max(0.0, irClip.bottom() - cr.bottom()));
+        const QRectF leftBand(irClip.left(), cr.top(), std::max(0.0, cr.left() - irClip.left()), cr.height());
+        const QRectF rightBand(cr.right(), cr.top(), std::max(0.0, irClip.right() - cr.right()), cr.height());
+        p.fillRect(topBand, dim);
+        p.fillRect(bottomBand, dim);
+        p.fillRect(leftBand, dim);
+        p.fillRect(rightBand, dim);
+
+        // Rule-of-thirds inside the frame.
+        drawThirds(p, cr, 92);
+
+        // Crisp 1px border.
+        QPen border(QColor(242, 242, 242));
+        border.setWidthF(1.0);
+        border.setCosmetic(true);
+        p.setPen(border);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(std::round(cr.left()) + 0.5, std::round(cr.top()) + 0.5,
+                          std::floor(cr.width()) - 1.0, std::floor(cr.height()) - 1.0));
+
+        // Eight small square handles.
+        const QPointF c = cr.center();
+        const QPointF pts[] = {
+            cr.topLeft(), cr.topRight(), cr.bottomRight(), cr.bottomLeft(),
+            QPointF(c.x(), cr.top()), QPointF(cr.right(), c.y()),
+            QPointF(c.x(), cr.bottom()), QPointF(cr.left(), c.y()),
+        };
+        for (int i = 0; i < 8; ++i) {
+            const double sz = i < 4 ? 7.0 : 5.0;
+            const QRectF h(std::round(pts[i].x() - sz / 2.0), std::round(pts[i].y() - sz / 2.0), sz, sz);
+            p.setPen(QPen(QColor(0, 0, 0), 1.0));
+            p.setBrush(QColor(246, 246, 246));
+            p.drawRect(h);
+        }
+    } else if (m_gridVisible) {
+        p.setRenderHint(QPainter::Antialiasing, false);
+        drawThirds(p, ir, 82);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input events
+// ---------------------------------------------------------------------------
+
+void ImageCanvas::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    if (m_image.isNull())
+        return;
+    if (m_fitMode)
+        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    else
+        clampCenter();
+    notifyZoom();
+}
+
+void ImageCanvas::mousePressEvent(QMouseEvent* event)
+{
+    if (m_image.isNull()) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    const QPointF pos = event->position();
+
+    if (m_pickMode != PickMode::None && event->button() == Qt::LeftButton) {
+        const QPointF img = widgetToImage(pos);
+        const double nx = img.x() / m_image.width();
+        const double ny = img.y() / m_image.height();
+        if (nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0) {
+            const int px = std::clamp(int(std::floor(nx * m_image.width())), 0, m_image.width() - 1);
+            const int py = std::clamp(int(std::floor(ny * m_image.height())), 0, m_image.height() - 1);
+            const QColor c = m_image.pixelColor(px, py);
+            emit colorPicked(c, nx, ny);
+        }
+        event->accept();
+        return;
+    }
+
+    if (m_cropMode) {
+        if (event->button() != Qt::LeftButton)
+            return;
+        const QRectF ir = imageRect();
+        if (!ir.contains(pos)) {
+            event->accept();
+            return;
+        }
+        const QPointF img = widgetToImage(pos);
+        m_pressNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+        m_pressWidgetPos = pos;
+        m_dragStartRect = m_cropNorm;
+        m_dragMoved = false;
+        Handle h = handleAt(pos);
+        if (h == Handle::None) {
+            if (normToScreen(m_cropNorm).contains(pos))
+                h = Handle::Move;
+            else
+                h = Handle::NewRect;
+        }
+        m_dragHandle = h;
+        m_hoverHandle = h;
+        m_draggingCrop = true;
+        updateHoverCursor(pos);
+        event->accept();
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton) {
+        const double s = currentScale();
+        const bool canPan = !m_fitMode
+            && (m_image.width() * s > width() + 0.5 || m_image.height() * s > height() + 0.5);
+        if (canPan) {
+            m_panning = true;
+            m_lastPanPos = pos;
+            setCursor(Qt::ClosedHandCursor);
+            event->accept();
+            return;
+        }
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
+{
+    if (m_image.isNull())
+        return;
+    const QPointF pos = event->position();
+
+    if (m_panning) {
+        const QPointF delta = pos - m_lastPanPos;
+        m_lastPanPos = pos;
+        const double s = currentScale();
+        if (s > 0.0) {
+            m_center -= delta / s;
+            clampCenter();
+            update();
+        }
+        event->accept();
+        return;
+    }
+
+    if (m_cropMode && m_draggingCrop) {
+        if (!m_dragMoved && QLineF(pos, m_pressWidgetPos).length() > 3.0)
+            m_dragMoved = true;
+        if (m_dragMoved) {
+            const QPointF img = widgetToImage(pos);
+            const QPointF pn(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+            applyCropResize(pn);
+        }
+        event->accept();
+        return;
+    }
+
+    updateHoverCursor(pos);
+    event->accept();
+}
+
+void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (event->button() != Qt::LeftButton) {
+        QWidget::mouseReleaseEvent(event);
+        return;
+    }
+    if (m_panning) {
+        m_panning = false;
+        updateHoverCursor(event->position());
+        event->accept();
+        return;
+    }
+    if (m_draggingCrop) {
+        const bool wasClick = !m_dragMoved;
+        m_draggingCrop = false;
+        if (wasClick) {
+            m_cropNorm = m_dragStartRect;
+            emit cropChanged();
+        }
+        m_dragHandle = Handle::None;
+        m_hoverHandle = Handle::None;
+        updateHoverCursor(event->position());
+        update();
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
+void ImageCanvas::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    if (m_image.isNull() || event->button() != Qt::LeftButton || m_pickMode != PickMode::None) {
+        QWidget::mouseDoubleClickEvent(event);
+        return;
+    }
+    if (m_cropMode) {
+        if (normToScreen(m_cropNorm).contains(event->position())) {
+            emit cropCommittedByDoubleClick();
+            event->accept();
+            return;
+        }
+        QWidget::mouseDoubleClickEvent(event);
+        return;
+    }
+    toggleFitActual();
+    event->accept();
+}
+
+void ImageCanvas::wheelEvent(QWheelEvent* event)
+{
+    if (m_image.isNull() || m_cropMode || m_pickMode != PickMode::None) {
+        event->ignore();
+        return;
+    }
+    const double delta = event->angleDelta().y();
+    if (std::abs(delta) < 1.0) {
+        event->ignore();
+        return;
+    }
+    const double steps = std::clamp(delta / 120.0, -4.0, 4.0);
+    const double factor = std::pow(1.18, steps);
+    const double oldScale = currentScale();
+    const double newScale = std::clamp(oldScale * factor, 0.05, 8.0);
+    if (std::abs(newScale - oldScale) < 1e-5) {
+        event->accept();
+        return;
+    }
+    const QPointF pos = event->position();
+    const QRectF oldRect = imageRect();
+    const QPointF imgBefore((pos.x() - oldRect.left()) / oldScale, (pos.y() - oldRect.top()) / oldScale);
+
+    m_fitMode = false;
+    m_zoom = newScale;
+    const QPointF viewCenter(width() / 2.0, height() / 2.0);
+    m_center = imgBefore - (pos - viewCenter) / newScale;
+    clampCenter();
+    updateHoverCursor(pos);
+    notifyZoom();
+    update();
+    event->accept();
+}
+
+void ImageCanvas::leaveEvent(QEvent* event)
+{
+    QWidget::leaveEvent(event);
+    if (!m_panning && !m_draggingCrop) {
+        m_hoverHandle = Handle::None;
+        updateHoverCursor(QPointF(-10000.0, -10000.0));
+    }
+}

@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "engine/editparams.h"
+#include "engine/framecache.h"
+#include "engine/histogramdata.h"
+#include "engine/imageio.h"
+#include "ui/imagecanvas.h"
+
+#include <QFutureWatcher>
+#include <QList>
+#include <QMainWindow>
+#include <QHash>
+#include <QMutex>
+#include <QSet>
+#include <QStringList>
+
+#include <functional>
+
+class QComboBox;
+class QFileSystemModel;
+class QLabel;
+class QProgressBar;
+class QPushButton;
+class QScrollArea;
+class QSlider;
+class QSpinBox;
+class QSplitter;
+class QThreadPool;
+class QTimer;
+class QTreeView;
+class QWidget;
+
+class HistogramWidget;
+class ParamSlider;
+class FilmstripWidget;
+
+struct FolderScanResult {
+    int generation = 0;
+    QString folder;
+    QStringList files;
+    QString error;
+};
+
+struct FrameLoadResult {
+    int serial = 0;
+    cf::LoadedFrame frame;
+};
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
+
+    // Opens a CLI argument (file or folder) or restores the last folder.
+    void openStartup(const QString& pathArg);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    // --- construction ---
+    void buildUi();
+    QWidget* buildLeftPanel();
+    QWidget* buildInfoBar();
+    QWidget* buildRightPanel();
+    void connectSignals();
+    void bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
+                    bool geometry, const std::function<QString(int)>& formatter = {},
+                    bool isStraighten = false);
+
+    // --- folder / frame browsing ---
+    void openPath(const QString& path);
+    void openFolder(const QString& folder, const QString& selectFile = QString());
+    void handleFolderScanResult(const FolderScanResult& res);
+    void showFrame(int index, bool forceReload = false);
+    void startFrameLoad(const QString& path, int serial);
+    void applyLoadedFrame(const cf::LoadedFrame& frame, int serial);
+    void clearFrame(const QString& placeholder);
+    void navigateFrame(int delta);
+    void scheduleNeighborPreloads();
+    void selectFolderInTree(const QString& folder);
+    void deleteCurrentPhoto();
+
+    // --- pixel pipeline ---
+    void rebuildImage(bool geometryDirty);
+    void updateHistogram();
+    void updateInfoBar();
+    void updateActionStates();
+    void updateCompareView();
+    void updateClipLabel(const cf::HistogramData& data);
+    void updateZoomLabel(double percent, bool fit);
+    void updateTitle();
+    const QImage& displayRawImage() const;
+    QSize orientedFullSize() const;
+    double currentGeometryAspect() const;
+    double aspectForRatio(int comboIndex) const;
+    int committedRatioIndex() const;
+    QRectF sanitizedCrop(const QRectF& crop) const;
+    bool cropIsFull(const QRectF& crop) const;
+
+    // --- edit handlers ---
+    void scheduleUndoCommit();
+    void commitPendingUndo();
+    void pushDiscreteUndo();
+    void undo();
+    void resetAll();
+    void syncControlsFromParams();
+    void syncCropRatioFromParams();
+    void autoLevels();
+    void autoWhiteBalance();
+    void setPickMode(ImageCanvas::PickMode mode);
+    void onColorPicked(const QColor& displayed, double nx, double ny);
+    void togglePick(ImageCanvas::PickMode mode);
+
+    // --- crop ---
+    void enterCropMode();
+    void exitCropMode(bool apply);
+    void onCropRatioChanged(int index);
+    void onCropButtonClicked();
+    void onCropResetClicked();
+
+    // --- rotate / BW ---
+    void rotateQuarter(int direction);
+    void onBwToggled(bool checked);
+    void resetMoriyamaPreset();
+
+    // --- compare / zoom / fullscreen ---
+    bool compareActive() const { return m_compareHeld || m_compareToggled; }
+    void setCompareHeld(bool held);
+    void toggleCompare();
+    void toggleFullScreen();
+
+    // --- export ---
+    void saveCopy();
+    void requestOverwrite();
+    void startExport(const QString& targetPath, bool overwriteOriginal);
+    void onExportFinished();
+    void afterOriginalOverwritten(const QString& path);
+
+    // --- helpers ---
+    void showToast(const QString& message, int msec = 3400);
+    void loadSettings();
+    void saveQualitySetting();
+
+    // --- widgets: info bar ---
+    ImageCanvas* m_canvas = nullptr;
+    QWidget* m_infoBar = nullptr;
+    QLabel* m_infoTitle = nullptr;
+    QLabel* m_infoDetails = nullptr;
+    QLabel* m_beforeBadge = nullptr;
+    QLabel* m_zoomLabel = nullptr;
+    QPushButton* m_fitBtn = nullptr;
+    QPushButton* m_actualBtn = nullptr;
+
+    // --- widgets: left panel ---
+    QWidget* m_leftPanel = nullptr;
+    QSplitter* m_mainSplitter = nullptr;
+    QSplitter* m_leftSplitter = nullptr;
+    QScrollArea* m_controlsScroll = nullptr;
+    HistogramWidget* m_histogram = nullptr;
+    QLabel* m_clipLabel = nullptr;
+
+    ParamSlider* m_brightness = nullptr;
+    ParamSlider* m_contrast = nullptr;
+    ParamSlider* m_blackPoint = nullptr;
+    ParamSlider* m_whitePoint = nullptr;
+    ParamSlider* m_temp = nullptr;
+    ParamSlider* m_tint = nullptr;
+    ParamSlider* m_straighten = nullptr;
+    ParamSlider* m_bwPunch = nullptr;
+    ParamSlider* m_bwCrush = nullptr;
+    ParamSlider* m_bwGrain = nullptr;
+    ParamSlider* m_bwGrainSize = nullptr;
+
+    QPushButton* m_autoLevelsBtn = nullptr;
+    QPushButton* m_pickBlackBtn = nullptr;
+    QPushButton* m_pickWhiteBtn = nullptr;
+    QPushButton* m_autoWbBtn = nullptr;
+    QPushButton* m_pickWbBtn = nullptr;
+
+    QComboBox* m_cropRatioCombo = nullptr;
+    QPushButton* m_cropBtn = nullptr;
+    QPushButton* m_cropApplyBtn = nullptr;
+    QPushButton* m_cropCancelBtn = nullptr;
+    QPushButton* m_cropResetBtn = nullptr;
+
+    QPushButton* m_rotLeftBtn = nullptr;
+    QPushButton* m_rotRightBtn = nullptr;
+
+    QPushButton* m_bwToggleBtn = nullptr;
+    QWidget* m_bwPanel = nullptr;
+    QComboBox* m_filterCombo = nullptr;
+    QPushButton* m_bwResetBtn = nullptr;
+
+    QSpinBox* m_qualitySpin = nullptr;
+    QPushButton* m_saveCopyBtn = nullptr;
+    QPushButton* m_overwriteBtn = nullptr;
+    QPushButton* m_resetAllBtn = nullptr;
+    QProgressBar* m_exportProgress = nullptr;
+    QLabel* m_toastLabel = nullptr;
+
+    QTreeView* m_folderTree = nullptr;
+    QFileSystemModel* m_fsModel = nullptr;
+    FilmstripWidget* m_filmstrip = nullptr;
+
+    // --- timers ---
+    QTimer* m_undoTimer = nullptr;
+    QTimer* m_gridTimer = nullptr;
+    QTimer* m_toastTimer = nullptr;
+
+    // --- state: folder / frame ---
+    cf::FrameCache m_frameCache{12};
+    QFutureWatcher<cf::SaveResult>* m_exportWatcher = nullptr;
+    QThreadPool* m_ioPool = nullptr;
+    QThreadPool* m_exportPool = nullptr;
+
+    QString m_currentFolder;
+    QStringList m_files;
+    int m_currentIndex = -1;
+    int m_folderGeneration = 0;
+    int m_loadSerial = 0;
+    QString m_pendingSelectFile;
+    bool m_loadingFrame = false;
+
+    QMutex m_inflightMutex;
+    QSet<QString> m_inflightPreloads;
+
+    cf::LoadedFrame m_frame;
+    QImage m_geometryFull; // colour-untouched, uncropped geometry
+    QImage m_geometryRaw;  // colour-untouched, committed crop geometry
+    QImage m_preview;      // processed image currently shown in normal mode
+    bool m_hasPreview = false;
+
+    // --- state: edits / undo ---
+    cf::EditParams m_params;
+    cf::EditParams m_lastCommittedParams;
+    QList<cf::EditParams> m_undoStack;
+    QHash<const ParamSlider*, std::function<QString(int)>> m_sliderFormatters;
+    bool m_syncingUi = false;
+    bool m_cropMode = false;
+    ImageCanvas::PickMode m_pickMode = ImageCanvas::PickMode::None;
+    bool m_straightenDragging = false;
+    int m_toastToken = 0;
+
+    // --- state: compare ---
+    bool m_compareHeld = false;
+    bool m_compareToggled = false;
+
+    // --- state: export ---
+    bool m_exporting = false;
+    QString m_exportTarget;
+    bool m_exportOverwrite = false;
+};
