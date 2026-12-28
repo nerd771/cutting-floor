@@ -85,6 +85,31 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     pathRow->addWidget(m_browseBtn, 0);
     form->addRow(makeFieldLabel(QStringLiteral("Save to"), this), pathRow);
 
+    auto* quickSizeRow = new QHBoxLayout;
+    quickSizeRow->setContentsMargins(0, 0, 0, 0);
+    quickSizeRow->setSpacing(6);
+    auto makeQuickSizeButton = [this](const QString& text, const QString& tip) {
+        auto* b = new QPushButton(text, this);
+        b->setObjectName(QStringLiteral("exportQuickButton"));
+        b->setCheckable(true);
+        b->setAutoExclusive(false);
+        b->setFixedHeight(26);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setToolTip(tip);
+        return b;
+    };
+    m_quickOriginalBtn = makeQuickSizeButton(QStringLiteral("Original"),
+                                             QStringLiteral("Keep the full exported resolution"));
+    m_quick2048Btn = makeQuickSizeButton(QStringLiteral("2048 px"),
+                                         QStringLiteral("Soft smooth downscale — long edge 2048 px (web / sharing)"));
+    m_quick1600Btn = makeQuickSizeButton(QStringLiteral("1600 px"),
+                                         QStringLiteral("Soft smooth downscale — long edge 1600 px (web / small prints)"));
+    quickSizeRow->addWidget(m_quickOriginalBtn, 0);
+    quickSizeRow->addWidget(m_quick2048Btn, 0);
+    quickSizeRow->addWidget(m_quick1600Btn, 0);
+    quickSizeRow->addStretch(1);
+    form->addRow(makeFieldLabel(QStringLiteral("Long edge"), this), quickSizeRow);
+
     m_sizeCombo = new QComboBox(this);
     m_sizeCombo->setMinimumHeight(28);
     updateSizeChoices();
@@ -136,7 +161,7 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     m_summaryLabel->setWordWrap(true);
     root->addWidget(m_summaryLabel);
 
-    m_hintLabel = new QLabel(QStringLiteral("EXIF, IPTC and XMP metadata are preserved and EXIF Orientation is reset to 1. Resizing never upscales."), this);
+    m_hintLabel = new QLabel(QStringLiteral("EXIF, IPTC and XMP metadata are preserved and EXIF Orientation is reset to 1. Resizing uses smooth downscaling and never upscales."), this);
     m_hintLabel->setObjectName(QStringLiteral("dialogHint"));
     m_hintLabel->setWordWrap(true);
     root->addWidget(m_hintLabel);
@@ -160,7 +185,13 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
 
     // ---- wiring ----
     connect(m_formatCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &ExportDialog::onFormatChanged);
-    connect(m_sizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { updateSummary(); });
+    connect(m_sizeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        updateSummary();
+        updateQuickSizeButtons();
+    });
+    connect(m_quickOriginalBtn, &QPushButton::clicked, this, [this]() { selectLongEdgePreset(0); });
+    connect(m_quick2048Btn, &QPushButton::clicked, this, [this]() { selectLongEdgePreset(2048); });
+    connect(m_quick1600Btn, &QPushButton::clicked, this, [this]() { selectLongEdgePreset(1600); });
     connect(m_pathEdit, &QLineEdit::textChanged, this, [this](const QString&) { updateSummary(); });
     connect(m_browseBtn, &QPushButton::clicked, this, &ExportDialog::browse);
     connect(m_qualitySlider, &QSlider::valueChanged, this, [this](int v) {
@@ -207,6 +238,7 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     m_updating = false;
     applyFormatUi(false);
     updateSummary();
+    updateQuickSizeButtons();
 }
 
 void ExportDialog::rebuildFormats()
@@ -235,12 +267,51 @@ void ExportDialog::updateSizeChoices()
     m_sizeCombo->clear();
     const int fullLong = std::max(m_fullSize.width(), m_fullSize.height());
     m_sizeCombo->addItem(QStringLiteral("Original — %1 × %2 px").arg(m_fullSize.width()).arg(m_fullSize.height()), 0);
-    const int presets[] = {3840, 2560, 1920, 1600, 1280, 1024, 800, 640};
+    const int presets[] = {3840, 2560, 2048, 1920, 1600, 1280, 1024, 800, 640};
     for (int px : presets) {
         if (fullLong > px)
             m_sizeCombo->addItem(QStringLiteral("Resize long edge to %1 px").arg(px), px);
     }
     m_sizeCombo->setCurrentIndex(0);
+    updateQuickSizeButtons();
+}
+
+void ExportDialog::updateQuickSizeButtons()
+{
+    if (!m_sizeCombo)
+        return;
+    const int current = m_sizeCombo->currentData().toInt();
+    const struct {
+        QPushButton* button;
+        int px;
+    } entries[] = {
+        {m_quickOriginalBtn, 0},
+        {m_quick2048Btn, 2048},
+        {m_quick1600Btn, 1600},
+    };
+    for (const auto& e : entries) {
+        if (!e.button)
+            continue;
+        const int index = e.px == 0 ? 0 : m_sizeCombo->findData(e.px);
+        const bool available = e.px == 0 || index >= 0;
+        e.button->setEnabled(available);
+        if (e.px != 0 && !available) {
+            e.button->setToolTip(QStringLiteral("Long edge is already ≤ %1 px — resizing never upscales").arg(e.px));
+        }
+        QSignalBlocker blocker(e.button);
+        e.button->setChecked(available && current == e.px);
+    }
+}
+
+void ExportDialog::selectLongEdgePreset(int px)
+{
+    if (!m_sizeCombo)
+        return;
+    const int index = px == 0 ? 0 : m_sizeCombo->findData(px);
+    if (index >= 0)
+        m_sizeCombo->setCurrentIndex(index);
+    updateQuickSizeButtons();
+    updateSummary();
 }
 
 QString ExportDialog::currentFormatId() const

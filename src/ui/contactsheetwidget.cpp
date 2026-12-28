@@ -138,6 +138,40 @@ void drawTextCenterVC(QPainter& p, const QRect& rect, const QFontMetrics& fm, co
     p.drawText(QPoint(x, baselineFor(rect, fm)), text);
 }
 
+// Draws a pixmap already scaled to its pre-rotation size into the rotated
+// target rectangle (quarter turns clockwise). Integer 90-degree transforms
+// keep the raster crisp.
+void drawRotatedPixmap(QPainter& p, const QRect& target, const QPixmap& pm, int turns)
+{
+    if (pm.isNull() || target.isEmpty())
+        return;
+    turns = ((turns % 4) + 4) % 4;
+    if (turns == 0) {
+        p.drawPixmap(target.topLeft(), pm);
+        return;
+    }
+    p.save();
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    switch (turns) {
+    case 1:
+        p.translate(target.x() + target.width(), target.y());
+        p.rotate(90);
+        break;
+    case 2:
+        p.translate(target.x() + target.width(), target.y() + target.height());
+        p.rotate(180);
+        break;
+    case 3:
+        p.translate(target.x(), target.y() + target.height());
+        p.rotate(270);
+        break;
+    default:
+        break;
+    }
+    p.drawPixmap(0, 0, pm);
+    p.restore();
+}
+
 quint64 fnv1a64(const QString& text)
 {
     quint64 h = 1469598103934665603ULL;
@@ -365,6 +399,7 @@ struct ContactSheetImpl {
     QVector<QString> keys;
     QSet<QString> picks;
     QSet<QString> editedPaths;
+    QHash<QString, int> rotations;
 
     QVector<int> visibleRows;
     QVector<int> rowToVisible;
@@ -1091,8 +1126,13 @@ struct ContactSheetImpl {
             parts.append(QStringLiteral("unreadable"));
             return parts.join(QStringLiteral(" · "));
         }
-        if (entry->fullWidth > 0 && entry->fullHeight > 0)
-            parts.append(QStringLiteral("%1 × %2").arg(entry->fullWidth).arg(entry->fullHeight));
+        if (entry->fullWidth > 0 && entry->fullHeight > 0) {
+            int fw = entry->fullWidth;
+            int fh = entry->fullHeight;
+            if (rotations.value(item.path, 0) % 2 == 1)
+                std::swap(fw, fh);
+            parts.append(QStringLiteral("%1 × %2").arg(fw).arg(fh));
+        }
         if (!entry->camera.isEmpty())
             parts.append(entry->camera);
         if (!entry->iso.isEmpty())
@@ -1411,6 +1451,7 @@ struct ContactSheetImpl {
     {
         const ContactSheetItem& item = items.at(orig);
         const ThumbEntry* entry = lookupEntry(keys.at(orig));
+        const int turns = rotations.value(item.path, 0);
 
         int cellLeft = 0;
         int cellW = 0;
@@ -1425,20 +1466,23 @@ struct ContactSheetImpl {
             const int sw = entry->color.width();
             const int sh = entry->color.height();
             if (sw > 0 && sh > 0) {
-                const double scale = std::min(static_cast<double>(gate.width()) / sw,
-                                              static_cast<double>(gate.height()) / sh);
-                int iw = std::max(1, static_cast<int>(std::lround(sw * scale)));
-                int ih = std::max(1, static_cast<int>(std::lround(sh * scale)));
+                const int rotW = (turns % 2 == 1) ? sh : sw;
+                const int rotH = (turns % 2 == 1) ? sw : sh;
+                const double scale = std::min(static_cast<double>(gate.width()) / rotW,
+                                              static_cast<double>(gate.height()) / rotH);
+                int iw = std::max(1, static_cast<int>(std::lround(rotW * scale)));
+                int ih = std::max(1, static_cast<int>(std::lround(rotH * scale)));
                 iw = std::min(iw, gate.width());
                 ih = std::min(ih, gate.height());
                 imgRect = QRect(gate.x() + (gate.width() - iw) / 2, gate.y() + (gate.height() - ih) / 2, iw, ih);
                 const QPixmap& px = sheetMode == ContactSheetWidget::SheetMode::BlackWhite ? entry->bw : entry->color;
                 if (!px.isNull()) {
-                    const QPixmap scaled = scaledPixmap(keys.at(orig), px, imgRect.size(), sheetMode);
-                    if (!scaled.isNull())
-                        p.drawPixmap(imgRect.topLeft(), scaled);
-                    else
-                        p.drawPixmap(imgRect, px);
+                    const QSize preSize = (turns % 2 == 1) ? QSize(imgRect.height(), imgRect.width()) : imgRect.size();
+                    const QPixmap scaled = scaledPixmap(keys.at(orig), px, preSize, sheetMode);
+                    QPixmap drawPm = scaled;
+                    if (drawPm.isNull())
+                        drawPm = px.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                    drawRotatedPixmap(p, imgRect, drawPm, turns);
                 }
                 drawImageFrame(p, imgRect);
             }
@@ -1680,6 +1724,7 @@ struct ContactSheetImpl {
 
         const int orig = currentRow;
         const ContactSheetItem& item = items.at(orig);
+        const int turns = rotations.value(item.path, 0);
         const QString thumbKey = keys.at(orig);
         const ThumbEntry* thumb = lookupEntry(thumbKey);
         const QString pkey = previewCacheKey(thumbKey, sheetMode);
@@ -1713,6 +1758,8 @@ struct ContactSheetImpl {
             if (!pe->exposure.isEmpty())
                 exposure = pe->exposure;
         }
+        if (turns % 2 == 1)
+            std::swap(fullW, fullH);
 
         const bool picked = picks.contains(item.path);
         const int barH = 66;
@@ -1740,41 +1787,40 @@ struct ContactSheetImpl {
 
         QRect imgRect;
         if (source && source->width() > 0 && source->height() > 0) {
-            const double scale = std::min(static_cast<double>(avail.width()) / source->width(),
-                                          static_cast<double>(avail.height()) / source->height());
-            int iw = std::max(1, static_cast<int>(std::lround(source->width() * scale)));
-            int ih = std::max(1, static_cast<int>(std::lround(source->height() * scale)));
+            const int rotW = (turns % 2 == 1) ? source->height() : source->width();
+            const int rotH = (turns % 2 == 1) ? source->width() : source->height();
+            const double scale = std::min(static_cast<double>(avail.width()) / rotW,
+                                          static_cast<double>(avail.height()) / rotH);
+            int iw = std::max(1, static_cast<int>(std::lround(rotW * scale)));
+            int ih = std::max(1, static_cast<int>(std::lround(rotH * scale)));
             iw = std::min(iw, avail.width());
             ih = std::min(ih, avail.height());
             imgRect = QRect(avail.x() + (avail.width() - iw) / 2, avail.y() + (avail.height() - ih) / 2, iw, ih);
+            const QSize preSize = (turns % 2 == 1) ? QSize(imgRect.height(), imgRect.width()) : imgRect.size();
+            auto scaledOrFallback = [&](const QString& key, const QPixmap& src) {
+                QPixmap pm = scaledPixmap(key, src, preSize, sheetMode);
+                if (pm.isNull())
+                    pm = src.scaled(preSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                return pm;
+            };
 
             if (fromSharp) {
                 const bool fading = previewFadeKey == pkey && previewSharpAlpha < 0.999 && thumbPix != nullptr;
                 if (fading) {
-                    const QPixmap under = scaledPixmap(thumbKey, *thumbPix, imgRect.size(), sheetMode);
-                    if (!under.isNull())
-                        p.drawPixmap(imgRect.topLeft(), under);
-                    const QPixmap sharp = scaledPixmap(QStringLiteral("pv|") + pkey, *source, imgRect.size(), sheetMode);
+                    const QPixmap under = scaledOrFallback(thumbKey, *thumbPix);
+                    drawRotatedPixmap(p, imgRect, under, turns);
+                    const QPixmap sharp = scaledOrFallback(QStringLiteral("pv|") + pkey, *source);
                     p.save();
                     p.setOpacity(std::clamp(previewSharpAlpha, 0.0, 1.0));
-                    if (!sharp.isNull())
-                        p.drawPixmap(imgRect.topLeft(), sharp);
-                    else
-                        p.drawPixmap(imgRect, *source);
+                    drawRotatedPixmap(p, imgRect, sharp, turns);
                     p.restore();
                 } else {
-                    const QPixmap sharp = scaledPixmap(QStringLiteral("pv|") + pkey, *source, imgRect.size(), sheetMode);
-                    if (!sharp.isNull())
-                        p.drawPixmap(imgRect.topLeft(), sharp);
-                    else
-                        p.drawPixmap(imgRect, *source);
+                    const QPixmap sharp = scaledOrFallback(QStringLiteral("pv|") + pkey, *source);
+                    drawRotatedPixmap(p, imgRect, sharp, turns);
                 }
             } else if (thumbPix) {
-                const QPixmap scaled = scaledPixmap(thumbKey, *thumbPix, imgRect.size(), sheetMode);
-                if (!scaled.isNull())
-                    p.drawPixmap(imgRect.topLeft(), scaled);
-                else
-                    p.drawPixmap(imgRect, *thumbPix);
+                const QPixmap scaled = scaledOrFallback(thumbKey, *thumbPix);
+                drawRotatedPixmap(p, imgRect, scaled, turns);
             }
             drawImageFrame(p, imgRect);
         } else {
@@ -1841,7 +1887,7 @@ struct ContactSheetImpl {
         p.setFont(previewHintFont.font);
         drawTextLeftVC(p, QRect(infoX, bar.y() + 36, std::max(40, bar.width() - 2 * infoX), 20),
                        previewHintFont.metrics, QColor(0xC0, 0xC0, 0xC0),
-                       QStringLiteral("←/→: Next · P: Pick · Enter: Develop"));
+                       QStringLiteral("←/→: Next · R: Rotate · P: Pick · Enter: Develop"));
     }
 };
 
@@ -2154,6 +2200,11 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
             d->navigatePreview(+1);
             return;
         }
+        if (key == Qt::Key_R) {
+            if (!event->isAutoRepeat() && d->currentRow >= 0)
+                emit rotateRequested(d->currentRow, mods.testFlag(Qt::ShiftModifier) ? -1 : +1);
+            return;
+        }
         if (key == Qt::Key_P) {
             if (!event->isAutoRepeat() && d->currentRow >= 0)
                 togglePickAt(d->currentRow);
@@ -2168,6 +2219,20 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
                 emit rowActivated(row);
             return;
         }
+        return;
+    }
+
+    if (key == Qt::Key_R) {
+        if (event->isAutoRepeat()) {
+            event->accept();
+            return;
+        }
+        if (d->currentRow >= 0) {
+            emit rotateRequested(d->currentRow, mods.testFlag(Qt::ShiftModifier) ? -1 : +1);
+            event->accept();
+            return;
+        }
+        QAbstractScrollArea::keyPressEvent(event);
         return;
     }
 
@@ -2563,6 +2628,24 @@ void ContactSheetWidget::updateItemEdited(const QString& path, bool edited)
     }
     if (changed)
         viewport()->update();
+}
+
+void ContactSheetWidget::setRotations(const QHash<QString, int>& rotations)
+{
+    if (!d)
+        return;
+    d->rotations.clear();
+    for (auto it = rotations.constBegin(); it != rotations.constEnd(); ++it) {
+        const int turns = ((it.value() % 4) + 4) % 4;
+        if (turns != 0)
+            d->rotations.insert(QFileInfo(it.key()).absoluteFilePath(), turns);
+    }
+    viewport()->update();
+}
+
+QHash<QString, int> ContactSheetWidget::rotations() const
+{
+    return d ? d->rotations : QHash<QString, int>();
 }
 
 QPoint ContactSheetWidget::cellCenterGlobal(int row) const

@@ -3,6 +3,7 @@
 
 #include <QAbstractScrollArea>
 #include <QColor>
+#include <QHash>
 #include <QImage>
 #include <QList>
 #include <QPixmap>
@@ -67,6 +68,11 @@ public:
     void setEditedPaths(const QSet<QString>& editedPaths);
     void updateItemEdited(const QString& path, bool edited);
 
+    // Per-photo display rotation in quarter turns clockwise (0..3), so direct
+    // TABLE rotations and sessions opened in DEVELOP show the same orientation.
+    void setRotations(const QHash<QString, int>& rotations);
+    QHash<QString, int> rotations() const;
+
     // Hold-to-preview (Space) overlay over the contact sheet. Shows the cached
     // thumbnail immediately and fades in a screen-sized background decode.
     void startPreview();
@@ -82,6 +88,7 @@ signals:
     void currentRowChanged(int row);
     void rowActivated(int row);
     void pickToggled(const QString& path, bool picked);
+    void rotateRequested(int row, int direction);
     void contextMenuRequested(int row, const QPoint& globalPos);
     void columnsChanged(int columns);
 

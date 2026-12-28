@@ -16,6 +16,7 @@ class FilmstripDelegate;
 class ThumbTask;
 class QImage;
 class QListView;
+class QSlider;
 class QThreadPool;
 
 // Thin horizontal filmstrip (96px) for the bottom of the main window.
@@ -82,6 +83,7 @@ private:
     void pumpThumbnails();
     void centerOnRow(int row);
     void scheduleCenter();
+    void syncScrollSlider();
     void setHoverRow(int row);
     int visiblePageStep() const;
 
@@ -96,6 +98,7 @@ private:
     FilmstripModel* m_model = nullptr;
     FilmstripDelegate* m_delegate = nullptr;
     QListView* m_view = nullptr;
+    QSlider* m_scrollSlider = nullptr;
     QThreadPool* m_pool = nullptr;
     QCache<QString, QPixmap> m_cache;
     QHash<QString, QPixmap> m_overrides; // edited previews by absolute path

@@ -566,6 +566,27 @@ static void testSortImageFiles()
         CHECK(gotA == gotB);
         CHECK(gotA == want);
     }
+
+    // _edited copies group immediately after their original, never before it.
+    {
+        const QStringList got = sortImageFiles({
+            QStringLiteral("/photos/R0010261_edited.jpg"),
+            QStringLiteral("/photos/R0010262.JPG"),
+            QStringLiteral("/photos/R0010260_edited.jpg"),
+            QStringLiteral("/photos/R0010261.JPG"),
+            QStringLiteral("/photos/R0010260.JPG"),
+            QStringLiteral("/photos/R0010261_EDITED.JPG"),
+        });
+        const QStringList want = {
+            QStringLiteral("/photos/R0010260.JPG"),
+            QStringLiteral("/photos/R0010260_edited.jpg"),
+            QStringLiteral("/photos/R0010261.JPG"),
+            QStringLiteral("/photos/R0010261_EDITED.JPG"),
+            QStringLiteral("/photos/R0010261_edited.jpg"),
+            QStringLiteral("/photos/R0010262.JPG"),
+        };
+        CHECK(got == want);
+    }
 }
 
 static void testConcurrency()

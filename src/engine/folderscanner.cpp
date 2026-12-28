@@ -31,6 +31,27 @@ QString folderKey(const QString& path)
     return QFileInfo(path).fileName();
 }
 
+struct SortName {
+    QString base;
+    QString name;
+    bool edited = false;
+};
+
+SortName splitSortName(const QString& fileName)
+{
+    SortName out;
+    out.name = fileName;
+    const QFileInfo fi(fileName);
+    QString base = fi.completeBaseName();
+    static const QString editedSuffix = QStringLiteral("_edited");
+    if (base.endsWith(editedSuffix, Qt::CaseInsensitive)) {
+        out.edited = true;
+        base.chop(editedSuffix.size());
+    }
+    out.base = base;
+    return out;
+}
+
 } // namespace
 
 FolderScanCancel::FolderScanCancel()
@@ -115,9 +136,16 @@ QStringList sortImageFiles(QStringList files)
     collator.setCaseSensitivity(Qt::CaseInsensitive);
 
     std::sort(files.begin(), files.end(), [&collator](const QString& a, const QString& b) {
-        const QString aName = folderKey(a);
-        const QString bName = folderKey(b);
-        const int cmp = collator.compare(aName, bName);
+        const SortName aSort = splitSortName(folderKey(a));
+        const SortName bSort = splitSortName(folderKey(b));
+        int cmp = collator.compare(aSort.base, bSort.base);
+        if (cmp != 0)
+            return cmp < 0;
+        // Original always precedes its _edited.jpg copy, which stays right
+        // after the original instead of sorting before it on ASCII '_' < '.'.
+        if (aSort.edited != bSort.edited)
+            return !aSort.edited;
+        cmp = collator.compare(aSort.name, bSort.name);
         if (cmp != 0)
             return cmp < 0;
         return a < b;

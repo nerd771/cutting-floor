@@ -42,6 +42,8 @@ private:
     void applyFormatUi(bool keepNonPngQuality);
     void updateSummary();
     void updateSizeChoices();
+    void updateQuickSizeButtons();
+    void selectLongEdgePreset(int px);
     void browse();
     QString suggestedPathForFormat(const QString& ext) const;
     QString currentFormatId() const;
@@ -59,6 +61,9 @@ private:
     bool m_updating = false;
 
     QComboBox* m_formatCombo = nullptr;
+    QPushButton* m_quickOriginalBtn = nullptr;
+    QPushButton* m_quick2048Btn = nullptr;
+    QPushButton* m_quick1600Btn = nullptr;
     QComboBox* m_sizeCombo = nullptr;
     QLineEdit* m_pathEdit = nullptr;
     QPushButton* m_browseBtn = nullptr;

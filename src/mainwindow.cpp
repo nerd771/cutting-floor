@@ -121,6 +121,15 @@ QPushButton* makeTableToggle(const QString& text, const QString& tip, QWidget* p
     return b;
 }
 
+cf::EditParams colorSettingsWithGeometry(const cf::EditParams& colorSource, const cf::EditParams& geometrySource)
+{
+    cf::EditParams p = colorSource;
+    p.quarterTurns = geometrySource.quarterTurns;
+    p.straighten = geometrySource.straighten;
+    p.crop = geometrySource.crop;
+    return p;
+}
+
 } // namespace
 
 // Compact custom title-bar buttons for the frameless window. Drawn by hand so
@@ -452,7 +461,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.4"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.5"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -770,7 +779,7 @@ QWidget* MainWindow::buildTableSidePanel()
     connect(m_clearPicksBtn, &QPushButton::clicked, this, &MainWindow::clearCurrentFolderPicks);
     il->addWidget(m_clearPicksBtn, 0, Qt::AlignLeft);
 
-    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · Hold Space: Preview\n· P: Mark"), info);
+    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · Hold Space: Preview\n· P: Mark · R: Rotate"), info);
     hint->setObjectName(QStringLiteral("tableHint"));
     hint->setWordWrap(true);
     il->addWidget(hint);
@@ -905,6 +914,36 @@ QWidget* MainWindow::buildLeftPanel()
 
     cl->addSpacing(4);
 
+    // COLOR — saturation, vibrance and compact RGBE/CCD colour balance
+    cl->addWidget(makeSectionLabel(QStringLiteral("COLOR")));
+    m_saturation = new ParamSlider(QStringLiteral("Saturation"), -100, 100, 0, content);
+    m_saturation->setFixedHeight(kRow);
+    m_saturation->setToolTip(QStringLiteral("Global colour saturation (−100 = monochrome, +100 = vivid)"));
+    cl->addWidget(m_saturation);
+    m_vibrance = new ParamSlider(QStringLiteral("Vibrance"), -100, 100, 0, content);
+    m_vibrance->setFixedHeight(kRow);
+    m_vibrance->setToolTip(QStringLiteral("Saturation weighted toward muted colours — protects already saturated areas"));
+    cl->addWidget(m_vibrance);
+    m_colorCyan = new ParamSlider(QStringLiteral("Cyan"), -100, 100, 0, content);
+    m_colorCyan->setFixedHeight(kRow);
+    m_colorCyan->setToolTip(QStringLiteral("Cyan ↔ warm balance: positive cools yellow casts, negative warms cyan shadows"));
+    cl->addWidget(m_colorCyan);
+    m_colorGreen = new ParamSlider(QStringLiteral("Green"), -100, 100, 0, content);
+    m_colorGreen->setFixedHeight(kRow);
+    m_colorGreen->setToolTip(QStringLiteral("Green ↔ magenta balance: negative removes green RGBE casts, positive adds green"));
+    cl->addWidget(m_colorGreen);
+    m_colorRed = new ParamSlider(QStringLiteral("Red"), -100, 100, 0, content);
+    m_colorRed->setFixedHeight(kRow);
+    m_colorRed->setToolTip(QStringLiteral("Red / skin-tone warmth balance: positive enriches reds, negative cools"));
+    cl->addWidget(m_colorRed);
+    bindSlider(m_saturation, [](cf::EditParams& p, int v) { p.saturation = v; }, false, fmtSigned);
+    bindSlider(m_vibrance, [](cf::EditParams& p, int v) { p.vibrance = v; }, false, fmtSigned);
+    bindSlider(m_colorCyan, [](cf::EditParams& p, int v) { p.colorCyan = v; }, false, fmtSigned);
+    bindSlider(m_colorGreen, [](cf::EditParams& p, int v) { p.colorGreen = v; }, false, fmtSigned);
+    bindSlider(m_colorRed, [](cf::EditParams& p, int v) { p.colorRed = v; }, false, fmtSigned);
+
+    cl->addSpacing(4);
+
     // CROP
     auto* cropHead = new QHBoxLayout;
     cropHead->setSpacing(6);
@@ -970,6 +1009,21 @@ QWidget* MainWindow::buildLeftPanel()
     rotRow->addWidget(m_straighten, 1);
     cl->addLayout(rotRow);
     bindSlider(m_straighten, [](cf::EditParams& p, int v) { p.straighten = v / 10.0; }, true, fmtDeg, true);
+
+    cl->addSpacing(4);
+
+    // LENS & SENSOR — defringe and chroma-only noise reduction
+    cl->addWidget(makeSectionLabel(QStringLiteral("LENS / SENSOR")));
+    m_defringe = new ParamSlider(QStringLiteral("Defringe"), 0, 100, 0, content);
+    m_defringe->setFixedHeight(kRow);
+    m_defringe->setToolTip(QStringLiteral("Suppress purple/violet and green halos only along high-contrast luminance edges (F828 chromatic aberration)"));
+    cl->addWidget(m_defringe);
+    m_chromaDenoise = new ParamSlider(QStringLiteral("Chroma NR"), 0, 100, 0, content);
+    m_chromaDenoise->setFixedHeight(kRow);
+    m_chromaDenoise->setToolTip(QStringLiteral("Soften colour noise in Cb/Cr only (YCbCr) — keeps luma sharp and luminance grain alive"));
+    cl->addWidget(m_chromaDenoise);
+    bindSlider(m_defringe, [](cf::EditParams& p, int v) { p.defringe = v; }, false, fmtPlain);
+    bindSlider(m_chromaDenoise, [](cf::EditParams& p, int v) { p.chromaDenoise = v; }, false, fmtPlain);
 
     cl->addSpacing(4);
 
@@ -1192,6 +1246,10 @@ void MainWindow::connectTableSignals()
         m_picksStore.save();
         updatePicksUi();
     });
+    connect(m_contactSheet, &ContactSheetWidget::rotateRequested, this, [this](int row, int direction) {
+        if (m_mode == AppMode::Table)
+            rotateTableRow(row, direction);
+    });
     connect(m_contactSheet, &ContactSheetWidget::contextMenuRequested, this, &MainWindow::showContactSheetMenu);
     connect(m_contactSheet, &ContactSheetWidget::columnsChanged, this, [this](int cols) {
         for (auto it = m_densityButtons.constBegin(); it != m_densityButtons.constEnd(); ++it)
@@ -1325,17 +1383,69 @@ bool MainWindow::isPathEditedForTable(const QString& path) const
     return QFileInfo::exists(cf::ImageIO::editedCopyPath(key));
 }
 
+int MainWindow::quarterTurnsForPath(const QString& path) const
+{
+    const QString key = QFileInfo(path).absoluteFilePath();
+    int turns = 0;
+    if (m_frame.ok && activePathKey() == key) {
+        turns = m_params.quarterTurns;
+    } else {
+        const auto it = m_sessions.constFind(key);
+        if (it != m_sessions.constEnd())
+            turns = it->params.quarterTurns;
+    }
+    return ((turns % 4) + 4) % 4;
+}
+
 void MainWindow::recomputeTableEditedPaths()
 {
     QSet<QString> edited;
+    QHash<QString, int> rotations;
     for (const QString& raw : m_files) {
         const QString key = QFileInfo(raw).absoluteFilePath();
         if (isPathEditedForTable(key))
             edited.insert(key);
+        const int turns = quarterTurnsForPath(key);
+        if (turns != 0)
+            rotations.insert(key, turns);
     }
     m_tableEditedPaths = edited;
-    if (m_contactSheet)
+    if (m_contactSheet) {
         m_contactSheet->setEditedPaths(edited);
+        m_contactSheet->setRotations(rotations);
+    }
+}
+
+void MainWindow::rotateTableRow(int row, int direction)
+{
+    if (row < 0 || row >= m_files.size() || m_exporting)
+        return;
+    const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
+    const int step = direction >= 0 ? 1 : 3;
+    if (m_frame.ok && activePathKey() == key && !m_cropMode) {
+        rotateQuarter(direction);
+        recomputeTableEditedPaths();
+        return;
+    }
+    auto it = m_sessions.find(key);
+    const cf::EditParams oldParams = it != m_sessions.constEnd() ? it->params : cf::EditParams{};
+    cf::EditParams next = oldParams;
+    next.quarterTurns = (next.quarterTurns + step) % 4;
+    next.crop = cf::ImagePipeline::rotatedCrop(next.crop, direction >= 0 ? 1 : -1);
+    if (it == m_sessions.constEnd())
+        it = m_sessions.insert(key, EditSession{});
+    EditSession& session = it.value();
+    session.undoStack.append(oldParams);
+    while (session.undoStack.size() > kUndoLimit)
+        session.undoStack.removeFirst();
+    session.params = next;
+    session.lastCommitted = next;
+    refreshThumbnailForPath(key);
+    recomputeTableEditedPaths();
+    showToast(QStringLiteral("%1 · %2")
+                  .arg(direction >= 0 ? QStringLiteral("Rotated +90°") : QStringLiteral("Rotated −90°"),
+                       QFileInfo(key).fileName()),
+              1600);
 }
 
 void MainWindow::refreshFilmstripPicks()
@@ -1505,8 +1615,13 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     QAction* pickAct = menu.addAction(picked ? QStringLiteral("Unpick Frame (P)") : QStringLiteral("Pick Frame (P)"));
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
+    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe and denoise — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
+    QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
+    pasteNoCropAct->setEnabled(m_hasNoCropClipboard);
+    pasteNoCropAct->setToolTip(QStringLiteral("Paste colour/tone settings only — keep this photo's crop and rotation"));
     QAction* saveAct = menu.addAction(QStringLiteral("Save Copy"));
     saveAct->setEnabled(!m_exporting && !m_cropMode);
     menu.addSeparator();
@@ -1523,9 +1638,13 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     else if (chosen == pickAct)
         togglePickForPath(key);
     else if (chosen == copyAct)
-        copySettingsFromRow(row);
+        copySettingsFromRow(row, true);
+    else if (chosen == copyNoCropAct)
+        copySettingsFromRow(row, false);
     else if (chosen == pasteAct)
-        pasteSettingsToRows({row});
+        pasteSettingsToRows({row}, false);
+    else if (chosen == pasteNoCropAct)
+        pasteSettingsToRows({row}, true);
     else if (chosen == saveAct)
         saveSelectedCopies({row});
     else if (chosen == removeAct)
@@ -2268,12 +2387,23 @@ void MainWindow::refreshThumbnailForPath(const QString& path)
     });
 }
 
-void MainWindow::copySettingsFromRow(int row)
+void MainWindow::copySettingsFromRow(int row, bool includeGeometry)
 {
     if (row < 0 || row >= m_files.size())
         return;
     const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
-    m_clipboardParams = paramsForPath(key);
+    const cf::EditParams source = paramsForPath(key);
+    if (!includeGeometry) {
+        cf::EditParams colorOnly = source;
+        colorOnly.quarterTurns = 0;
+        colorOnly.straighten = 0.0;
+        colorOnly.crop = QRectF(0.0, 0.0, 1.0, 1.0);
+        m_clipboardNoCropParams = colorOnly;
+        m_hasNoCropClipboard = true;
+        showToast(QStringLiteral("Colour settings copied (no crop) from %1").arg(QFileInfo(key).fileName()), 2300);
+        return;
+    }
+    m_clipboardParams = source;
     m_hasClipboard = true;
     if (m_frame.ok && activePathKey() == key) {
         m_clipboardRatioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
@@ -2289,9 +2419,11 @@ void MainWindow::pasteSettingsToSelected()
     pasteSettingsToRows(m_filmstrip->selectedRows());
 }
 
-void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn)
+void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn, bool noCrop)
 {
-    if (!m_hasClipboard || rowsIn.isEmpty())
+    if (noCrop ? !m_hasNoCropClipboard : !m_hasClipboard)
+        return;
+    if (rowsIn.isEmpty())
         return;
     QList<int> rows;
     for (int r : rowsIn) {
@@ -2300,6 +2432,7 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn)
     }
     if (rows.isEmpty())
         return;
+    const cf::EditParams source = noCrop ? m_clipboardNoCropParams : m_clipboardParams;
     const int pastedRatio = (cropIsFull(m_clipboardParams.crop) && m_clipboardRatioIndex == 1) ? 1 : 0;
     const QString activeKey = activePathKey();
     int applied = 0;
@@ -2311,31 +2444,34 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn)
             commitPendingUndo();
             if (m_cropMode)
                 exitCropMode(false);
-            if (m_params == m_clipboardParams) {
+            const cf::EditParams target = noCrop ? colorSettingsWithGeometry(source, m_params) : source;
+            if (m_params == target) {
                 ++applied;
                 continue;
             }
             pushDiscreteUndo();
-            m_params = m_clipboardParams;
+            m_params = target;
             m_lastCommittedParams = m_params;
             m_pickMode = ImageCanvas::PickMode::None;
             m_canvas->setPickMode(ImageCanvas::PickMode::None);
             m_syncingUi = true;
             syncControlsFromParams();
-            if (m_cropRatioCombo) {
+            if (!noCrop && m_cropRatioCombo) {
                 const QSignalBlocker b(m_cropRatioCombo);
                 m_cropRatioCombo->setCurrentIndex(pastedRatio);
             }
-            m_canvas->setCropAspect(aspectForRatio(pastedRatio));
+            if (!noCrop)
+                m_canvas->setCropAspect(aspectForRatio(pastedRatio));
             m_syncingUi = false;
-            rebuildImage(true);
+            rebuildImage(!noCrop);
             updateInfoBar();
             updateActionStates();
             ++applied;
         } else {
             auto it = m_sessions.find(key);
             const cf::EditParams oldParams = it != m_sessions.constEnd() ? it->params : cf::EditParams{};
-            if (oldParams == m_clipboardParams) {
+            const cf::EditParams target = noCrop ? colorSettingsWithGeometry(source, oldParams) : source;
+            if (oldParams == target) {
                 ++applied;
                 continue;
             }
@@ -2345,9 +2481,10 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn)
             s.undoStack.append(oldParams);
             while (s.undoStack.size() > kUndoLimit)
                 s.undoStack.removeFirst();
-            s.params = m_clipboardParams;
-            s.lastCommitted = m_clipboardParams;
-            s.ratioIndex = pastedRatio;
+            s.params = target;
+            s.lastCommitted = target;
+            if (!noCrop)
+                s.ratioIndex = pastedRatio;
             refreshThumbnailForPath(key);
             ++applied;
         }
@@ -2355,8 +2492,13 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn)
     updateActionStates();
     if (m_mode == AppMode::Table)
         recomputeTableEditedPaths();
-    showToast(applied == 1 ? QStringLiteral("Settings pasted to 1 photo")
-                           : QStringLiteral("Settings pasted to %1 photos").arg(applied), 2500);
+    if (noCrop) {
+        showToast(applied == 1 ? QStringLiteral("Settings pasted without crop to 1 photo")
+                               : QStringLiteral("Settings pasted without crop to %1 photos").arg(applied), 2500);
+    } else {
+        showToast(applied == 1 ? QStringLiteral("Settings pasted to 1 photo")
+                               : QStringLiteral("Settings pasted to %1 photos").arg(applied), 2500);
+    }
 }
 
 void MainWindow::showPhotoContextMenu(int clickedRow, const QPoint& globalPos)
@@ -2399,8 +2541,14 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     menu.ensurePolished();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
+    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
+    copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe and denoise — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
+    QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
+    pasteNoCropAct->setEnabled(m_hasNoCropClipboard);
+    pasteNoCropAct->setToolTip(QStringLiteral("Paste colour/tone settings only — keep this photo's crop and rotation"));
     menu.addSeparator();
     QAction* saveAct = menu.addAction(n > 1 ? QStringLiteral("Save Copy (%1 photos)").arg(n) : QStringLiteral("Save Copy"));
     saveAct->setEnabled(!m_exporting && !m_cropMode);
@@ -2430,9 +2578,13 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     if (!chosen)
         return;
     if (chosen == copyAct)
-        copySettingsFromRow(clickedRow);
+        copySettingsFromRow(clickedRow, true);
+    else if (chosen == copyNoCropAct)
+        copySettingsFromRow(clickedRow, false);
     else if (chosen == pasteAct)
-        pasteSettingsToRows(targets);
+        pasteSettingsToRows(targets, false);
+    else if (chosen == pasteNoCropAct)
+        pasteSettingsToRows(targets, true);
     else if (chosen == saveAct)
         saveSelectedCopies(targets);
     else if (chosen == removeAct)
@@ -2830,7 +2982,9 @@ void MainWindow::updateActionStates()
 
     // Editable controls
     const bool editable = loaded && !m_cropMode;
-    for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_blackPoint, m_whitePoint, m_temp, m_tint}) {
+    for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_blackPoint, m_whitePoint,
+                           m_temp, m_tint, m_saturation, m_vibrance, m_colorCyan, m_colorGreen, m_colorRed,
+                           m_defringe, m_chromaDenoise}) {
         if (s)
             s->setEnabled(loaded);
     }
@@ -3038,6 +3192,13 @@ void MainWindow::syncControlsFromParams()
     setSlider(m_whitePoint, m_params.whitePoint);
     setSlider(m_temp, m_params.temp);
     setSlider(m_tint, m_params.tint);
+    setSlider(m_saturation, m_params.saturation);
+    setSlider(m_vibrance, m_params.vibrance);
+    setSlider(m_colorCyan, m_params.colorCyan);
+    setSlider(m_colorGreen, m_params.colorGreen);
+    setSlider(m_colorRed, m_params.colorRed);
+    setSlider(m_defringe, m_params.defringe);
+    setSlider(m_chromaDenoise, m_params.chromaDenoise);
     setSlider(m_bwPunch, m_params.bwPunch);
     setSlider(m_bwCrush, m_params.bwCrush);
     setSlider(m_bwGrain, m_params.bwGrain);
@@ -4066,6 +4227,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                 m_contactSheet->navigatePreview(+1);
                 return true;
             }
+            if (key == Qt::Key_R) {
+                if (autoRepeat)
+                    return true;
+                if (m_contactSheet->currentRow() >= 0)
+                    rotateTableRow(m_contactSheet->currentRow(), shift ? -1 : +1);
+                return true;
+            }
             if (key == Qt::Key_P && !shift) {
                 if (autoRepeat)
                     return true;
@@ -4082,6 +4250,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                     openInDevelop(row);
                 return true;
             }
+            return true;
+        }
+        if (key == Qt::Key_R) {
+            if (autoRepeat)
+                return true;
+            if (m_contactSheet->currentRow() >= 0)
+                rotateTableRow(m_contactSheet->currentRow(), shift ? -1 : +1);
             return true;
         }
         if (key == Qt::Key_P && !shift) {

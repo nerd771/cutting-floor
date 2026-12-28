@@ -21,6 +21,15 @@ struct EditParams {
     int temp = 0; // -100..100  cool/blue .. warm/yellow
     int tint = 0; // -100..100  green .. magenta
 
+    int saturation = 0; // -100..100  global colour saturation
+    int vibrance = 0;   // -100..100  muted-colour weighted saturation
+    int colorCyan = 0;  // -100..100  cyan/blue .. warm/yellow balance
+    int colorGreen = 0; // -100..100  green .. magenta balance
+    int colorRed = 0;   // -100..100  red/skin warmth balance
+
+    int defringe = 0;      // 0..100 local purple/green edge fringe suppression
+    int chromaDenoise = 0; // 0..100 soft Cb/Cr blur in YCbCr, luma untouched
+
     int quarterTurns = 0;     // 0..3, clockwise, applied to EXIF-oriented base
     double straighten = 0.0;  // -45..45 degrees, positive = clockwise
     QRectF crop{0.0, 0.0, 1.0, 1.0}; // normalised rectangle in straightened space
@@ -38,6 +47,9 @@ struct EditParams {
             && highlights == o.highlights && shadows == o.shadows
             && blackPoint == o.blackPoint && whitePoint == o.whitePoint
             && temp == o.temp && tint == o.tint
+            && saturation == o.saturation && vibrance == o.vibrance
+            && colorCyan == o.colorCyan && colorGreen == o.colorGreen && colorRed == o.colorRed
+            && defringe == o.defringe && chromaDenoise == o.chromaDenoise
             && quarterTurns == o.quarterTurns
             && qFuzzyCompare(straighten + 1.0, o.straighten + 1.0)
             && qFuzzyCompare(crop.x() + 1.0, o.crop.x() + 1.0)

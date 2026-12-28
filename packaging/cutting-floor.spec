@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.4.0
+Version:        1.5.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
@@ -50,6 +50,11 @@ DEVELOP is the full editor. Cutting Floor 1.4 adds a hold-Space Quick Look
 preview on TABLE with background screen-sized decoding, neighbour prefetch,
 keyboard navigation and pick/develop actions while held, plus crisper,
 higher-contrast film strip typography and spacing clear of the perforations.
+Cutting Floor 1.5 adds direct R / Shift+R rotation on TABLE and in Quick Look,
+original-before-_edited folder sorting, Saturation / Vibrance with Cyan / Green
+/ Red colour-balance shifts, Defringe and chroma-only noise reduction,
+quick Original / 2048 / 1600 px presets in Export As, Copy/Paste Settings
+(No Crop), and a quick horizontal scroll slider below the DEVELOP filmstrip.
 
 %prep
 %autosetup
@@ -75,6 +80,23 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.5.0-1
+- Add quick horizontal scroll slider below the DEVELOP filmstrip, synced
+  with smooth pixel scrolling
+- Add compact Long edge Original / 2048 px / 1600 px presets to Export As
+  (smooth downscale, never upscales; 2048 px added to resolution list)
+- Add Copy Settings (No Crop) and Paste Settings (No Crop) to filmstrip and
+  TABLE context menus, preserving each photo's crop and rotation
+- Allow direct R / Shift+R quarter-turn rotation on TABLE and while holding
+  Space in Quick Look; rotated thumbnails, overlay and DEVELOP session agree
+- Fix natural folder sorting so originals always precede _edited copies and
+  each _edited copy stays immediately after its original
+- Add Saturation, Vibrance and Cyan / Green / Red colour balance sliders for
+  CCD/RGBE casts; add Defringe (local purple/green edge halo suppression) and
+  Chroma NR (YCbCr Cb/Cr soft blur keeping luma and luminance grain sharp)
+- Add engine tests for colour controls, defringe, chroma denoise and _edited
+  sorting; bump version to 1.5.0, update README/spec/screenshots
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.4.0-1
 - Add hold-Space Quick Look preview overlay on TABLE: instant cached-thumbnail
   first frame, background DCT-scaled 1920 px fade-in with neighbour prefetch,

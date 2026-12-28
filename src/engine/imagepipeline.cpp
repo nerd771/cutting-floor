@@ -283,6 +283,263 @@ bool solveWhiteBalance(double R, double G, double B, int& tempOut, int& tintOut)
     return true;
 }
 
+// Chroma-only denoise: convert to YCbCr, box-blur Cb/Cr (separable, luma is
+// never touched/mixed), blend with the original chroma according to strength.
+QImage applyChromaDenoise(const QImage& src, int strength)
+{
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const double amount = std::clamp(strength, 1, 100) / 100.0;
+    const int radius = 3;
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uchar> cb(total), cr(total), tmpCb(total), tmpCr(total), blurCb(total), blurCr(total);
+
+    for (int y = 0; y < h; ++y) {
+        const uchar* s = src.constScanLine(y);
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x, s += 3) {
+            const double R = s[0];
+            const double G = s[1];
+            const double B = s[2];
+            cb[row + static_cast<size_t>(x)] = clampByteFromDouble(-0.168736 * R - 0.331264 * G + 0.5 * B + 128.0);
+            cr[row + static_cast<size_t>(x)] = clampByteFromDouble(0.5 * R - 0.418688 * G - 0.081312 * B + 128.0);
+        }
+    }
+
+    auto boxBlurH = [&](const std::vector<uchar>& in, std::vector<uchar>& out) {
+        for (int y = 0; y < h; ++y) {
+            const uchar* srow = in.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            uchar* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            int sum = 0;
+            int count = 0;
+            const int last = std::min(radius, w - 1);
+            for (int k = 0; k <= last; ++k) {
+                sum += srow[k];
+                ++count;
+            }
+            for (int x = 0; x < w; ++x) {
+                drow[x] = static_cast<uchar>((sum + count / 2) / count);
+                const int rem = x - radius;
+                if (rem >= 0) {
+                    sum -= srow[rem];
+                    --count;
+                }
+                const int add = x + radius + 1;
+                if (add < w) {
+                    sum += srow[add];
+                    ++count;
+                }
+            }
+        }
+    };
+    auto boxBlurV = [&](const std::vector<uchar>& in, std::vector<uchar>& out) {
+        // Row-major sliding window across all columns at once: sums stay in
+        // L1 cache instead of walking a column with stride w.
+        std::vector<int> sums(static_cast<size_t>(w), 0);
+        std::vector<int> counts(static_cast<size_t>(w), 0);
+        const int last = std::min(radius, h - 1);
+        for (int k = 0; k <= last; ++k) {
+            const uchar* row = in.data() + static_cast<size_t>(k) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                sums[static_cast<size_t>(x)] += row[x];
+                ++counts[static_cast<size_t>(x)];
+            }
+        }
+        for (int y = 0; y < h; ++y) {
+            uchar* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+            for (int x = 0; x < w; ++x)
+                drow[x] = static_cast<uchar>((sums[static_cast<size_t>(x)] + counts[static_cast<size_t>(x)] / 2)
+                                             / counts[static_cast<size_t>(x)]);
+            const int rem = y - radius;
+            if (rem >= 0) {
+                const uchar* rrow = in.data() + static_cast<size_t>(rem) * static_cast<size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    sums[static_cast<size_t>(x)] -= rrow[x];
+                    --counts[static_cast<size_t>(x)];
+                }
+            }
+            const int add = y + radius + 1;
+            if (add < h) {
+                const uchar* arow = in.data() + static_cast<size_t>(add) * static_cast<size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    sums[static_cast<size_t>(x)] += arow[x];
+                    ++counts[static_cast<size_t>(x)];
+                }
+            }
+        }
+    };
+
+    boxBlurH(cb, tmpCb);
+    boxBlurH(cr, tmpCr);
+    boxBlurV(tmpCb, blurCb);
+    boxBlurV(tmpCr, blurCr);
+
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    const float keep = 1.0f - static_cast<float>(amount);
+    const float take = static_cast<float>(amount);
+    auto toByte = [](float v) {
+        const int i = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
+        return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
+    };
+    for (int y = 0; y < h; ++y) {
+        const uchar* s = src.constScanLine(y);
+        uchar* d = out.scanLine(y);
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            const size_t i = row + static_cast<size_t>(x);
+            const float cbOrig = static_cast<float>(cb[i]) - 128.0f;
+            const float crOrig = static_cast<float>(cr[i]) - 128.0f;
+            const float cbValue = keep * cbOrig + take * (static_cast<float>(blurCb[i]) - 128.0f);
+            const float crValue = keep * crOrig + take * (static_cast<float>(blurCr[i]) - 128.0f);
+            const float Y = 0.299f * s[0] + 0.587f * s[1] + 0.114f * s[2];
+            d[0] = toByte(Y + 1.402f * crValue);
+            d[1] = toByte(Y - 0.344136f * cbValue - 0.714136f * crValue);
+            d[2] = toByte(Y + 1.772f * cbValue);
+        }
+    }
+    return out;
+}
+
+// Defringe: suppress only purple/violet and green chroma halos that sit on
+// high-contrast luminance boundaries; luma is preserved, flat colours untouched.
+QImage applyDefringe(const QImage& src, int strength)
+{
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const double amount = std::clamp(strength, 1, 100) / 100.0;
+    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uchar> luma(total);
+    for (int y = 0; y < h; ++y) {
+        const uchar* s = src.constScanLine(y);
+        const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x, s += 3)
+            luma[row + static_cast<size_t>(x)] = static_cast<uchar>((54 * s[0] + 183 * s[1] + 19 * s[2]) >> 8);
+    }
+
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    for (int y = 0; y < h; ++y) {
+        const uchar* s = src.constScanLine(y);
+        uchar* d = out.scanLine(y);
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            const int R = s[0];
+            const int G = s[1];
+            const int B = s[2];
+            const int purple = std::min(R - G, B - G);
+            const int green = G - std::max(R, B);
+            const int cast = std::max(purple, green);
+            if (cast <= 4) {
+                d[0] = static_cast<uchar>(R);
+                d[1] = static_cast<uchar>(G);
+                d[2] = static_cast<uchar>(B);
+                continue;
+            }
+            int minY = 255;
+            int maxY = 0;
+            const int y0 = std::max(0, y - 1);
+            const int y1 = std::min(h - 1, y + 1);
+            const int x0 = std::max(0, x - 1);
+            const int x1 = std::min(w - 1, x + 1);
+            for (int yy = y0; yy <= y1; ++yy) {
+                const uchar* lrow = luma.data() + static_cast<size_t>(yy) * static_cast<size_t>(w);
+                for (int xx = x0; xx <= x1; ++xx) {
+                    const int v = lrow[xx];
+                    if (v < minY)
+                        minY = v;
+                    if (v > maxY)
+                        maxY = v;
+                }
+            }
+            const int range = maxY - minY;
+            if (range < 24) {
+                d[0] = static_cast<uchar>(R);
+                d[1] = static_cast<uchar>(G);
+                d[2] = static_cast<uchar>(B);
+                continue;
+            }
+            const double edge = std::clamp((range - 24) / 56.0, 0.0, 1.0);
+            const double castAmt = std::clamp((cast - 4) / 28.0, 0.0, 1.0);
+            const double desat = std::clamp(amount * edge * castAmt * 0.95, 0.0, 1.0);
+            const double Y = (54.0 * R + 183.0 * G + 19.0 * B) / 256.0;
+            d[0] = clampByteFromDouble(R + (Y - R) * desat);
+            d[1] = clampByteFromDouble(G + (Y - G) * desat);
+            d[2] = clampByteFromDouble(B + (Y - B) * desat);
+        }
+    }
+    return out;
+}
+
+// Saturation, vibrance and the three compact colour-balance shifts for old
+// RGBE / CCD colour quirks (cyan, green, red axes).
+QImage applyColorGrade(const QImage& src, const EditParams& p)
+{
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const float satParam = std::clamp(p.saturation, -100, 100) / 100.0f;
+    const float vibParam = std::clamp(p.vibrance, -100, 100) / 100.0f;
+    const float c = std::clamp(p.colorCyan, -100, 100) / 100.0f;
+    const float g = std::clamp(p.colorGreen, -100, 100) / 100.0f;
+    const float r = std::clamp(p.colorRed, -100, 100) / 100.0f;
+    const bool casts = c != 0.0f || g != 0.0f || r != 0.0f;
+    const float gainR = (1.0f - 0.18f * c) * (1.0f - 0.05f * g) * (1.0f + 0.25f * r);
+    const float gainG = (1.0f + 0.06f * c) * (1.0f + 0.22f * g) * (1.0f - 0.04f * r);
+    const float gainB = (1.0f + 0.14f * c) * (1.0f - 0.05f * g) * (1.0f - 0.10f * r);
+    const float satFactor = 1.0f + satParam * (satParam >= 0.0f ? 0.90f : 1.0f);
+    const bool saturationOn = satParam != 0.0f || vibParam != 0.0f;
+    auto toByte = [](float v) {
+        const int i = static_cast<int>(v + (v >= 0.0f ? 0.5f : -0.5f));
+        return static_cast<uchar>(i < 0 ? 0 : (i > 255 ? 255 : i));
+    };
+
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    for (int y = 0; y < h; ++y) {
+        const uchar* s = src.constScanLine(y);
+        uchar* d = out.scanLine(y);
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            float R = s[0];
+            float G = s[1];
+            float B = s[2];
+            if (casts) {
+                R *= gainR;
+                G *= gainG;
+                B *= gainB;
+                R = R < 0.0f ? 0.0f : (R > 255.0f ? 255.0f : R);
+                G = G < 0.0f ? 0.0f : (G > 255.0f ? 255.0f : G);
+                B = B < 0.0f ? 0.0f : (B > 255.0f ? 255.0f : B);
+            }
+            if (saturationOn) {
+                const float luma = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+                const float mx = std::max(R, std::max(G, B));
+                const float mn = std::min(R, std::min(G, B));
+                const float chroma = (mx - mn) * (1.0f / 255.0f);
+                float vibAmt = vibParam;
+                if (vibAmt > 0.0f)
+                    vibAmt *= (1.0f - 0.70f * chroma);
+                float factor = satFactor * (1.0f + vibAmt);
+                factor = factor < 0.0f ? 0.0f : (factor > 2.5f ? 2.5f : factor);
+                R = luma + (R - luma) * factor;
+                G = luma + (G - luma) * factor;
+                B = luma + (B - luma) * factor;
+            }
+            d[0] = toByte(R);
+            d[1] = toByte(G);
+            d[2] = toByte(B);
+        }
+    }
+    return out;
+}
+
 QImage applyColorPath(const QImage& src, const EditParams& p)
 {
     const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
@@ -334,7 +591,27 @@ QImage applyColorPath(const QImage& src, const EditParams& p)
             d[2] = lb[s[2]];
         }
     }
-    return out;
+
+    QImage graded = std::move(out);
+    if (p.chromaDenoise > 0) {
+        QImage next = applyChromaDenoise(graded, p.chromaDenoise);
+        if (next.isNull())
+            return QImage();
+        graded = std::move(next);
+    }
+    if (p.defringe > 0) {
+        QImage next = applyDefringe(graded, p.defringe);
+        if (next.isNull())
+            return QImage();
+        graded = std::move(next);
+    }
+    if (p.saturation != 0 || p.vibrance != 0 || p.colorCyan != 0 || p.colorGreen != 0 || p.colorRed != 0) {
+        QImage next = applyColorGrade(graded, p);
+        if (next.isNull())
+            return QImage();
+        graded = std::move(next);
+    }
+    return graded;
 }
 
 QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainScale)
@@ -575,7 +852,9 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
 
     if (!p.bw) {
         if (p.brightness == 0 && p.contrast == 0 && p.highlights == 0 && p.shadows == 0
-            && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0) {
+            && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0
+            && p.saturation == 0 && p.vibrance == 0 && p.colorCyan == 0 && p.colorGreen == 0
+            && p.colorRed == 0 && p.defringe == 0 && p.chromaDenoise == 0) {
             return src; // shallow copy, already RGB888
         }
         return applyColorPath(src, p);

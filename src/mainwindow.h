@@ -126,6 +126,8 @@ private:
     QList<ContactSheetItem> buildContactSheetItems() const;
     void recomputeTableEditedPaths();
     bool isPathEditedForTable(const QString& path) const;
+    int quarterTurnsForPath(const QString& path) const;
+    void rotateTableRow(int row, int direction);
     void refreshFilmstripPicks();
     void updatePicksUi();
     void updateTableHeader();
@@ -137,7 +139,7 @@ private:
     void setTableFilter(ContactSheetWidget::FilterMode mode);
     void setTableSheetMode(ContactSheetWidget::SheetMode mode);
     void showContactSheetMenu(int row, const QPoint& globalPos);
-    void pasteSettingsToRows(const QList<int>& rows);
+    void pasteSettingsToRows(const QList<int>& rows, bool noCrop = false);
 
     QString activePathKey() const;
     void saveCurrentSession();
@@ -147,7 +149,7 @@ private:
     void scheduleActiveThumbnailUpdate();
     void updateActiveThumbnailNow();
     void refreshThumbnailForPath(const QString& path);
-    void copySettingsFromRow(int row);
+    void copySettingsFromRow(int row, bool includeGeometry = true);
     void pasteSettingsToSelected();
     void showPhotoContextMenu(int clickedRow, const QPoint& globalPos);
     void showCurrentPhotoActions();
@@ -289,6 +291,13 @@ private:
     ParamSlider* m_whitePoint = nullptr;
     ParamSlider* m_temp = nullptr;
     ParamSlider* m_tint = nullptr;
+    ParamSlider* m_saturation = nullptr;
+    ParamSlider* m_vibrance = nullptr;
+    ParamSlider* m_colorCyan = nullptr;
+    ParamSlider* m_colorGreen = nullptr;
+    ParamSlider* m_colorRed = nullptr;
+    ParamSlider* m_defringe = nullptr;
+    ParamSlider* m_chromaDenoise = nullptr;
     ParamSlider* m_straighten = nullptr;
     ParamSlider* m_bwPunch = nullptr;
     ParamSlider* m_bwCrush = nullptr;
@@ -372,6 +381,8 @@ private:
     bool m_hasClipboard = false;
     cf::EditParams m_clipboardParams;
     int m_clipboardRatioIndex = 0;
+    bool m_hasNoCropClipboard = false;
+    cf::EditParams m_clipboardNoCropParams;
     quint64 m_thumbTokenCounter = 0;
     QHash<QString, quint64> m_thumbTokens;
     bool m_syncingUi = false;

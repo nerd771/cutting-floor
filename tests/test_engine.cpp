@@ -443,6 +443,13 @@ static void testNeutralAndIdentity()
         p = def; p.whitePoint = 99; CHECK(!IP::isNeutral(p));
         p = def; p.temp = 1; CHECK(!IP::isNeutral(p));
         p = def; p.tint = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.saturation = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.vibrance = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.colorCyan = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.colorGreen = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.colorRed = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.defringe = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.chromaDenoise = 1; CHECK(!IP::isNeutral(p));
         p = def; p.quarterTurns = 1; CHECK(!IP::isNeutral(p));
         p = def; p.straighten = 0.5; CHECK(!IP::isNeutral(p));
         p = def; p.crop = QRectF(0.1, 0.1, 0.8, 0.8); CHECK(!IP::isNeutral(p));
@@ -3036,6 +3043,194 @@ static void testNonJpegAndCorrupt()
 }
 
 // ---------------------------------------------------------------------------
+// Colour controls, defringe and chroma denoise
+// ---------------------------------------------------------------------------
+
+static void testColorControls()
+{
+    section("colour controls / defringe / chroma denoise");
+
+    // Saturation and vibrance.
+    const QImage warm = makeFlat(24, 16, 180, 100, 70);
+    EditParams p;
+    p.saturation = 100;
+    const QImage satUp = IP::applyColor(warm, p);
+    auto chromaOf = [](const QImage& img, int x, int y) {
+        const uchar* px = img.constScanLine(y) + x * 3;
+        const int mx = std::max({int(px[0]), int(px[1]), int(px[2])});
+        const int mn = std::min({int(px[0]), int(px[1]), int(px[2])});
+        return mx - mn;
+    };
+    CHECK(satUp.format() == QImage::Format_RGB888);
+    CHECK(chromaOf(satUp, 10, 8) > chromaOf(warm, 10, 8) + 20);
+
+    p = EditParams{};
+    p.saturation = -100;
+    const QImage satDown = IP::applyColor(warm, p);
+    CHECK(chromaOf(satDown, 10, 8) <= 2);
+
+    // Vibrance boosts muted colours proportionally more than already saturated ones.
+    const QImage muted = makeFlat(8, 8, 130, 112, 120);
+    const QImage vivid = makeFlat(8, 8, 170, 100, 120);
+    p = EditParams{};
+    p.vibrance = 100;
+    const QImage mutedOut = IP::applyColor(muted, p);
+    const QImage vividOut = IP::applyColor(vivid, p);
+    const int mutedBase = chromaOf(muted, 2, 2);
+    const int vividBase = chromaOf(vivid, 2, 2);
+    const int mutedGain = chromaOf(mutedOut, 2, 2) - mutedBase;
+    const int vividGain = chromaOf(vividOut, 2, 2) - vividBase;
+    CHECK(mutedGain > 0);
+    CHECK(vividGain > 0);
+    CHECK(mutedGain * vividBase > vividGain * mutedBase);
+
+    // Cyan / Green / Red balance shifts move the channels in the right direction.
+    auto meanChannels = [](const QImage& img) {
+        double r = 0, g = 0, b = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            const uchar* px = img.constScanLine(y);
+            for (int x = 0; x < img.width(); ++x, px += 3) {
+                r += px[0];
+                g += px[1];
+                b += px[2];
+            }
+        }
+        const double n = double(img.width()) * img.height();
+        return std::array<double, 3>{r / n, g / n, b / n};
+    };
+    const auto baseMeans = meanChannels(warm);
+    p = EditParams{};
+    p.colorCyan = 100;
+    auto m = meanChannels(IP::applyColor(warm, p));
+    CHECK(m[0] < baseMeans[0] - 10);
+    CHECK(m[2] > baseMeans[2] + 3);
+    p = EditParams{};
+    p.colorGreen = -100;
+    m = meanChannels(IP::applyColor(warm, p));
+    CHECK(m[1] < baseMeans[1] - 8);
+    CHECK(m[0] > baseMeans[0]); // magenta side raises R relative to G
+    p = EditParams{};
+    p.colorRed = 100;
+    m = meanChannels(IP::applyColor(warm, p));
+    CHECK(m[0] > baseMeans[0] + 20);
+    CHECK(m[1] < baseMeans[1]);
+    p = EditParams{};
+    p.colorCyan = -100; // warming axis: pulls yellow/red against cyan
+    m = meanChannels(IP::applyColor(warm, p));
+    CHECK(m[0] > baseMeans[0]);
+    CHECK(m[2] < baseMeans[2]);
+
+    // Flat colours away from edges are untouched by defringe.
+    const QImage flatPurple = makeFlat(8, 8, 190, 70, 180);
+    p = EditParams{};
+    p.defringe = 100;
+    const QImage flatOut = IP::applyColor(flatPurple, p);
+    CHECK(sameRgbBytes(flatOut, flatPurple));
+
+    // Defringe neutralises purple and green halos at a high-contrast edge while
+    // preserving the dark/bright flat sides.
+    QImage fringe(48, 12, QImage::Format_RGB888);
+    for (int y = 0; y < 12; ++y) {
+        uchar* row = fringe.scanLine(y);
+        for (int x = 0; x < 48; ++x) {
+            uchar* px = row + x * 3;
+            if (x < 24) {
+                px[0] = px[1] = px[2] = 40;
+            } else {
+                px[0] = px[1] = px[2] = 220;
+            }
+            if (x == 23 && y >= 2 && y < 6) {
+                px[0] = 190; px[1] = 70; px[2] = 180; // purple fringe
+            }
+            if (x == 24 && y >= 7) {
+                px[0] = 70; px[1] = 200; px[2] = 70; // green fringe
+            }
+        }
+    }
+    p = EditParams{};
+    p.defringe = 100;
+    const QImage fringeOut = IP::applyColor(fringe, p);
+    auto at = [](const QImage& img, int x, int y) {
+        const uchar* px = img.constScanLine(y) + x * 3;
+        return std::array<int, 3>{int(px[0]), int(px[1]), int(px[2])};
+    };
+    const auto purpleBefore = at(fringe, 23, 3);
+    const auto purpleAfter = at(fringeOut, 23, 3);
+    const int purpleCastBefore = std::min(purpleBefore[0] - purpleBefore[1], purpleBefore[2] - purpleBefore[1]);
+    const int purpleCastAfter = std::min(purpleAfter[0] - purpleAfter[1], purpleAfter[2] - purpleAfter[1]);
+    CHECK(purpleCastAfter < purpleCastBefore / 4);
+    const auto greenBefore = at(fringe, 24, 9);
+    const auto greenAfter = at(fringeOut, 24, 9);
+    const int greenCastBefore = greenBefore[1] - std::max(greenBefore[0], greenBefore[2]);
+    const int greenCastAfter = greenAfter[1] - std::max(greenAfter[0], greenAfter[2]);
+    CHECK(greenCastAfter < greenCastBefore / 4);
+    CHECK(at(fringeOut, 4, 4) == at(fringe, 4, 4));   // flat dark side untouched
+    CHECK(at(fringeOut, 40, 4) == at(fringe, 40, 4)); // flat bright side untouched
+    EditParams noFringe;
+    CHECK(sameRgbBytes(IP::applyColor(fringe, noFringe), fringe));
+
+    // Chroma denoise reduces Cb/Cr variation while preserving pixel luma and
+    // high-contrast luma edges (Y is not blurred).
+    auto toByte = [](double v) {
+        return static_cast<uchar>(std::clamp(static_cast<int>(std::lround(v)), 0, 255));
+    };
+    QImage noisy(64, 16, QImage::Format_RGB888);
+    for (int y = 0; y < 16; ++y) {
+        uchar* row = noisy.scanLine(y);
+        for (int x = 0; x < 64; ++x) {
+            uchar* px = row + x * 3;
+            const double Y = x < 32 ? 100.0 : 180.0;
+            const double cb = ((x + y) % 2 == 0) ? 30.0 : -30.0;
+            const double cr = ((x * 3 + y) % 2 == 0) ? 28.0 : -28.0;
+            px[0] = toByte(Y + 1.402 * cr);
+            px[1] = toByte(Y - 0.344136 * cb - 0.714136 * cr);
+            px[2] = toByte(Y + 1.772 * cb);
+        }
+    }
+    p = EditParams{};
+    p.chromaDenoise = 100;
+    const QImage clean = IP::applyColor(noisy, p);
+    CHECK(clean.format() == QImage::Format_RGB888);
+    auto lumaAt = [](const QImage& img, int x, int y) {
+        const uchar* px = img.constScanLine(y) + x * 3;
+        return 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+    };
+    double lumaErr = 0.0;
+    int cbSpreadBefore = 0;
+    int cbSpreadAfter = 0;
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 63; ++x) {
+            lumaErr = std::max(lumaErr, std::abs(lumaAt(clean, x, y) - lumaAt(noisy, x, y)));
+            const uchar* a = noisy.constScanLine(y) + x * 3;
+            const uchar* b = noisy.constScanLine(y) + (x + 1) * 3;
+            const uchar* c = clean.constScanLine(y) + x * 3;
+            const uchar* d = clean.constScanLine(y) + (x + 1) * 3;
+            cbSpreadBefore += std::abs(int(a[2]) - int(a[0]) - (int(b[2]) - int(b[0])));
+            cbSpreadAfter += std::abs(int(c[2]) - int(c[0]) - (int(d[2]) - int(d[0])));
+        }
+    }
+    CHECK(lumaErr <= 2.0);
+    CHECK(cbSpreadAfter < cbSpreadBefore / 4);
+    // The bright/dark luminance step at x=32 remains sharp.
+    const double leftY = lumaAt(clean, 31, 8);
+    const double rightY = lumaAt(clean, 32, 8);
+    CHECK(std::abs(rightY - leftY) > 60.0);
+    p = EditParams{};
+    p.chromaDenoise = 50;
+    const QImage cleanHalf = IP::applyColor(noisy, p);
+    int spreadHalf = 0;
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 63; ++x) {
+            const uchar* c = cleanHalf.constScanLine(y) + x * 3;
+            const uchar* d = cleanHalf.constScanLine(y) + (x + 1) * 3;
+            spreadHalf += std::abs(int(c[2]) - int(c[0]) - (int(d[2]) - int(d[0])));
+        }
+    }
+    CHECK(spreadHalf < cbSpreadBefore);
+    CHECK(spreadHalf > cbSpreadAfter);
+}
+
+// ---------------------------------------------------------------------------
 // Performance sanity (single threaded, 1920x1280 RGB888)
 // ---------------------------------------------------------------------------
 
@@ -3111,6 +3306,44 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(colToneMs < 250.0);
 
+    // New colour grade, chroma denoise and defringe passes.
+    EditParams grade;
+    grade.saturation = 30;
+    grade.vibrance = 25;
+    grade.colorCyan = 12;
+    grade.colorGreen = -8;
+    grade.colorRed = 10;
+    warm = IP::applyColor(perf, grade, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, grade, 1.0);
+    const double gradeMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor colour grade (sat/vib/shifts) 1920x1280: %.2f ms/frame\n", gradeMs);
+    CHECK(last.size() == perf.size());
+    CHECK(gradeMs < 250.0);
+
+    EditParams denoise;
+    denoise.chromaDenoise = 60;
+    warm = IP::applyColor(perf, denoise, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, denoise, 1.0);
+    const double denoiseMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor chroma NR 60 1920x1280: %.2f ms/frame\n", denoiseMs);
+    CHECK(last.size() == perf.size());
+    CHECK(denoiseMs < 250.0);
+
+    EditParams fringe;
+    fringe.defringe = 60;
+    warm = IP::applyColor(perf, fringe, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, fringe, 1.0);
+    const double fringeMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor defringe 60 1920x1280: %.2f ms/frame\n", fringeMs);
+    CHECK(last.size() == perf.size());
+    CHECK(fringeMs < 250.0);
+
     // Moriyama with highlights/shadows active (baked into 4096-entry LUT).
     EditParams bwTone = bw;
     bwTone.highlights = -30;
@@ -3170,6 +3403,7 @@ int main(int argc, char** argv)
     testExportOptions();
     testExifOrientations();
     testNonJpegAndCorrupt();
+    testColorControls();
     testPerformance();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

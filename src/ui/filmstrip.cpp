@@ -18,6 +18,7 @@
 #include <QRunnable>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QStyledItemDelegate>
 #include <QThreadPool>
 #include <QTimer>
@@ -30,6 +31,7 @@
 namespace {
 
 constexpr int kStripHeight = 98;
+constexpr int kScrollSliderHeight = 14;
 constexpr int kTopHairline = 1;
 constexpr int kItemWidth = 116;
 constexpr int kItemHeight = kStripHeight - kTopHairline; // 97
@@ -421,7 +423,7 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     : QWidget(parent)
 {
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    setFixedHeight(kStripHeight);
+    setFixedHeight(kStripHeight + kScrollSliderHeight);
     setFocusPolicy(Qt::NoFocus);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
 
@@ -471,14 +473,37 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     viewPal.setColor(QPalette::Text, QColor(0xE0, 0xE0, 0xE0));
     m_view->setPalette(viewPal);
 
+    m_view->setFixedHeight(kStripHeight - kTopHairline);
+
+    m_scrollSlider = new QSlider(Qt::Horizontal, this);
+    m_scrollSlider->setObjectName(QStringLiteral("filmstripSlider"));
+    m_scrollSlider->setFixedHeight(kScrollSliderHeight);
+    m_scrollSlider->setFocusPolicy(Qt::NoFocus);
+    m_scrollSlider->setToolTip(QStringLiteral("Quick scroll through the filmstrip"));
+    m_scrollSlider->setAccessibleName(QStringLiteral("Filmstrip scroll"));
+
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, kTopHairline, 0, 0);
     layout->setSpacing(0);
-    layout->addWidget(m_view, 1);
+    layout->addWidget(m_view, 0);
+    layout->addWidget(m_scrollSlider, 0);
 
     m_view->viewport()->installEventFilter(this);
     m_view->installEventFilter(this);
     installEventFilter(this);
+
+    QScrollBar* hbar = m_view->horizontalScrollBar();
+    connect(hbar, &QScrollBar::rangeChanged, this, [this](int, int) { syncScrollSlider(); });
+    connect(hbar, &QScrollBar::valueChanged, this, [this](int) { syncScrollSlider(); });
+    connect(m_scrollSlider, &QSlider::valueChanged, this, [this](int v) {
+        if (!m_view)
+            return;
+        m_centerOnResize = false; // the user took over scrolling
+        QScrollBar* bar = m_view->horizontalScrollBar();
+        if (bar->value() != v)
+            bar->setValue(v);
+    });
+    syncScrollSlider();
 }
 
 FilmstripWidget::~FilmstripWidget()
@@ -551,6 +576,7 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
     } else {
         m_view->horizontalScrollBar()->setValue(0);
     }
+    syncScrollSlider();
     pumpThumbnails();
 }
 
@@ -575,6 +601,7 @@ void FilmstripWidget::setCurrentRow(int row, bool scrollToIt)
     if (r >= 0 && scrollToIt) {
         centerOnRow(r);
         m_centerOnResize = true;
+        syncScrollSlider();
     }
     pumpThumbnails(); // newly nearer rows get their thumbnails requested first
 }
@@ -949,7 +976,24 @@ void FilmstripWidget::scheduleCenter()
     QTimer::singleShot(0, this, [this]() {
         if (m_centerOnResize && currentRow() >= 0)
             centerOnRow(currentRow());
+        syncScrollSlider();
     });
+}
+
+void FilmstripWidget::syncScrollSlider()
+{
+    if (!m_scrollSlider || !m_view)
+        return;
+    QScrollBar* hb = m_view->horizontalScrollBar();
+    const int maximum = hb->maximum();
+    QSignalBlocker blocker(m_scrollSlider);
+    m_scrollSlider->setRange(hb->minimum(), maximum);
+    m_scrollSlider->setPageStep(std::max(1, hb->pageStep()));
+    m_scrollSlider->setSingleStep(std::max(1, kItemWidth));
+    m_scrollSlider->setValue(hb->value());
+    m_scrollSlider->setEnabled(maximum > hb->minimum());
+    m_scrollSlider->setToolTip(maximum > hb->minimum() ? QStringLiteral("Quick scroll through the filmstrip")
+                                                       : QStringLiteral("All photos fit on screen"));
 }
 
 void FilmstripWidget::centerOnRow(int row)
