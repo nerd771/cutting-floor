@@ -59,6 +59,9 @@ public:
     void setEditedThumbnail(const QString& path, const QImage& image);
     void clearEditedThumbnail(const QString& path);
 
+    // Paths picked on the TABLE contact sheet (drawn as a small red wax dot).
+    void setPickedPaths(const QSet<QString>& paths);
+
     // Global top-centre point of a thumbnail (for anchoring menus).
     QPoint thumbnailTopCenterGlobal(int row) const;
 
@@ -83,6 +86,7 @@ private:
     int visiblePageStep() const;
 
     void applySelectionToModel();
+    void applyPickedToModel();
     void collapseSelectionToRow(int row);
     void toggleRowSelection(int row);
     void selectRangeToRow(int row, bool additive);
@@ -97,6 +101,7 @@ private:
     QHash<QString, QPixmap> m_overrides; // edited previews by absolute path
     QSet<QString> m_failed;
     QSet<QString> m_selectedPaths;
+    QSet<QString> m_pickedPaths;
     int m_selectionAnchorRow = -1;
     int m_pressRow = -1;
     bool m_leftPressed = false;

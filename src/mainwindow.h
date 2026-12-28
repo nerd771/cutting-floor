@@ -2,9 +2,12 @@
 #pragma once
 
 #include "engine/editparams.h"
+#include "engine/folderscanner.h"
 #include "engine/framecache.h"
 #include "engine/histogramdata.h"
 #include "engine/imageio.h"
+#include "engine/picksstore.h"
+#include "ui/contactsheetwidget.h"
 #include "ui/imagecanvas.h"
 
 #include <QFutureWatcher>
@@ -18,6 +21,7 @@
 
 #include <functional>
 
+class QButtonGroup;
 class QComboBox;
 class QFileSystemModel;
 class QLabel;
@@ -27,6 +31,7 @@ class QScrollArea;
 class QSlider;
 class QSpinBox;
 class QSplitter;
+class QStackedWidget;
 class QThreadPool;
 class QTimer;
 class QTreeView;
@@ -78,6 +83,8 @@ public:
     // Opens a CLI argument (file or folder) or restores the last folder.
     void openStartup(const QString& pathArg);
 
+    enum class AppMode { Table, Develop };
+
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
@@ -85,9 +92,14 @@ protected:
 private:
     // --- construction ---
     void buildUi();
+    QWidget* buildHeaderBar();
+    QWidget* buildHeaderDev();
+    QWidget* buildHeaderTable();
     QWidget* buildLeftPanel();
-    QWidget* buildInfoBar();
     QWidget* buildRightPanel();
+    QWidget* buildTablePage();
+    QWidget* buildTableSidePanel();
+    void connectTableSignals();
     void connectSignals();
     void bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
                     bool geometry, const std::function<QString(int)>& formatter = {},
@@ -106,6 +118,27 @@ private:
     void selectFolderInTree(const QString& folder);
 
     // --- per-photo sessions, clipboard, thumbnails & context menu ---
+    // --- TABLE / DEVELOP modes, picks, contact sheet ---
+    void setMode(AppMode mode);
+    void applyMode(AppMode mode);
+    void openInDevelop(int row);
+    bool isTableMode() const { return m_mode == AppMode::Table; }
+    QList<ContactSheetItem> buildContactSheetItems() const;
+    void recomputeTableEditedPaths();
+    bool isPathEditedForTable(const QString& path) const;
+    void refreshFilmstripPicks();
+    void updatePicksUi();
+    void updateTableHeader();
+    void updateTableSideInfo();
+    void togglePickForPath(const QString& path);
+    void togglePickAtTableRow(int row);
+    void clearCurrentFolderPicks();
+    void setTableColumns(int columns);
+    void setTableFilter(ContactSheetWidget::FilterMode mode);
+    void setTableSheetMode(ContactSheetWidget::SheetMode mode);
+    void showContactSheetMenu(int row, const QPoint& globalPos);
+    void pasteSettingsToRows(const QList<int>& rows);
+
     QString activePathKey() const;
     void saveCurrentSession();
     bool restoreSession(const QString& path);
@@ -194,9 +227,39 @@ private:
     void loadSettings();
     void saveQualitySetting();
 
-    // --- widgets: info bar ---
+    // --- widgets: global header ---
+    AppMode m_mode = AppMode::Table;
+    QWidget* m_headerBar = nullptr;
+    QStackedWidget* m_headerStack = nullptr;
+    QWidget* m_headerDev = nullptr;
+    QWidget* m_headerTable = nullptr;
+    QPushButton* m_tableTabBtn = nullptr;
+    QPushButton* m_developTabBtn = nullptr;
+    QPushButton* m_devFolderBtn = nullptr;
+    QLabel* m_pickBadge = nullptr;
+    QLabel* m_tablePathLabel = nullptr;
+    QLabel* m_tableCountsLabel = nullptr;
+    QButtonGroup* m_densityGroup = nullptr;
+    QHash<int, QPushButton*> m_densityButtons;
+    QPushButton* m_filterAllBtn = nullptr;
+    QPushButton* m_filterPicksBtn = nullptr;
+    QPushButton* m_sheetColorBtn = nullptr;
+    QPushButton* m_sheetBwBtn = nullptr;
+    QWidget* m_infoBar = nullptr; // header-right DEVELOP area (file name / EXIF / zoom)
+
+    // --- widgets: content pages ---
+    QStackedWidget* m_contentStack = nullptr;
+    QWidget* m_tablePage = nullptr;
+    QWidget* m_developPage = nullptr;
+    QSplitter* m_tableSplitter = nullptr;
+    ContactSheetWidget* m_contactSheet = nullptr;
+    QLabel* m_tableSideFolderLabel = nullptr;
+    QLabel* m_tableSideCountsLabel = nullptr;
+    QPushButton* m_clearPicksBtn = nullptr;
+    QLabel* m_tableToastLabel = nullptr;
+
+    // --- widgets: DEVELOP ---
     ImageCanvas* m_canvas = nullptr;
-    QWidget* m_infoBar = nullptr;
     QLabel* m_infoTitle = nullptr;
     QLabel* m_infoDetails = nullptr;
     QLabel* m_beforeBadge = nullptr;
@@ -211,11 +274,9 @@ private:
     QPointF m_dragPressGlobal;
     QPointF m_windowMoveOffset;
 
-    // --- widgets: left panel ---
-    QWidget* m_brandHeader = nullptr;
+    // --- widgets: DEVELOP left panel ---
     QWidget* m_leftPanel = nullptr;
     QSplitter* m_mainSplitter = nullptr;
-    QSplitter* m_leftSplitter = nullptr;
     QScrollArea* m_controlsScroll = nullptr;
     HistogramWidget* m_histogram = nullptr;
     QLabel* m_clipLabel = nullptr;
@@ -266,6 +327,12 @@ private:
     QTreeView* m_folderTree = nullptr;
     QFileSystemModel* m_fsModel = nullptr;
     FilmstripWidget* m_filmstrip = nullptr;
+
+    // --- state: TABLE / picks / folder scanning ---
+    cf::PicksStore m_picksStore;
+    QSet<QString> m_tableEditedPaths;
+    std::shared_ptr<cf::FolderScanCancel> m_folderScanCancel;
+    bool m_startInDevelop = false;
 
     // --- timers ---
     QTimer* m_undoTimer = nullptr;

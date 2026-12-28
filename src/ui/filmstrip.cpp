@@ -54,6 +54,7 @@ enum FilmstripRole {
     HoverRole,
     PathRole,
     SelectedRole,
+    PickedRole,
 };
 
 QString thumbKey(const QFileInfo& fi)
@@ -77,6 +78,7 @@ struct FilmstripEntry {
     ThumbState state = ThumbLoading;
     bool requested = false; // a job has been queued for the current file list
     bool selected = false;  // part of the multi-selection
+    bool picked = false;    // marked with a red wax ring on the TABLE
 };
 
 class FilmstripModel : public QAbstractListModel {
@@ -114,6 +116,8 @@ public:
             return e.path;
         case SelectedRole:
             return e.selected;
+        case PickedRole:
+            return e.picked;
         default:
             return {};
         }
@@ -140,6 +144,19 @@ public:
             e.selected = selected;
             const QModelIndex idx = index(row, 0);
             emit dataChanged(idx, idx, {SelectedRole});
+        }
+    }
+
+    void setPickedPaths(const QSet<QString>& paths)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            const bool picked = paths.contains(e.path);
+            if (e.picked == picked)
+                continue;
+            e.picked = picked;
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {PickedRole});
         }
     }
 
@@ -330,6 +347,16 @@ public:
             }
         }
 
+        // Pick marker: small red wax dot in the top-right corner of the thumb.
+        if (e.picked) {
+            const QPointF dot(thumb.right() - 8.0, thumb.top() + 8.0);
+            p->setRenderHint(QPainter::Antialiasing, true);
+            p->setPen(QPen(QColor(0x10, 0x10, 0x10), 1.6));
+            p->setBrush(QColor(0xD6, 0x33, 0x2A));
+            p->drawEllipse(dot, 4.2, 4.2);
+            p->setRenderHint(QPainter::Antialiasing, false);
+        }
+
         // Filename, elided on the right so camera prefixes / frame numbers stay visible.
         QFont textFont = option.font;
         textFont.setPointSizeF(8.6);
@@ -508,6 +535,7 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
         row = static_cast<int>(entries.size()) - 1;
 
     m_model->resetEntries(std::move(entries), row);
+    applyPickedToModel();
     m_selectedPaths.clear();
     m_selectionAnchorRow = row;
     m_pressRow = -1;
@@ -661,6 +689,22 @@ const QPixmap* FilmstripWidget::overrideForPath(const QString& path) const
 {
     const auto it = m_overrides.constFind(QFileInfo(path).absoluteFilePath());
     return it == m_overrides.constEnd() ? nullptr : &it.value();
+}
+
+void FilmstripWidget::setPickedPaths(const QSet<QString>& paths)
+{
+    m_pickedPaths.clear();
+    for (const QString& p : paths) {
+        if (!p.isEmpty())
+            m_pickedPaths.insert(QFileInfo(p).absoluteFilePath());
+    }
+    applyPickedToModel();
+}
+
+void FilmstripWidget::applyPickedToModel()
+{
+    if (m_model)
+        m_model->setPickedPaths(m_pickedPaths);
 }
 
 void FilmstripWidget::setEditedThumbnail(const QString& path, const QImage& image)

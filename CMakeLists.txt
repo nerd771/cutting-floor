@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.2.0 LANGUAGES CXX)
+project(cutting-floor VERSION 1.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,9 +20,11 @@ pkg_check_modules(EXIV2 REQUIRED IMPORTED_TARGET exiv2)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 
 add_library(cf_engine STATIC
+    src/engine/folderscanner.cpp
     src/engine/framecache.cpp
     src/engine/imageio.cpp
     src/engine/imagepipeline.cpp
+    src/engine/picksstore.cpp
 )
 target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG)
@@ -33,10 +35,14 @@ qt_add_executable(cutting-floor
     src/mainwindow.cpp
     src/mainwindow.h
     src/engine/editparams.h
+    src/engine/folderscanner.h
     src/engine/histogramdata.h
     src/engine/imageio.h
     src/engine/imagepipeline.h
     src/engine/framecache.h
+    src/engine/picksstore.h
+    src/ui/contactsheetwidget.cpp
+    src/ui/contactsheetwidget.h
     src/ui/imagecanvas.cpp
     src/ui/imagecanvas.h
     src/ui/histogramwidget.cpp
@@ -70,4 +76,11 @@ if(BUILD_TESTING)
     target_compile_options(cutting-floor-tests PRIVATE -Wall -Wextra)
     add_test(NAME engine COMMAND cutting-floor-tests)
     set_tests_properties(engine PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(cutting-floor-state-tests tests/test_state.cpp)
+    target_include_directories(cutting-floor-state-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+    target_link_libraries(cutting-floor-state-tests PRIVATE cf_engine Qt6::Core Qt6::Gui)
+    target_compile_options(cutting-floor-state-tests PRIVATE -Wall -Wextra)
+    add_test(NAME state COMMAND cutting-floor-state-tests)
+    set_tests_properties(state PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

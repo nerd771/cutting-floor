@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.2.0
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
 
@@ -43,7 +43,10 @@ metadata are preserved through Exiv2. Supports JPEG, PNG, WebP and BMP input.
 Per-photo edit sessions (including undo history) are remembered while browsing
 folders, edited thumbnails update live, and the filmstrip context menu offers
 Copy/Paste Settings, batch Save Copy for multi-selected photos, Remove Photo
-and Delete Photo + Source File (to Trash).
+and Delete Photo + Source File (to Trash). Cutting Floor 1.3 adds a two-tab
+workflow: TABLE is a virtualised 35 mm contact sheet with film perforations,
+frame numbers, rebate text, red wax-pencil picks and JSON-persisted picks;
+DEVELOP is the full editor.
 
 %prep
 %autosetup
@@ -69,6 +72,20 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.3.0-1
+- Add two-tab architecture: TABLE (contact sheet) and DEVELOP (editor)
+- Add virtualised 35 mm film contact sheet widget: continuous strips with
+  sprocket perforations, frame numbers, rebate text (camera / ISO), aspect-true
+  frames, deterministic red wax-pencil picks, focus brackets, edited dots,
+  Color / BW Sheet view, All / Picks filter and 4/5/6/8 frames per strip
+- Move FOLDERS to TABLE with a full-height tree, folder info block, Clear Picks
+  confirmation and cancellable background folder scans (natural sorting)
+- Persist picks in ~/.local/share/cutting-floor/picks.json (atomic JSON)
+- Sync picks/selection between TABLE, DEVELOP and filmstrip (P, red PICK badge
+  and wax dots); G/Esc -> TABLE, D/Enter/double-click -> DEVELOP
+- Background DCT-scaled thumbnails + EXIF summaries with LRU cache for TABLE
+- DEVELOP: remove FOLDERS block, give controls more vertical room
+
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.2.0-1
 - Remember per-photo edit sessions (parameters + undo history) when navigating
   between photos or folders, even without saving
