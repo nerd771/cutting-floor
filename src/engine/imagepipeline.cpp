@@ -879,6 +879,160 @@ QImage applySharpness(const QImage& src, int strength)
     return out;
 }
 
+// Clarity: luminance-only local midtone contrast. The luma plane is blurred
+// with a 2-pass separable box blur (sliding window, O(1) per pixel), then a
+// smooth midtone bell protects deep blacks and clipped highlights. Radius is a
+// fixed percentage of the image's long side so Fit proxy, 1:1 ROI and full-res
+// export look identical at the same relative scale. Positive adds local
+// contrast, negative softens it; chroma is untouched (equal RGB delta).
+constexpr double kClarityRadiusFraction = 0.017;
+
+int clarityRadiusFor(const QSize& size)
+{
+    const int longSide = std::max(size.width(), size.height());
+    if (longSide <= 0)
+        return 1;
+    const int r = static_cast<int>(std::lround(static_cast<double>(longSide) * kClarityRadiusFraction));
+    return std::clamp(r, 1, 256);
+}
+
+struct ClarityScratchBuffers {
+    std::vector<uchar> luma;
+    std::vector<uchar> hblur;
+    std::vector<quint32> sums;
+};
+thread_local ClarityScratchBuffers tClarityScratch;
+
+CF_HOT_SIMD
+void clarityBuildLuma(const uchar* __restrict src, qsizetype srcStride,
+                      uchar* __restrict luma, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict d = luma + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x, s += 3)
+            d[x] = static_cast<uchar>((54u * s[0] + 183u * s[1] + 19u * s[2]) >> 8);
+    }
+}
+
+// One horizontal box-blur pass. `recip` is ceil(2^40 / window), which gives
+// the exact rounded integer division for our sum range and window <= 513.
+CF_HOT_SIMD
+void clarityBoxBlurH(const uchar* __restrict src, uchar* __restrict dst,
+                     int w, int h, qsizetype stride, int radius, quint64 recip)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const quint64 half = static_cast<quint64>(radius);
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict row = src + static_cast<qsizetype>(y) * stride;
+        uchar* __restrict out = dst + static_cast<qsizetype>(y) * stride;
+        quint32 sum = 0;
+        for (int k = -radius; k <= radius; ++k) {
+            const int idx = k < 0 ? 0 : (k >= w ? w - 1 : k);
+            sum += row[idx];
+        }
+        for (int x = 0; x < w; ++x) {
+            out[x] = static_cast<uchar>(((static_cast<quint64>(sum) + half) * recip) >> 40);
+            const int remX = x - radius;
+            const int addX = x + radius + 1;
+            sum -= row[remX > 0 ? remX : 0];
+            sum += row[addX < w ? addX : w - 1];
+        }
+    }
+}
+
+// Vertical box-blur pass fused with the midtone-weighted clarity blend. The
+// column sums are maintained incrementally, so both blur and blend are O(1)
+// per pixel. No pow/exp/float in the hot loop; deep shadows and highlights get
+// a near-zero weight to avoid clipping halos and amplify nothing in flat areas.
+CF_HOT_SIMD
+void clarityBlurVAndApply(const uchar* __restrict src, uchar* __restrict dst,
+                          int w, int h, qsizetype srcStride, qsizetype dstStride,
+                          const uchar* __restrict luma,
+                          const uchar* __restrict hblur,
+                          quint32* __restrict sums,
+                          int radius, quint64 recip, int amountQ8)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    const quint64 half = static_cast<quint64>(radius);
+    for (int x = 0; x < w; ++x)
+        sums[x] = 0;
+    for (int k = -radius; k <= radius; ++k) {
+        const int rowIdx = k < 0 ? 0 : (k >= h ? h - 1 : k);
+        const uchar* __restrict row = hblur + static_cast<size_t>(rowIdx) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x)
+            sums[x] += row[x];
+    }
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict srow = src + static_cast<qsizetype>(y) * srcStride;
+        uchar* __restrict drow = dst + static_cast<qsizetype>(y) * dstStride;
+        const uchar* __restrict lrow = luma + static_cast<size_t>(y) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const int blur = static_cast<int>(((static_cast<quint64>(sums[x]) + half) * recip) >> 40);
+            const int yv = lrow[x];
+            const int detail = yv - blur;
+            const int weightQ8 = (4 * yv * (255 - yv) + 127) / 255; // 0..255 bell
+            const qint64 prod = static_cast<qint64>(detail) * amountQ8 * weightQ8;
+            const int delta = static_cast<int>((prod + (prod >= 0 ? 32768 : -32768)) >> 16);
+            const uchar* s = srow + x * 3;
+            uchar* d = drow + x * 3;
+            d[0] = clampByte(int(s[0]) + delta);
+            d[1] = clampByte(int(s[1]) + delta);
+            d[2] = clampByte(int(s[2]) + delta);
+        }
+        const int remY = y - radius;
+        const int addY = y + radius + 1;
+        const int rem = remY > 0 ? remY : 0;
+        const int add = addY < h ? addY : h - 1;
+        const uchar* __restrict remRow = hblur + static_cast<size_t>(rem) * static_cast<size_t>(w);
+        const uchar* __restrict addRow = hblur + static_cast<size_t>(add) * static_cast<size_t>(w);
+        for (int x = 0; x < w; ++x)
+            sums[x] = sums[x] - remRow[x] + addRow[x];
+    }
+}
+
+QImage applyClarity(const QImage& src, int strength, int radiusOverride = 0)
+{
+    if (strength == 0)
+        return src;
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const int radius = radiusOverride > 0 ? radiusOverride : clarityRadiusFor(src.size());
+    const int window = radius * 2 + 1;
+    const quint64 recip = ((1ULL << 40) + static_cast<quint64>(window) - 1)
+                        / static_cast<quint64>(window);
+    const int clamped = std::clamp(strength, -100, 100);
+    const int amountQ8 = clamped > 0 ? static_cast<int>(std::lround(clamped * 2.30))
+                                     : static_cast<int>(std::lround(clamped * 1.80));
+
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    ClarityScratchBuffers& scratch = tClarityScratch;
+    if (scratch.luma.size() < pixels) {
+        scratch.luma.resize(pixels);
+        scratch.hblur.resize(pixels);
+    }
+    if (scratch.sums.size() < static_cast<size_t>(w))
+        scratch.sums.resize(static_cast<size_t>(w));
+
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    clarityBuildLuma(src.constBits(), src.bytesPerLine(), scratch.luma.data(), w, h);
+    clarityBoxBlurH(scratch.luma.data(), scratch.hblur.data(), w, h,
+                    static_cast<qsizetype>(w), radius, recip);
+    clarityBlurVAndApply(src.constBits(), out.bits(), w, h,
+                         src.bytesPerLine(), out.bytesPerLine(),
+                         scratch.luma.data(), scratch.hblur.data(), scratch.sums.data(),
+                         radius, recip, amountQ8);
+    return out;
+}
+
 QImage applyColorPath(const QImage& src, const EditParams& p)
 {
     const int w = src.width();
@@ -1291,13 +1445,15 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
             && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0
             && p.saturation == 0 && p.vibrance == 0 && p.colorCyan == 0 && p.colorGreen == 0
             && p.colorRed == 0 && p.defringe == 0 && p.chromaDenoise == 0
-            && p.sharpness == 0) {
+            && p.sharpness == 0 && p.clarity == 0) {
             return src; // shallow copy, already RGB888
         }
         rendered = applyColorPath(src, p);
     } else {
         rendered = applyMoriyamaPath(src, p, grainScale);
     }
+    if (!rendered.isNull() && p.clarity != 0)
+        rendered = applyClarity(rendered, p.clarity);
     if (!rendered.isNull() && p.sharpness > 0)
         rendered = applySharpness(rendered, p.sharpness);
     return rendered;
@@ -1318,10 +1474,12 @@ QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
         return applyColor(geometryImage, p, grainScale);
 
     // Spatial passes need a halo: chroma NR radius 3 (7-tap box), defringe
-    // radius 1 (3x3 luminance range) and sharpness radius 1 (3x3 blur).
+    // radius 1 (3x3 luminance range), clarity radius (scaled from the full
+    // geometry size so ROI and export match) and sharpness radius 1.
     const int pathMargin = p.bw ? 0
         : ((p.chromaDenoise > 0 ? 3 : 0) + (p.defringe > 0 ? 1 : 0));
-    const int margin = pathMargin + (p.sharpness > 0 ? 1 : 0);
+    const int clarityRadius = p.clarity != 0 ? clarityRadiusFor(bounds.size()) : 0;
+    const int margin = pathMargin + clarityRadius + (p.sharpness > 0 ? 1 : 0);
     const QRect srcRect = target.adjusted(-margin, -margin, margin, margin).intersected(bounds);
     const QImage patch = (srcRect == bounds) ? geometryImage : geometryImage.copy(srcRect);
     QImage rendered;
@@ -1329,6 +1487,8 @@ QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
         rendered = applyColorPath(patch, p);
     else
         rendered = applyMoriyamaPath(patch, p, grainScale, srcRect.x(), srcRect.y());
+    if (!rendered.isNull() && p.clarity != 0)
+        rendered = applyClarity(rendered, p.clarity, clarityRadius);
     if (!rendered.isNull() && p.sharpness > 0)
         rendered = applySharpness(rendered, p.sharpness);
     if (rendered.isNull())

@@ -56,6 +56,14 @@ public:
 
     void setPicks(const QSet<QString>& picks);
     QSet<QString> picks() const;
+
+    // Persistent saved/overwritten markers keyed by absolute path. Values are
+    // "saved" or "overwritten"; painted as a small #E03A32 dot beside the
+    // filename and reported in the hover tooltip.
+    void setSavedStates(const QHash<QString, QString>& states);
+
+    // Drops cached thumbnails/scaled/previews and markers for deleted paths.
+    void forgetPaths(const QStringList& paths);
     bool togglePickAt(int row);
     void setPickForPath(const QString& path, bool picked);
 
@@ -90,6 +98,7 @@ signals:
     void rowActivated(int row);
     void pickToggled(const QString& path, bool picked);
     void rotateRequested(int row, int direction);
+    void deleteRequested(int row);
     void contextMenuRequested(int row, const QPoint& globalPos);
     void columnsChanged(int columns);
 

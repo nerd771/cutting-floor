@@ -18,10 +18,10 @@ namespace ImagePipeline {
 // zoom-to-fill (no empty corners), then optional crop from params.crop.
 QImage applyGeometry(const QImage& base, const EditParams& p, bool applyCrop = true);
 
-// Colour: white balance, exposure, levels, contrast, colour grade, defringe,
-// chroma NR and luminance sharpening; or the Daido Moriyama BW path (WB,
-// filter mix, levels, contrast, crush, hard S-curve, stable grain, sharpening).
-// The returned image is Format_RGB888.
+// Colour: white balance, exposure, levels, contrast, luminance-only clarity,
+// colour grade, defringe, chroma NR and luminance sharpening; or the Daido
+// Moriyama BW path (WB, filter mix, levels, contrast, crush, hard S-curve,
+// stable grain, clarity, sharpening). The returned image is Format_RGB888.
 QImage applyColor(const QImage& geometryImage, const EditParams& p, double grainScale = 1.0);
 
 // Convenience: applyGeometry + applyColor.

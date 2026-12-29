@@ -15,6 +15,7 @@ struct EditParams {
     int contrast = 0;     // -100..100
     int highlights = 0;   // -100..100  (negative recovers/darkens bright areas)
     int shadows = 0;      // -100..100  (positive lifts shadows, negative deepens them)
+    int clarity = 0;      // -100..100  (luminance-only local midtone contrast; 0 = off)
     int blackPoint = 0;   // 0..100  (0 = no clipping)
     int whitePoint = 100; // 0..100  (100 = no clipping)
 
@@ -45,7 +46,7 @@ struct EditParams {
     bool operator==(const EditParams& o) const
     {
         return brightness == o.brightness && contrast == o.contrast
-            && highlights == o.highlights && shadows == o.shadows
+            && highlights == o.highlights && shadows == o.shadows && clarity == o.clarity
             && blackPoint == o.blackPoint && whitePoint == o.whitePoint
             && temp == o.temp && tint == o.tint
             && saturation == o.saturation && vibrance == o.vibrance

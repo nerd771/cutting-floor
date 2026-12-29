@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.7.3 LANGUAGES CXX)
+project(cutting-floor VERSION 1.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +48,7 @@ add_library(cf_engine STATIC
     src/engine/imageio.cpp
     src/engine/imagepipeline.cpp
     src/engine/picksstore.cpp
+    src/engine/savedstore.cpp
 )
 target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG)
@@ -64,6 +65,7 @@ qt_add_executable(cutting-floor
     src/engine/imagepipeline.h
     src/engine/framecache.h
     src/engine/picksstore.h
+    src/engine/savedstore.h
     src/ui/collapsiblesection.cpp
     src/ui/collapsiblesection.h
     src/ui/contactsheetwidget.cpp
@@ -78,6 +80,8 @@ qt_add_executable(cutting-floor
     src/ui/filmstrip.h
     src/ui/exportdialog.cpp
     src/ui/exportdialog.h
+    src/ui/exiflabel.cpp
+    src/ui/exiflabel.h
     src/resources/resources.qrc
 )
 target_include_directories(cutting-floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

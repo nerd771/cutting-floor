@@ -66,6 +66,13 @@ public:
     // Paths picked on the TABLE contact sheet (drawn as a small red wax dot).
     void setPickedPaths(const QSet<QString>& paths);
 
+    // Saved/overwritten markers keyed by absolute path ("saved" / "overwritten").
+    // Painted as a small #E03A32 dot on the thumbnail; full state in tooltip.
+    void setSavedStates(const QHash<QString, QString>& states);
+
+    // Drops decoded thumbnail cache/overrides/markers for deleted source paths.
+    void forgetPaths(const QStringList& paths);
+
     // Global top-centre point of a thumbnail (for anchoring menus).
     QPoint thumbnailTopCenterGlobal(int row) const;
 
@@ -95,6 +102,7 @@ private:
 
     void applySelectionToModel();
     void applyPickedToModel();
+    void applySavedToModel();
     void collapseSelectionToRow(int row);
     void toggleRowSelection(int row);
     void selectRangeToRow(int row, bool additive);
@@ -112,6 +120,7 @@ private:
     QSet<QString> m_failed;
     QSet<QString> m_selectedPaths;
     QSet<QString> m_pickedPaths;
+    QHash<QString, QString> m_savedStates;
     int m_selectionAnchorRow = -1;
     int m_pressRow = -1;
     bool m_leftPressed = false;

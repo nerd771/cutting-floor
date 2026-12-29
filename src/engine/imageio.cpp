@@ -84,6 +84,61 @@ bool exifNumber(const Exiv2::ExifData& exif, const char* key, double& out)
     }
 }
 
+bool exifRational(const Exiv2::ExifData& exif, const char* key, double& out)
+{
+    const Exiv2::Exifdatum* d = findExif(exif, key);
+    if (!d || d->count() == 0)
+        return false;
+    try {
+        const Exiv2::Rational r = d->toRational(0);
+        if (r.second != 0) {
+            const double v = static_cast<double>(r.first) / static_cast<double>(r.second);
+            if (std::isfinite(v)) {
+                out = v;
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+    try {
+        const std::string raw = d->toString();
+        const QString text = cleanExifText(QString::fromStdString(raw));
+        const int slash = text.indexOf(QLatin1Char('/'));
+        if (slash > 0) {
+            bool okNum = false;
+            bool okDen = false;
+            const double num = text.left(slash).trimmed().toDouble(&okNum);
+            const double den = text.mid(slash + 1).trimmed().toDouble(&okDen);
+            if (okNum && okDen && den != 0.0) {
+                const double v = num / den;
+                if (std::isfinite(v)) {
+                    out = v;
+                    return true;
+                }
+            }
+        }
+        bool ok = false;
+        const double v = text.toDouble(&ok);
+        if (ok && std::isfinite(v)) {
+            out = v;
+            return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+QString formatExposureBias(double ev)
+{
+    if (!std::isfinite(ev))
+        return {};
+    const double rounded = std::round(ev * 10.0) / 10.0;
+    if (std::abs(rounded) < 0.05)
+        return QStringLiteral("0.0 EV");
+    const QChar sign = rounded > 0.0 ? QLatin1Char('+') : QLatin1Char('-');
+    return QString(sign) + QString::number(std::abs(rounded), 'f', 1) + QStringLiteral(" EV");
+}
+
 QString combineCamera(QString make, QString model)
 {
     make = cleanExifText(std::move(make));
@@ -1019,6 +1074,9 @@ ExifInfo readExif(const QString& path, int* orientationOut)
             info.focal = formatFocal(v);
         else if (exifNumber(exif, "Exif.Photo.FocalLengthIn35mmFilm", v) && v > 0.0)
             info.focal = formatFocal(v);
+
+        if (exifRational(exif, "Exif.Photo.ExposureBiasValue", v))
+            info.exposureBias = formatExposureBias(v);
 
         info.lens = exifText(exif, "Exif.Photo.LensModel");
     } catch (...) {

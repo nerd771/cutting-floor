@@ -7,6 +7,7 @@
 #include "engine/histogramdata.h"
 #include "engine/imageio.h"
 #include "engine/picksstore.h"
+#include "engine/savedstore.h"
 #include "ui/contactsheetwidget.h"
 #include "ui/imagecanvas.h"
 
@@ -46,7 +47,9 @@ class HistogramWidget;
 class ParamSlider;
 class FilmstripWidget;
 class WindowButton;
+class ExifElidedLabel;
 class QEvent;
+class QResizeEvent;
 
 struct FolderScanResult {
     int generation = 0;
@@ -100,6 +103,7 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
 private:
@@ -110,6 +114,7 @@ private:
     QWidget* buildHeaderTable();
     QWidget* buildLeftPanel();
     QWidget* buildRightPanel();
+    QWidget* buildBottomDock();
     QWidget* buildTablePage();
     QWidget* buildTableSidePanel();
     void ensureTablePage();
@@ -183,8 +188,13 @@ private:
     int quarterTurnsForPath(const QString& path) const;
     void rotateTableRow(int row, int direction);
     void refreshFilmstripPicks();
+    void refreshSavedUi();
+    void markFrameSaved(const QString& sourcePath, bool overwritten);
+    void scheduleSavedStoreSave();
+    void flushSavedStore();
     void updatePicksUi();
     void updateTableHeader();
+    void updateTableHeaderLayout();
     void updateTableSideInfo();
     void togglePickForPath(const QString& path);
     void togglePickAtTableRow(int row);
@@ -295,6 +305,10 @@ private:
     QLabel* m_pickBadge = nullptr;
     QLabel* m_tablePathLabel = nullptr;
     QLabel* m_tableCountsLabel = nullptr;
+    QLabel* m_tableColsLabel = nullptr;
+    QLabel* m_tableShowLabel = nullptr;
+    QLabel* m_tableSheetLabel = nullptr;
+    QPushButton* m_tableHelpBtn = nullptr;
     QButtonGroup* m_densityGroup = nullptr;
     QHash<int, QPushButton*> m_densityButtons;
     QPushButton* m_filterAllBtn = nullptr;
@@ -317,9 +331,10 @@ private:
     // --- widgets: DEVELOP ---
     ImageCanvas* m_canvas = nullptr;
     QLabel* m_infoTitle = nullptr;
-    QLabel* m_infoDetails = nullptr;
+    ExifElidedLabel* m_infoDetails = nullptr;
     QLabel* m_beforeBadge = nullptr;
     QLabel* m_zoomLabel = nullptr;
+    QPushButton* m_devHelpBtn = nullptr;
     QPushButton* m_fitBtn = nullptr;
     QPushButton* m_actualBtn = nullptr;
     WindowButton* m_minBtn = nullptr;
@@ -332,6 +347,7 @@ private:
 
     // --- widgets: DEVELOP left panel ---
     QWidget* m_leftPanel = nullptr;
+    QWidget* m_bottomDock = nullptr;
     QWidget* m_saveFooter = nullptr;
     QSplitter* m_mainSplitter = nullptr;
     QScrollArea* m_controlsScroll = nullptr;
@@ -353,6 +369,7 @@ private:
     ParamSlider* m_contrast = nullptr;
     ParamSlider* m_highlights = nullptr;
     ParamSlider* m_shadows = nullptr;
+    ParamSlider* m_clarity = nullptr;
     ParamSlider* m_blackPoint = nullptr;
     ParamSlider* m_whitePoint = nullptr;
     ParamSlider* m_temp = nullptr;
@@ -405,6 +422,8 @@ private:
 
     // --- state: TABLE / picks / folder scanning ---
     cf::PicksStore m_picksStore;
+    cf::SavedStore m_savedStore;
+    bool m_savedStoreDirty = false;
     QSet<QString> m_tableEditedPaths;
     std::shared_ptr<cf::FolderScanCancel> m_folderScanCancel;
     bool m_startInDevelop = false;
@@ -417,6 +436,7 @@ private:
     QTimer* m_renderTimer = nullptr;
     QTimer* m_idleTrimTimer = nullptr;
     QTimer* m_detailDebounceTimer = nullptr;
+    QTimer* m_savedStoreTimer = nullptr;
     bool m_renderPending = false;
     bool m_pendingGeometryDirty = false;
 

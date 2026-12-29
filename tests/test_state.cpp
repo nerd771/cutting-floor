@@ -7,6 +7,7 @@
 
 #include "folderscanner.h"
 #include "picksstore.h"
+#include "savedstore.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -356,6 +357,177 @@ static void testPicksMalformed()
     }
 }
 
+static void testSavedBasics()
+{
+    const QString defaultPath = SavedStore::defaultFilePath();
+    CHECK(defaultPath.endsWith(QStringLiteral("/cutting-floor/saved.json")));
+    CHECK(QDir::isAbsolutePath(defaultPath));
+
+    SavedStore store;
+    CHECK(store.filePath() == defaultPath);
+    CHECK(store.count() == 0);
+    CHECK(!store.isSaved(QString()));
+    CHECK(store.stateFor(QString()).isEmpty());
+    CHECK(SavedStore::normalise(QStringLiteral("   ")).isEmpty());
+    CHECK(!store.markSaved(QString(), true));
+    CHECK(!store.clearPath(QStringLiteral("   ")));
+
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString photoDir = tmp.filePath(QStringLiteral("photos"));
+    CHECK(QDir().mkpath(photoDir));
+    const QString a = QDir(photoDir).filePath(QStringLiteral("a.jpg"));
+    const QString b = QDir(photoDir).filePath(QStringLiteral("b.jpg"));
+    const QString aAbs = SavedStore::normalise(a);
+
+    SavedStore local(tmp.filePath(QStringLiteral("saved.json")));
+    CHECK(local.markSaved(a, false));
+    CHECK(local.isSaved(a));
+    CHECK(local.stateFor(a) == QStringLiteral("saved"));
+    CHECK(!local.markSaved(a + QStringLiteral("/../a.jpg"), false)); // unchanged
+    CHECK(local.markSaved(a, true));
+    CHECK(local.stateFor(a) == QStringLiteral("overwritten"));
+    CHECK(local.count() == 1);
+    CHECK(local.markSaved(b, false));
+    CHECK(local.count() == 2);
+    CHECK(local.savedPaths() == QSet<QString>({aAbs, SavedStore::normalise(b)}));
+    const QStringList sorted = local.sortedPaths();
+    CHECK(sorted.size() == 2);
+    CHECK(sorted.at(0) < sorted.at(1));
+    CHECK(local.clearPath(a));
+    CHECK(!local.clearPath(a));
+    CHECK(local.count() == 1);
+    CHECK(local.stateFor(a).isEmpty());
+    CHECK(!local.isSaved(a));
+
+    QHash<QString, QString> states;
+    states.insert(a, QStringLiteral("overwritten"));
+    states.insert(QString(), QStringLiteral("saved"));
+    states.insert(QStringLiteral("   "), QStringLiteral("saved"));
+    CHECK(local.setStates(states));
+    CHECK(!local.setStates(states));
+    CHECK(local.count() == 1);
+    CHECK(local.stateFor(a) == QStringLiteral("overwritten"));
+    CHECK(local.clearPaths({a, a, b, QString()}) == 1);
+    CHECK(local.count() == 0);
+}
+
+static void testSavedPersistence()
+{
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString photoDir = tmp.filePath(QStringLiteral("photos"));
+    CHECK(QDir().mkpath(photoDir));
+    const QString a = QDir(photoDir).filePath(QStringLiteral("a.jpg"));
+    const QString b = QDir(photoDir).filePath(QStringLiteral("b.jpg"));
+    const QString c = QDir(photoDir).filePath(QStringLiteral("c.jpg"));
+    CHECK(writeFile(a, QByteArrayLiteral("fake-a")));
+    CHECK(writeFile(b, QByteArrayLiteral("fake-b")));
+    CHECK(writeFile(c, QByteArrayLiteral("fake-c")));
+    const QStringList before = allEntries(photoDir);
+
+    const QString savedPath = tmp.filePath(QStringLiteral("state/nested/saved.json"));
+    SavedStore store(savedPath);
+    CHECK(!QFileInfo::exists(savedPath));
+    CHECK(store.markSaved(b, true));
+    CHECK(store.markSaved(a, false));
+    CHECK(store.save());
+    CHECK(QFileInfo::exists(savedPath));
+    CHECK(allEntries(photoDir) == before);
+    CHECK(allEntries(QFileInfo(savedPath).absolutePath()) == QStringList{QStringLiteral("saved.json")});
+
+    QFile f(savedPath);
+    CHECK(f.open(QIODevice::ReadOnly));
+    const QByteArray payload = f.readAll();
+    f.close();
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(payload, &pe);
+    CHECK(pe.error == QJsonParseError::NoError);
+    CHECK(doc.isObject());
+    const QJsonObject root = doc.object();
+    CHECK(root.value(QStringLiteral("version")).toInt() == 1);
+    CHECK(root.value(QStringLiteral("saved")).isArray());
+    const QJsonArray arr = root.value(QStringLiteral("saved")).toArray();
+    CHECK(arr.size() == 2);
+    CHECK(arr.at(0).isObject());
+    CHECK(arr.at(0).toObject().value(QStringLiteral("path")).toString() == a);
+    CHECK(arr.at(0).toObject().value(QStringLiteral("state")).toString() == QStringLiteral("saved"));
+    CHECK(arr.at(1).toObject().value(QStringLiteral("path")).toString() == b);
+    CHECK(arr.at(1).toObject().value(QStringLiteral("state")).toString() == QStringLiteral("overwritten"));
+
+    SavedStore reloaded(savedPath);
+    CHECK(reloaded.load());
+    CHECK(reloaded.count() == 2);
+    CHECK(reloaded.stateFor(a) == QStringLiteral("saved"));
+    CHECK(reloaded.stateFor(b) == QStringLiteral("overwritten"));
+    CHECK(reloaded.states() == store.states());
+
+    // Clear on deletion and removeMissingInFolder prune stale entries only in
+    // the requested folder.
+    CHECK(QFile::remove(a));
+    CHECK(store.markSaved(a, false) == false); // a still marked from before
+    CHECK(store.removeMissingInFolder(photoDir) == 1);
+    CHECK(!store.isSaved(a));
+    CHECK(store.isSaved(b));
+    const QString otherDir = tmp.filePath(QStringLiteral("other"));
+    CHECK(QDir().mkpath(otherDir));
+    const QString elsewhere = QDir(otherDir).filePath(QStringLiteral("x.jpg"));
+    CHECK(store.markSaved(elsewhere, false));
+    CHECK(store.removeMissingInFolder(photoDir) == 0);
+    CHECK(store.isSaved(elsewhere));
+    CHECK(store.clearPaths({b, c}) == 1);
+    CHECK(store.save());
+    CHECK(reloaded.load());
+    CHECK(reloaded.isSaved(elsewhere));
+    CHECK(!reloaded.isSaved(b));
+
+    // Empty store writes a valid empty array.
+    SavedStore emptyStore(savedPath);
+    CHECK(emptyStore.save());
+    CHECK(emptyStore.load());
+    CHECK(emptyStore.count() == 0);
+    CHECK(allEntries(QFileInfo(savedPath).absolutePath()) == QStringList{QStringLiteral("saved.json")});
+
+    const QString blocker = tmp.filePath(QStringLiteral("blocker"));
+    CHECK(writeFile(blocker, QByteArrayLiteral("x")));
+    SavedStore badParent(blocker + QStringLiteral("/saved.json"));
+    CHECK(!badParent.save());
+    SavedStore dirTarget(QDir(photoDir).path());
+    CHECK(!dirTarget.save());
+}
+
+static void testSavedMalformed()
+{
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString path = tmp.filePath(QStringLiteral("saved.json"));
+    const QString a = tmp.filePath(QStringLiteral("a.jpg"));
+    const std::vector<QByteArray> invalid = {
+        QByteArray(), QByteArray("{bad"), QByteArray("[]"), QByteArray("42"),
+        QByteArray("{\"version\":1}"), QByteArray("{\"version\":1,\"saved\":{}}"),
+        QByteArray("{\"version\":1,\"saved\":\"x\"}"), QByteArray("{\"version\":\"one\",\"saved\":[]}"),
+        QByteArray("{\"saved\":[\"/x/a.jpg\"]} trailing"),
+    };
+    for (const QByteArray& payload : invalid) {
+        CHECK(writeFile(path, payload));
+        SavedStore store(path);
+        CHECK(!store.load());
+        CHECK(store.count() == 0);
+    }
+    // String entries are accepted as "saved"; objects with bad entries skipped;
+    // duplicates collapse and paths normalise.
+    CHECK(writeFile(path, QByteArrayLiteral(
+        "{\"saved\":[\"/x/a.jpg\",{\"path\":\"/x/sub/../b.jpg\",\"state\":\"overwritten\"},"
+        "{\"path\":\"/x/c.jpg\",\"state\":\"weird\"},42,{\"state\":\"saved\"},\"/x/a.jpg\"]}")));
+    SavedStore store(path);
+    CHECK(store.load());
+    CHECK(store.count() == 3);
+    CHECK(store.stateFor(QStringLiteral("/x/a.jpg")) == QStringLiteral("saved"));
+    CHECK(store.stateFor(QStringLiteral("/x/b.jpg")) == QStringLiteral("overwritten"));
+    CHECK(store.stateFor(QStringLiteral("/x/c.jpg")) == QStringLiteral("saved"));
+    CHECK(store.clearPath(a) == false);
+}
+
 static void testFolderScanner()
 {
     QTemporaryDir tmp;
@@ -654,6 +826,12 @@ int main(int argc, char** argv)
     testPicksPersistence();
     section(QStringLiteral("PicksStore malformed input").toUtf8().constData());
     testPicksMalformed();
+    section(QStringLiteral("SavedStore basics").toUtf8().constData());
+    testSavedBasics();
+    section(QStringLiteral("SavedStore persistence").toUtf8().constData());
+    testSavedPersistence();
+    section(QStringLiteral("SavedStore malformed input").toUtf8().constData());
+    testSavedMalformed();
     section(QStringLiteral("Folder scanning").toUtf8().constData());
     testFolderScanner();
     section(QStringLiteral("Natural sorting").toUtf8().constData());

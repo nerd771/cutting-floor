@@ -336,6 +336,7 @@ static bool addRichMetadata(const QString& jpegPath, const QString& thumbPath, i
         exif["Exif.Photo.FNumber"] = Exiv2::URational(28, 10);
         exif["Exif.Photo.ISOSpeedRatings"] = static_cast<uint16_t>(400);
         exif["Exif.Photo.FocalLength"] = Exiv2::URational(350, 10);
+        exif["Exif.Photo.ExposureBiasValue"] = Exiv2::Rational(-1, 3);
         exif["Exif.Photo.LensModel"] = "TestLens 50mm";
         exif["Exif.Photo.PixelXDimension"] = static_cast<uint32_t>(1200);
         exif["Exif.Photo.PixelYDimension"] = static_cast<uint32_t>(800);
@@ -372,6 +373,20 @@ static bool addSimpleMetadata(const QString& jpegPath, const char* make, const c
         return true;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "addSimpleMetadata failed: %s\n", e.what());
+        return false;
+    }
+}
+
+static bool setExposureBias(const QString& jpegPath, int num, int den)
+{
+    try {
+        auto img = Exiv2::ImageFactory::open(QFile::encodeName(jpegPath).toStdString());
+        img->readMetadata();
+        img->exifData()["Exif.Photo.ExposureBiasValue"] = Exiv2::Rational(num, den);
+        img->writeMetadata();
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "setExposureBias failed: %s\n", e.what());
         return false;
     }
 }
@@ -451,6 +466,7 @@ static void testNeutralAndIdentity()
         p = def; p.defringe = 1; CHECK(!IP::isNeutral(p));
         p = def; p.chromaDenoise = 1; CHECK(!IP::isNeutral(p));
         p = def; p.sharpness = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.clarity = 1; CHECK(!IP::isNeutral(p));
         p = def; p.quarterTurns = 1; CHECK(!IP::isNeutral(p));
         p = def; p.straighten = 0.5; CHECK(!IP::isNeutral(p));
         p = def; p.crop = QRectF(0.1, 0.1, 0.8, 0.8); CHECK(!IP::isNeutral(p));
@@ -1753,6 +1769,7 @@ static void testJpegExifAndSave()
         CHECK(info.aperture == "f/2.8");
         CHECK(info.iso == "ISO 400");
         CHECK(info.focal == "35 mm");
+        CHECK(info.exposureBias == "-0.3 EV");
         CHECK(info.lens == "TestLens 50mm");
         CHECK(!info.isEmpty());
         CHECK(IO::readOrientation(fixture) == 6);
@@ -1761,6 +1778,7 @@ static void testJpegExifAndSave()
         ExifInfo none = IO::readExif(plain, &ori);
         CHECK(ori == 1);
         CHECK(!none.hasExif);
+        CHECK(none.exposureBias.isEmpty());
         CHECK(none.isEmpty());
         CHECK(IO::readOrientation(plain) == 1);
 
@@ -1789,22 +1807,26 @@ static void testJpegExifAndSave()
         const QString f2 = dir.filePath("nikon.jpg");
         CHECK(writeJpegRgb(f2, makeGradient(32, 24), 90));
         CHECK(addSimpleMetadata(f2, "NIKON CORPORATION", "NIKON D850", 2, 1, 64, 50, 1));
+        CHECK(setExposureBias(f2, 2, 3));
         const ExifInfo info = IO::readExif(f2);
         CHECK(info.camera == "NIKON D850");
         CHECK(info.exposure == "2 s");
         CHECK(info.aperture == "f/4");
         CHECK(info.iso == "ISO 64");
         CHECK(info.focal == "50 mm");
+        CHECK(info.exposureBias == "+0.7 EV");
         CHECK(info.dateTime.isEmpty());
         CHECK(info.lens.isEmpty());
 
         const QString f3 = dir.filePath("canon.jpg");
         CHECK(writeJpegRgb(f3, makeGradient(32, 24), 90));
         CHECK(addSimpleMetadata(f3, "Canon", "Canon EOS R5", 1, 1000, 100, 24, 1));
+        CHECK(setExposureBias(f3, 0, 10));
         const ExifInfo info3 = IO::readExif(f3);
         CHECK(info3.camera == "Canon EOS R5");
         CHECK(info3.exposure == "1/1000 s");
         CHECK(info3.focal == "24 mm");
+        CHECK(info3.exposureBias == "0.0 EV");
     }
 
     // loadProxy with DCT scaling + orientation.
@@ -1902,6 +1924,7 @@ static void testJpegExifAndSave()
         CHECK(info.aperture == "f/2.8");
         CHECK(info.iso == "ISO 400");
         CHECK(info.focal == "35 mm");
+        CHECK(info.exposureBias == "-0.3 EV");
         CHECK(info.lens == "TestLens 50mm");
 
         const MetaSummary m = inspectJpeg(out1);
@@ -2228,6 +2251,41 @@ static void testExportOptions()
         expectedFull = IP::applyColor(geom, edit, grainScale);
         CHECK(expectedFull.format() == QImage::Format_RGB888);
         CHECK(expectedFull.size() == QSize(80, 120));
+    }
+
+    // Clarity is part of the full-resolution export pipeline for every format.
+    {
+        const QString texSrc = dir.filePath("clarity_src.jpg");
+        CHECK(writeJpegRgb(texSrc, makeNoiseGradient(240, 160), 98));
+        ExportOptions pngOpt;
+        pngOpt.format = "png";
+        pngOpt.compression = 4;
+        const QString neutralOut = dir.filePath("clarity_neutral.png");
+        const QString clarityOut = dir.filePath("clarity_plus.png");
+        const SaveResult baseSr = IO::exportEditedWithOptions(texSrc, EditParams{}, pngOpt, neutralOut);
+        EditParams cl;
+        cl.clarity = 70;
+        const SaveResult clSr = IO::exportEditedWithOptions(texSrc, cl, pngOpt, clarityOut);
+        CHECK(baseSr.ok && clSr.ok);
+        CHECK(baseSr.width == 240 && baseSr.height == 160);
+        CHECK(clSr.width == 240 && clSr.height == 160);
+        const QImage baseImg = IO::decodeFull(neutralOut);
+        const QImage clImg = IO::decodeFull(clarityOut);
+        CHECK(!baseImg.isNull() && !clImg.isNull());
+        CHECK(!sameRgbBytes(baseImg, clImg));
+        auto localLumaEnergy = [](const QImage& img) {
+            double sum = 0.0;
+            for (int y = 1; y + 1 < img.height(); ++y) {
+                const uchar* r1 = img.constScanLine(y);
+                for (int x = 1; x + 1 < img.width(); ++x) {
+                    const double l = 0.299 * r1[3 * x] + 0.587 * r1[3 * x + 1] + 0.114 * r1[3 * x + 2];
+                    const double lm = 0.299 * r1[3 * (x - 1)] + 0.587 * r1[3 * (x - 1) + 1] + 0.114 * r1[3 * (x - 1) + 2];
+                    sum += std::abs(l - lm);
+                }
+            }
+            return sum;
+        };
+        CHECK(localLumaEnergy(clImg) > localLumaEnergy(baseImg) * 1.05);
     }
 
     // PNG export: lossless, valid, metadata preserved, orientation reset.
@@ -3291,6 +3349,83 @@ static void testColorControls()
     const QImage one = makeFlat(1, 1, 120, 140, 160);
     sharpHi.sharpness = 100;
     CHECK(sameRgbBytes(IP::applyColor(one, sharpHi), one));
+
+    // Clarity: luminance-only local midtone contrast via a 2-pass box blur.
+    // At zero it is a strict no-op / shallow copy.
+    const QImage flatClarity = makeFlat(96, 64, 128, 104, 88);
+    EditParams clarityZero;
+    const QImage clarityZeroOut = IP::applyColor(flatClarity, clarityZero);
+    CHECK(clarityZeroOut.constBits() == flatClarity.constBits());
+    CHECK(sameRgbBytes(clarityZeroOut, flatClarity));
+    EditParams clarityPos;
+    clarityPos.clarity = 60;
+    const QImage clarityFlatOut = IP::applyColor(flatClarity, clarityPos);
+    CHECK(clarityFlatOut.format() == QImage::Format_RGB888);
+    CHECK(sameRgbBytes(clarityFlatOut, flatClarity));
+
+    // Textured midtone image: positive clarity raises local contrast/gradient
+    // energy while negative softens it; luma-only means chroma stays untouched.
+    QImage localTex(192, 128, QImage::Format_RGB888);
+    for (int y = 0; y < localTex.height(); ++y) {
+        uchar* row = localTex.scanLine(y);
+        for (int x = 0; x < localTex.width(); ++x) {
+            const double wave = std::sin(x * 0.28) * std::cos(y * 0.23);
+            const int base = std::clamp(128 + static_cast<int>(std::lround(wave * 26.0)), 60, 200);
+            row[3 * x] = static_cast<uchar>(base + 18); // constant chroma offsets
+            row[3 * x + 1] = static_cast<uchar>(base);
+            row[3 * x + 2] = static_cast<uchar>(base - 12);
+        }
+    }
+    auto lumaVariance = [](const QImage& img) {
+        double sum = 0.0, sum2 = 0.0;
+        const double n = double(img.width()) * img.height();
+        for (int y = 0; y < img.height(); ++y) {
+            const uchar* p = img.constScanLine(y);
+            for (int x = 0; x < img.width(); ++x, p += 3) {
+                const double l = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+                sum += l;
+                sum2 += l * l;
+            }
+        }
+        return sum2 / n - (sum / n) * (sum / n);
+    };
+    EditParams clarityUp;
+    clarityUp.clarity = 80;
+    const QImage upOut = IP::applyColor(localTex, clarityUp);
+    EditParams clarityDown;
+    clarityDown.clarity = -80;
+    const QImage downOut = IP::applyColor(localTex, clarityDown);
+    const double varBase = lumaVariance(localTex);
+    const double varUp = lumaVariance(upOut);
+    const double varDown = lumaVariance(downOut);
+    CHECK(varBase > 20.0);
+    CHECK(varUp > varBase * 1.15);
+    CHECK(varDown < varBase * 0.95);
+    for (int y = 20; y < 108; y += 17) {
+        for (int x = 24; x < 168; x += 19) {
+            const uchar* a = localTex.constScanLine(y) + x * 3;
+            const uchar* b = upOut.constScanLine(y) + x * 3;
+            CHECK(int(b[0]) - int(b[1]) == int(a[0]) - int(a[1]));
+            CHECK(int(b[1]) - int(b[2]) == int(a[1]) - int(a[2]));
+        }
+    }
+    // Tiny and degenerate sizes stay safe and deterministic.
+    for (const QSize& tiny : {QSize(1, 1), QSize(1, 7), QSize(7, 1), QSize(2, 3), QSize(5, 5)}) {
+        const QImage g = makeGradient(tiny.width(), tiny.height());
+        const QImage d1 = IP::applyColor(g, clarityUp);
+        const QImage d2 = IP::applyColor(g, clarityUp);
+        CHECK(d1.format() == QImage::Format_RGB888);
+        CHECK(d1.size() == g.size());
+        CHECK(sameRgbBytes(d1, d2));
+    }
+    const QImage oneClarity = makeFlat(1, 1, 120, 140, 160);
+    EditParams clarityMax;
+    clarityMax.clarity = 100;
+    CHECK(sameRgbBytes(IP::applyColor(oneClarity, clarityMax), oneClarity));
+    // Negative clarity on a flat frame is still a no-op (no rounding drift).
+    EditParams clarityMin;
+    clarityMin.clarity = -100;
+    CHECK(sameRgbBytes(IP::applyColor(flatClarity, clarityMin), flatClarity));
 }
 
 // ---------------------------------------------------------------------------
@@ -3320,9 +3455,11 @@ static void testOptimizedEdges()
     full.defringe = 40;
     full.chromaDenoise = 35;
     full.sharpness = 35;
+    full.clarity = 45;
 
     EditParams bw;
     bw.bw = true;
+    bw.clarity = 25;
     EditParams bwNo = bw;
     bwNo.bwGrain = 0;
 
@@ -3381,6 +3518,10 @@ static void testOptimizedEdges()
         df.defringe = 100;
         CHECK(sameRgbBytes(IP::applyColor(flat, df), flat));
 
+        EditParams cl;
+        cl.clarity = 100;
+        CHECK(sameRgbBytes(IP::applyColor(flat, cl), flat));
+
         EditParams nr;
         nr.chromaDenoise = 100;
         const QImage nout = IP::applyColor(flat, nr);
@@ -3408,6 +3549,7 @@ static void testOptimizedEdges()
     ext.colorRed = 100;
     ext.defringe = 100;
     ext.chromaDenoise = 100;
+    ext.clarity = 100;
     const QImage odd = makeGradient(37, 19);
     const QImage ge = IP::applyColor(odd, ext);
     CHECK(ge.format() == QImage::Format_RGB888);
@@ -3560,6 +3702,28 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(sharpMs < 250.0);
 
+    // Clarity: strict zero fast path and +50 textured pass timing.
+    EditParams clarityPerf;
+    clarityPerf.clarity = 50;
+    warm = IP::applyColor(perf, clarityPerf, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, clarityPerf, 1.0);
+    const double clarityMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor clarity +50 1920x1280: %.2f ms/frame\n", clarityMs);
+    CHECK(last.size() == perf.size());
+    CHECK(clarityMs < 250.0);
+
+    EditParams clarityOff;
+    QElapsedTimer clarityZeroTimer;
+    clarityZeroTimer.start();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, clarityOff, 1.0);
+    const double clarityZeroMs = static_cast<double>(clarityZeroTimer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor clarity 0 (neutral fast path) 1920x1280: %.4f ms/frame\n", clarityZeroMs);
+    CHECK(last.constBits() == perf.constBits());
+    CHECK(clarityZeroMs < 1.0);
+
     // Full new colour chain: grade + defringe 25 + chroma NR 25.
     EditParams fullNew = grade;
     fullNew.defringe = 25;
@@ -3631,6 +3795,7 @@ static void testColorRegion()
     color.chromaDenoise = 45;
     color.defringe = 35;
     color.sharpness = 55;
+    color.clarity = 45;
     const QImage fullColor = IP::applyColor(geom, color, 1.0);
 
     const QRect colorRois[] = {
@@ -3665,6 +3830,21 @@ static void testColorRegion()
     const QImage defringeRoi = IP::applyColorRegion(geom, onlyDefringe, QRect(37, 29, 53, 41), 1.0);
     CHECK(sameRgbBytes(defringeRoi, fullDefringe.copy(QRect(37, 29, 53, 41))));
 
+    EditParams onlyClarity;
+    onlyClarity.clarity = 70;
+    const QImage fullClarity = IP::applyColor(geom, onlyClarity, 1.0);
+    const QRect clarityRois[] = {
+        QRect(0, 0, 167, 113), QRect(37, 29, 53, 41), QRect(0, 0, 41, 29),
+        QRect(126, 84, 41, 29), QRect(160, 107, 30, 20), QRect(-20, -15, 40, 35),
+    };
+    for (const QRect& r : clarityRois) {
+        const QRect clamped = r.intersected(geom.rect());
+        const QImage roi = IP::applyColorRegion(geom, onlyClarity, r, 1.0);
+        CHECK(roi.size() == clamped.size());
+        if (!roi.isNull() && !clamped.isEmpty())
+            CHECK(sameRgbBytes(roi, fullClarity.copy(clamped)));
+    }
+
     EditParams onlySharp;
     onlySharp.sharpness = 70;
     const QImage fullSharp = IP::applyColor(geom, onlySharp, 1.0);
@@ -3693,6 +3873,7 @@ static void testColorRegion()
     bw.bwGrainSize = 55;
     bw.bwFilter = 1;
     bw.sharpness = 40;
+    bw.clarity = 35;
     for (double grainScale : {1.0, 1.9, 3.0}) {
         const QImage fullBw = IP::applyColor(geom, bw, grainScale);
         const QRect bwRois[] = {

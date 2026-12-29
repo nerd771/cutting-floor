@@ -4,6 +4,7 @@
 #include "engine/histogramdata.h"
 #include "engine/imagepipeline.h"
 #include "ui/collapsiblesection.h"
+#include "ui/exiflabel.h"
 #include "ui/exportdialog.h"
 #include "ui/filmstrip.h"
 #include "ui/histogramwidget.h"
@@ -19,6 +20,7 @@
 #include <QCollator>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
 #include <QEnterEvent>
 #include <QEvent>
 #include <QFile>
@@ -38,6 +40,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QProgressBar>
+#include <QResizeEvent>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
@@ -278,6 +281,281 @@ private:
     Qt::TextElideMode m_mode;
 };
 
+// Compact child widget for the unified bottom dock: paints one continuous
+// background, a single 1 px top divider across the whole window and a single
+// full-height vertical divider at the left-panel axis.
+class BottomDock : public QWidget {
+public:
+    explicit BottomDock(QWidget* parent = nullptr)
+        : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("bottomDock"));
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(0x0A, 0x0A, 0x0A));
+        p.fillRect(QRect(0, 0, width(), 1), QColor(0x22, 0x22, 0x22));
+    }
+};
+
+// Hand-painted 22x22 circular ? button: stylesheet min-width overrides would
+// otherwise let the button collapse to text width in a tight header layout.
+class HelpButton : public QPushButton {
+public:
+    explicit HelpButton(QWidget* parent = nullptr)
+        : QPushButton(parent)
+    {
+        setFixedSize(22, 22);
+        setFocusPolicy(Qt::NoFocus);
+        setCursor(Qt::PointingHandCursor);
+        setAttribute(Qt::WA_Hover, true);
+        setAccessibleName(QStringLiteral("Quick help"));
+        setText(QStringLiteral("?"));
+    }
+
+    QSize sizeHint() const override { return QSize(22, 22); }
+    QSize minimumSizeHint() const override { return QSize(22, 22); }
+
+protected:
+    void enterEvent(QEnterEvent* event) override
+    {
+        QPushButton::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent* event) override
+    {
+        QPushButton::leaveEvent(event);
+        update();
+    }
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const bool hover = underMouse() && isEnabled();
+        const bool down = isDown() && isEnabled();
+        QColor bg = down ? QColor(0x2C, 0x2C, 0x2C)
+                         : (hover ? QColor(0x18, 0x18, 0x18) : QColor(Qt::transparent));
+        QColor border = down ? QColor(0xAA, 0xAA, 0xAA)
+                             : (hover ? QColor(0x88, 0x88, 0x88) : QColor(0x4A, 0x4A, 0x4A));
+        QColor fg = hover ? QColor(0xFF, 0xFF, 0xFF) : QColor(0xC8, 0xC8, 0xC8);
+        if (!isEnabled()) {
+            border = QColor(0x30, 0x30, 0x30);
+            fg = QColor(0x66, 0x66, 0x66);
+            bg = QColor(Qt::transparent);
+        }
+        const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        p.setPen(QPen(border, 1.0));
+        p.setBrush(bg);
+        p.drawEllipse(r);
+        QFont f = font();
+        f.setWeight(QFont::Bold);
+        f.setPointSizeF(9.0);
+        p.setFont(f);
+        p.setPen(fg);
+        p.drawText(rect(), Qt::AlignCenter, QStringLiteral("?"));
+    }
+};
+
+QPushButton* makeHelpButton(QWidget* parent)
+{
+    auto* b = new HelpButton(parent);
+    b->setObjectName(QStringLiteral("helpButton"));
+    return b;
+}
+
+QString helpHtml(bool tableMode)
+{
+    QString html = QStringLiteral(
+        "<div style='color:#D0D0D0; font-size:9pt;'>"
+        "<table cellspacing='0' cellpadding='3'>");
+    auto row = [&html](const QString& key, const QString& desc) {
+        html += QStringLiteral(
+                    "<tr><td style='color:#F0F0F0; padding-right:12px; white-space:nowrap;'><b>%1</b></td>"
+                    "<td style='color:#C0C0C0;'>%2</td></tr>")
+                    .arg(key, desc);
+    };
+    if (tableMode) {
+        row(QStringLiteral("Navigate"),
+            QStringLiteral("Click a frame · ←/→/↑/↓ · Home/End · Ctrl+Wheel changes columns"));
+        row(QStringLiteral("Open in DEVELOP"),
+            QStringLiteral("Double-click · Enter · D"));
+        row(QStringLiteral("Quick Look (hold Space)"),
+            QStringLiteral("←/→ navigate · P pick · R / К rotate · Enter opens DEVELOP while Space is held"));
+        row(QStringLiteral("Pick"),
+            QStringLiteral("P — red wax ring around the frame"));
+        row(QStringLiteral("Rotate"),
+            QStringLiteral("R or К = +90° · Shift+R or Shift+К = −90°"));
+        row(QStringLiteral("Delete to Trash"),
+            QStringLiteral("Backspace / Delete — Enter confirms, Esc cancels"));
+        row(QStringLiteral("Markers"),
+            QStringLiteral("<span style='color:#E03A32;'>●</span> red = Saved / Overwritten · "
+                           "<span style='color:#E6E6E6;'>•</span> white = unsaved edits or an _edited copy"));
+    } else {
+        row(QStringLiteral("Zoom &amp; pan"),
+            QStringLiteral("Wheel zooms to cursor · drag pans · Fit · 1:1 shows true 100% pixels · Z toggles Fit / 1:1"));
+        row(QStringLiteral("Before / After"),
+            QStringLiteral("Hold Space or press \\ (backslash)"));
+        row(QStringLiteral("Navigate"),
+            QStringLiteral("←/→ previous/next · click the filmstrip below · G or Esc returns to TABLE"));
+        row(QStringLiteral("Edit"),
+            QStringLiteral("A Auto Levels · C Crop &amp; Rotate · R or К rotate · B DAIDO"));
+        row(QStringLiteral("Sliders &amp; sections"),
+            QStringLiteral("Double-click a slider to reset · • marks changes · ↺ resets one section · "
+                           "right-click a section header for Solo Mode / Expand All / Collapse All"));
+        row(QStringLiteral("Actions"),
+            QStringLiteral("P Pick · Ctrl+S Save Copy · Ctrl+Z Undo · F11 Fullscreen"));
+    }
+    html += QStringLiteral("</table></div>");
+    return html;
+}
+
+class HelpPopup : public QFrame {
+public:
+    HelpPopup(bool tableMode, QWidget* anchor)
+        : QFrame(nullptr, Qt::Popup | Qt::FramelessWindowHint)
+    {
+        setObjectName(QStringLiteral("helpPopup"));
+        setAttribute(Qt::WA_DeleteOnClose, true);
+        setFixedWidth(470);
+        auto* lay = new QVBoxLayout(this);
+        lay->setContentsMargins(16, 14, 16, 14);
+        lay->setSpacing(9);
+
+        auto* title = new QLabel(tableMode ? QStringLiteral("TABLE — Quick Help")
+                                           : QStringLiteral("DEVELOP — Quick Help"),
+                                 this);
+        title->setObjectName(QStringLiteral("helpTitle"));
+        title->setFocusPolicy(Qt::NoFocus);
+        lay->addWidget(title);
+
+        auto* body = new QLabel(helpHtml(tableMode), this);
+        body->setObjectName(QStringLiteral("helpBody"));
+        body->setTextFormat(Qt::RichText);
+        body->setWordWrap(true);
+        body->setFixedWidth(438);
+        body->setFocusPolicy(Qt::NoFocus);
+        body->setTextInteractionFlags(Qt::NoTextInteraction);
+        lay->addWidget(body);
+
+        layout()->activate();
+        adjustSize();
+        const QPoint anchorTop = anchor->mapToGlobal(QPoint(0, 0));
+        QPoint pos = anchor->mapToGlobal(QPoint(0, anchor->height() + 6));
+        QScreen* scr = QGuiApplication::screenAt(anchor->mapToGlobal(anchor->rect().center()));
+        if (!scr)
+            scr = QGuiApplication::primaryScreen();
+        if (scr) {
+            const QRect avail = scr->availableGeometry();
+            pos.setX(std::clamp(pos.x(), avail.left() + 8,
+                                std::max(avail.left() + 8, avail.right() - width() - 8)));
+            if (pos.y() + height() > avail.bottom() - 8)
+                pos.setY(std::max(avail.top() + 8, anchorTop.y() - height() - 6));
+            if (pos.y() < avail.top() + 8)
+                pos.setY(avail.top() + 8);
+        }
+        move(pos);
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if (event->key() == Qt::Key_Escape) {
+            close();
+            event->accept();
+            return;
+        }
+        QFrame::keyPressEvent(event);
+    }
+};
+
+void showHelpPopup(QWidget* anchor, bool tableMode)
+{
+    if (!anchor)
+        return;
+    auto* popup = new HelpPopup(tableMode, anchor);
+    popup->show();
+    popup->raise();
+}
+
+class DarkConfirmDialog {
+public:
+    static bool confirm(QWidget* parent, const QString& title, const QString& text,
+                        const QString& info, const QString& acceptText)
+    {
+        QDialog dlg(parent, Qt::Dialog | Qt::FramelessWindowHint);
+        dlg.setObjectName(QStringLiteral("confirmDialog"));
+        dlg.setModal(true);
+        auto* lay = new QVBoxLayout(&dlg);
+        lay->setContentsMargins(18, 16, 18, 14);
+        lay->setSpacing(10);
+
+        auto* titleLabel = new QLabel(title, &dlg);
+        titleLabel->setObjectName(QStringLiteral("confirmTitle"));
+        lay->addWidget(titleLabel);
+
+        auto* textLabel = new QLabel(text, &dlg);
+        textLabel->setObjectName(QStringLiteral("confirmText"));
+        textLabel->setWordWrap(true);
+        textLabel->setFixedWidth(394);
+        lay->addWidget(textLabel);
+
+        auto* infoLabel = new QLabel(info, &dlg);
+        infoLabel->setObjectName(QStringLiteral("confirmInfo"));
+        infoLabel->setWordWrap(true);
+        infoLabel->setFixedWidth(394);
+        lay->addWidget(infoLabel);
+
+        auto* row = new QHBoxLayout;
+        row->setSpacing(8);
+        row->addStretch(1);
+        auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), &dlg);
+        cancelBtn->setObjectName(QStringLiteral("confirmCancelButton"));
+        cancelBtn->setFixedHeight(30);
+        cancelBtn->setAutoDefault(false);
+        auto* acceptBtn = new QPushButton(acceptText, &dlg);
+        acceptBtn->setObjectName(QStringLiteral("dangerButton"));
+        acceptBtn->setFixedHeight(30);
+        acceptBtn->setDefault(true);
+        acceptBtn->setAutoDefault(true);
+        row->addWidget(cancelBtn, 0);
+        row->addWidget(acceptBtn, 0);
+        lay->addLayout(row);
+
+        QObject::connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+        QObject::connect(acceptBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+        dlg.adjustSize();
+        if (QWidget* pw = parent ? parent->window() : nullptr) {
+            const QRect pg(pw->mapToGlobal(QPoint(0, 0)), pw->size());
+            dlg.move(pg.center() - QPoint(dlg.width() / 2, dlg.height() / 2));
+        }
+        acceptBtn->setFocus();
+        return dlg.exec() == QDialog::Accepted;
+    }
+};
+
+bool isRotateKeyEvent(const QKeyEvent* event)
+{
+    if (!event)
+        return false;
+    if (event->key() == Qt::Key_R)
+        return true;
+    const ushort keyUnicode = static_cast<ushort>(event->key());
+    if (keyUnicode == 0x043A || keyUnicode == 0x041A) // Ukrainian к / К
+        return true;
+    const QString text = event->text();
+    if (text.size() == 1) {
+        const ushort u = text.at(0).unicode();
+        if (u == 0x043A || u == 0x041A)
+            return true;
+    }
+    return false;
+}
+
 // Monochrome folder glyphs for the folder tree (avoids colourful Breeze icons).
 class MonoIconProvider : public QAbstractFileIconProvider {
 public:
@@ -369,9 +647,14 @@ MainWindow::MainWindow(QWidget* parent)
     m_detailDebounceTimer = new QTimer(this);
     m_detailDebounceTimer->setSingleShot(true);
     m_detailDebounceTimer->setInterval(kDetailDebounceMs);
+    m_savedStoreTimer = new QTimer(this);
+    m_savedStoreTimer->setSingleShot(true);
+    m_savedStoreTimer->setInterval(180);
+    connect(m_savedStoreTimer, &QTimer::timeout, this, [this]() { flushSavedStore(); });
 
     m_exportWatcher = new QFutureWatcher<cf::SaveResult>(this);
     m_picksStore.load();
+    m_savedStore.load();
 
     buildUi();
     connectSignals();
@@ -382,6 +665,7 @@ MainWindow::MainWindow(QWidget* parent)
     updatePicksUi();
     updateTableHeader();
     updateTableSideInfo();
+    updateTableHeaderLayout();
     updateActionStates();
     noteActivity();
 }
@@ -403,6 +687,9 @@ MainWindow::~MainWindow()
         m_idleTrimTimer->stop();
     if (m_detailDebounceTimer)
         m_detailDebounceTimer->stop();
+    flushSavedStore();
+    if (m_savedStoreTimer)
+        m_savedStoreTimer->stop();
     // Workers touch m_frameCache / m_inflightPreloads, so drain before members die.
     if (m_ioPool)
         m_ioPool->waitForDone();
@@ -468,8 +755,31 @@ void MainWindow::updatePreloadState()
         m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    updateTableHeaderLayout();
+}
+
+void MainWindow::updateTableHeaderLayout()
+{
+    if (!m_headerTable)
+        return;
+    // At the 1140 px minimum width the TABLE toolbar switches to icon/button
+    // groups without the COLS/SHOW/SHEET captions so every control stays
+    // readable and the path/counts labels never overlap.
+    const bool compact = width() < 1320;
+    if (m_tableColsLabel)
+        m_tableColsLabel->setVisible(!compact);
+    if (m_tableShowLabel)
+        m_tableShowLabel->setVisible(!compact);
+    if (m_tableSheetLabel)
+        m_tableSheetLabel->setVisible(!compact);
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    flushSavedStore();
     event->accept();
 }
 
@@ -530,7 +840,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.7.3"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.8"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -595,6 +905,12 @@ QWidget* MainWindow::buildHeaderDev()
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(8);
 
+    auto* headerDivider = new QFrame(w);
+    headerDivider->setObjectName(QStringLiteral("headerDivider"));
+    headerDivider->setFixedSize(1, 18);
+    l->addWidget(headerDivider, 0);
+    l->addSpacing(2);
+
     auto* title = new ElidedLabel(Qt::ElideRight, w);
     title->setObjectName(QStringLiteral("infoTitle"));
     title->setMinimumWidth(70);
@@ -604,11 +920,10 @@ QWidget* MainWindow::buildHeaderDev()
     title->setProperty("headerDrag", true);
     m_infoTitle = title;
 
-    auto* details = new ElidedLabel(Qt::ElideRight, w);
+    auto* details = new ExifElidedLabel(w);
     details->setObjectName(QStringLiteral("infoDetails"));
-    details->setMinimumWidth(50);
-    details->setText(QString());
     details->setProperty("headerDrag", true);
+    details->setMessage(QString());
     m_infoDetails = details;
 
     m_pickBadge = new QLabel(QStringLiteral("PICK"), w);
@@ -643,11 +958,16 @@ QWidget* MainWindow::buildHeaderDev()
     m_zoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_zoomLabel->setFixedWidth(96);
 
+    m_devHelpBtn = makeHelpButton(w);
+    m_devHelpBtn->setToolTip(QStringLiteral("DEVELOP quick help & shortcuts"));
+    connect(m_devHelpBtn, &QPushButton::clicked, this, [this]() { showHelpPopup(m_devHelpBtn, false); });
+
     l->addWidget(m_infoTitle, 0);
     l->addWidget(m_infoDetails, 1);
     l->addWidget(m_pickBadge, 0);
     l->addWidget(m_beforeBadge, 0);
     l->addSpacing(2);
+    l->addWidget(m_devHelpBtn, 0);
     l->addWidget(m_fitBtn, 0);
     l->addWidget(m_actualBtn, 0);
     l->addWidget(m_zoomLabel, 0);
@@ -662,15 +982,20 @@ QWidget* MainWindow::buildHeaderTable()
     w->setProperty("headerDrag", true);
     auto* l = new QHBoxLayout(w);
     l->setContentsMargins(0, 0, 0, 0);
-    l->setSpacing(7);
+    l->setSpacing(5);
 
     auto* path = new ElidedLabel(Qt::ElideMiddle, w);
     path->setObjectName(QStringLiteral("tablePathLabel"));
     path->setProperty("headerDrag", true);
-    path->setMinimumWidth(80);
+    path->setMinimumWidth(50);
     path->setText(QStringLiteral("Open a folder in the tree"));
     m_tablePathLabel = path;
     l->addWidget(path, 1);
+
+    m_tableHelpBtn = makeHelpButton(w);
+    m_tableHelpBtn->setToolTip(QStringLiteral("TABLE quick help & shortcuts"));
+    connect(m_tableHelpBtn, &QPushButton::clicked, this, [this]() { showHelpPopup(m_tableHelpBtn, true); });
+    l->addWidget(m_tableHelpBtn, 0);
 
     m_tableCountsLabel = new QLabel(QStringLiteral("0 frames · 0 picks"), w);
     m_tableCountsLabel->setObjectName(QStringLiteral("tableCountsLabel"));
@@ -680,6 +1005,7 @@ QWidget* MainWindow::buildHeaderTable()
 
     auto* rowsLabel = new QLabel(QStringLiteral("COLS"), w);
     rowsLabel->setObjectName(QStringLiteral("tableControlLabel"));
+    m_tableColsLabel = rowsLabel;
     l->addWidget(rowsLabel, 0);
     m_densityGroup = new QButtonGroup(w);
     m_densityGroup->setExclusive(true);
@@ -687,7 +1013,7 @@ QWidget* MainWindow::buildHeaderTable()
         auto* b = new QPushButton(QString::number(cols), w);
         b->setObjectName(QStringLiteral("densityButton"));
         b->setCheckable(true);
-        b->setFixedSize(28, 26);
+        b->setFixedSize(26, 26);
         b->setFocusPolicy(Qt::NoFocus);
         b->setCursor(Qt::PointingHandCursor);
         b->setToolTip(QStringLiteral("%1 frames per film strip (Ctrl+wheel)").arg(cols));
@@ -700,6 +1026,7 @@ QWidget* MainWindow::buildHeaderTable()
 
     auto* showLabel = new QLabel(QStringLiteral("SHOW"), w);
     showLabel->setObjectName(QStringLiteral("tableControlLabel"));
+    m_tableShowLabel = showLabel;
     l->addWidget(showLabel, 0);
     m_filterAllBtn = makeTableToggle(QStringLiteral("All"), QStringLiteral("Show all frames"), w);
     m_filterPicksBtn = makeTableToggle(QStringLiteral("Picks"), QStringLiteral("Show only picked frames (red wax rings)"), w);
@@ -711,6 +1038,7 @@ QWidget* MainWindow::buildHeaderTable()
 
     auto* sheetLabel = new QLabel(QStringLiteral("SHEET"), w);
     sheetLabel->setObjectName(QStringLiteral("tableControlLabel"));
+    m_tableSheetLabel = sheetLabel;
     l->addWidget(sheetLabel, 0);
     m_sheetColorBtn = makeTableToggle(QStringLiteral("Color"), QStringLiteral("Colour contact sheet"), w);
     m_sheetBwBtn = makeTableToggle(QStringLiteral("BW Sheet"), QStringLiteral("High-contrast DAIDO-style monochrome look for the whole sheet (visual only)"), w);
@@ -723,19 +1051,116 @@ QWidget* MainWindow::buildHeaderTable()
 
 void MainWindow::syncBottomBarHeights()
 {
-    if (!m_saveFooter || !m_filmstrip)
+    if (!m_bottomDock || !m_saveFooter || !m_filmstrip)
         return;
     if (QLayout* fl = m_saveFooter->layout())
         fl->activate();
     const int footerNatural = m_saveFooter->sizeHint().height();
     const int stripHeight = m_filmstrip->preferredHeight();
-    const int target = std::max(footerNatural, stripHeight);
-    if (auto* ft = qobject_cast<QVBoxLayout*>(m_saveFooter->layout())) {
-        const int extra = std::max(0, target - footerNatural);
-        ft->setContentsMargins(0, 7 + extra / 2, 0, 6 + (extra - extra / 2));
-    }
-    m_saveFooter->setFixedHeight(target);
-    m_filmstrip->setFixedHeight(target);
+    const int inner = std::max({footerNatural, stripHeight, 100});
+    const int dockHeight = 1 + inner; // 1 px continuous top divider
+    m_bottomDock->setFixedHeight(dockHeight);
+    m_saveFooter->setFixedHeight(inner);
+    m_filmstrip->setFixedHeight(inner);
+}
+
+QWidget* MainWindow::buildBottomDock()
+{
+    auto* dock = new BottomDock();
+    auto* dl = new QHBoxLayout(dock);
+    dl->setContentsMargins(0, 1, 0, 0); // leave the top 1 px line to BottomDock
+    dl->setSpacing(0);
+
+    // ---- QUICK SAVE · JPEG (native left section of the dock) ----
+    auto* footer = new QWidget(dock);
+    footer->setObjectName(QStringLiteral("saveFooter"));
+    footer->setFixedWidth(356);
+    footer->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    m_saveFooter = footer;
+    auto* ft = new QVBoxLayout(footer);
+    ft->setContentsMargins(12, 8, 12, 8);
+    ft->setSpacing(5);
+    ft->addStretch(1);
+
+    auto* qualityRow = new QHBoxLayout;
+    qualityRow->setSpacing(6);
+    qualityRow->addWidget(makeSectionLabel(QStringLiteral("QUICK SAVE · JPEG")), 0);
+    qualityRow->addStretch(1);
+    m_resetAllBtn = new QPushButton(QStringLiteral("Reset All"), footer);
+    m_resetAllBtn->setObjectName(QStringLiteral("ghostButton"));
+    m_resetAllBtn->setFixedHeight(25);
+    m_resetAllBtn->setFocusPolicy(Qt::NoFocus);
+    m_resetAllBtn->setCursor(Qt::PointingHandCursor);
+    m_resetAllBtn->setToolTip(QStringLiteral("Reset all edits on this photo (Ctrl+Z brings them back)"));
+    qualityRow->addWidget(m_resetAllBtn, 0);
+    m_qualitySpin = new QSpinBox(footer);
+    m_qualitySpin->setRange(70, 100);
+    m_qualitySpin->setValue(92);
+    m_qualitySpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    m_qualitySpin->setAlignment(Qt::AlignCenter);
+    m_qualitySpin->setFixedSize(48, 27);
+    m_qualitySpin->setToolTip(QStringLiteral("Quick Save Copy / Overwrite JPEG quality (default 92). Use Export As for more options."));
+    qualityRow->addWidget(m_qualitySpin, 0);
+    ft->addLayout(qualityRow);
+
+    auto* saveRow = new QHBoxLayout;
+    saveRow->setSpacing(6);
+    m_saveCopyBtn = new QPushButton(QStringLiteral("Save Copy"), footer);
+    m_saveCopyBtn->setObjectName(QStringLiteral("primaryButton"));
+    m_saveCopyBtn->setFixedHeight(33);
+    m_saveCopyBtn->setMinimumWidth(0);
+    m_saveCopyBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_saveCopyBtn->setFocusPolicy(Qt::NoFocus);
+    m_saveCopyBtn->setCursor(Qt::PointingHandCursor);
+    m_saveCopyBtn->setToolTip(QStringLiteral("Quick JPEG copy at full resolution: <name>_edited.jpg (Ctrl+S)"));
+    m_exportAsBtn = new QPushButton(QStringLiteral("Export As…"), footer);
+    m_exportAsBtn->setObjectName(QStringLiteral("exportAsButton"));
+    m_exportAsBtn->setFixedSize(104, 33);
+    m_exportAsBtn->setFocusPolicy(Qt::NoFocus);
+    m_exportAsBtn->setCursor(Qt::PointingHandCursor);
+    m_exportAsBtn->setToolTip(QStringLiteral("Export with detailed options: JPEG / PNG / WebP / TIFF, size, quality and target file size (Ctrl+Shift+E)"));
+    m_overwriteBtn = new QPushButton(QStringLiteral("Overwrite"), footer);
+    m_overwriteBtn->setObjectName(QStringLiteral("overwriteButton"));
+    m_overwriteBtn->setFixedHeight(33);
+    m_overwriteBtn->setFixedWidth(88);
+    m_overwriteBtn->setFocusPolicy(Qt::NoFocus);
+    m_overwriteBtn->setCursor(Qt::PointingHandCursor);
+    m_overwriteBtn->setToolTip(QStringLiteral("Replace the original JPEG — asks for confirmation (Ctrl+Shift+S)"));
+    saveRow->addWidget(m_saveCopyBtn, 1);
+    saveRow->addWidget(m_exportAsBtn, 0);
+    saveRow->addWidget(m_overwriteBtn, 0);
+    ft->addLayout(saveRow);
+
+    m_exportProgress = new QProgressBar(footer);
+    m_exportProgress->setRange(0, 0);
+    m_exportProgress->setTextVisible(false);
+    m_exportProgress->setFixedHeight(3);
+    m_exportProgress->hide();
+    ft->addWidget(m_exportProgress);
+
+    auto* toast = new ElidedLabel(Qt::ElideRight, footer);
+    toast->setObjectName(QStringLiteral("footerToast"));
+    toast->setFixedHeight(18);
+    toast->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_toastLabel = toast;
+    m_toastLabel->hide();
+    ft->addWidget(m_toastLabel);
+    ft->addStretch(1);
+
+    dl->addWidget(footer, 0);
+
+    // One continuous full-height divider between QUICK SAVE and Filmstrip.
+    auto* divider = new QFrame(dock);
+    divider->setObjectName(QStringLiteral("bottomDockDivider"));
+    divider->setFixedWidth(1);
+    divider->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    divider->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    dl->addWidget(divider, 0);
+
+    // ---- Filmstrip (right section of the same dock) ----
+    m_filmstrip = new FilmstripWidget(dock);
+    dl->addWidget(m_filmstrip, 1);
+    return dock;
 }
 
 QWidget* MainWindow::buildRightPanel()
@@ -744,16 +1169,11 @@ QWidget* MainWindow::buildRightPanel()
     right->setObjectName(QStringLiteral("rightPanel"));
     right->setMinimumWidth(480);
     auto* l = new QVBoxLayout(right);
-    // Match the 10 px bottom margin of the left panel root so the save
-    // footer and filmstrip form one aligned strip instead of the filmstrip
-    // touching the window edge.
-    l->setContentsMargins(0, 0, 0, 10);
+    l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(0);
     m_canvas = new ImageCanvas(right);
-    m_canvas->setToolTip(QStringLiteral("Wheel: zoom to cursor · Drag: pan · Double-click: Fit / 100%\nHold Space or press \\: before / after\nG / Esc: contact sheet · P: pick"));
+    m_canvas->setToolTip(QStringLiteral("Wheel: zoom to cursor · Drag: pan · Double-click: Fit / 100%\nHold Space or press \\: before / after\nG / Esc: contact sheet · P: pick · R / К: rotate"));
     l->addWidget(m_canvas, 1);
-    m_filmstrip = new FilmstripWidget(right);
-    l->addWidget(m_filmstrip, 0);
     return right;
 }
 
@@ -798,6 +1218,7 @@ void MainWindow::ensureTablePage()
     m_contactSheet->setItems(buildContactSheetItems(), m_currentIndex);
     if (m_currentIndex >= 0)
         m_contactSheet->setCurrentRow(m_currentIndex, false);
+    refreshSavedUi();
     updatePicksUi();
     updateTableHeader();
     updateTableSideInfo();
@@ -875,6 +1296,8 @@ void MainWindow::ensureDevelopPage()
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
     dl->addWidget(m_mainSplitter, 1);
+    m_bottomDock = buildBottomDock();
+    dl->addWidget(m_bottomDock, 0);
     syncBottomBarHeights();
 
     connectDevelopSignals();
@@ -888,6 +1311,7 @@ void MainWindow::ensureDevelopPage()
     if (m_filmstrip) {
         m_filmstrip->setFiles(m_files, m_currentIndex);
         refreshFilmstripPicks();
+        refreshSavedUi();
         // Recreate edited-preview overrides for rows edited in TABLE before
         // the filmstrip existed (lazy page construction).
         for (const QString& raw : m_files) {
@@ -979,7 +1403,7 @@ QWidget* MainWindow::buildTableSidePanel()
     connect(m_clearPicksBtn, &QPushButton::clicked, this, &MainWindow::clearCurrentFolderPicks);
     il->addWidget(m_clearPicksBtn, 0, Qt::AlignLeft);
 
-    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · Hold Space: Preview\n· P: Mark · R: Rotate"), info);
+    auto* hint = new QLabel(QStringLiteral("Dbl-Click: Develop · Hold Space: Preview\n· P: Mark · R / К: Rotate"), info);
     hint->setObjectName(QStringLiteral("tableHint"));
     hint->setWordWrap(true);
     il->addWidget(hint);
@@ -1000,7 +1424,7 @@ QWidget* MainWindow::buildLeftPanel()
     auto* panel = new QWidget;
     panel->setObjectName(QStringLiteral("leftPanel"));
     auto* root = new QVBoxLayout(panel);
-    root->setContentsMargins(14, 10, 14, 10);
+    root->setContentsMargins(14, 10, 14, 8);
     root->setSpacing(8);
 
     // ---- live histogram (pinned, never collapses) ----
@@ -1076,10 +1500,15 @@ QWidget* MainWindow::buildLeftPanel()
     m_shadows->setFixedHeight(kRow);
     m_shadows->setToolTip(QStringLiteral("Shadows: positive lifts dark areas, negative deepens them"));
     lightLay->addWidget(m_shadows);
+    m_clarity = new ParamSlider(QStringLiteral("Clarity"), -100, 100, 0, lightParent);
+    m_clarity->setFixedHeight(kRow);
+    m_clarity->setToolTip(QStringLiteral("Luminance-only local midtone contrast: positive adds depth and volume, negative softens (double-click to reset)"));
+    lightLay->addWidget(m_clarity);
     bindSlider(m_brightness, [](cf::EditParams& p, int v) { p.brightness = v; }, false, fmtSigned);
     bindSlider(m_contrast, [](cf::EditParams& p, int v) { p.contrast = v; }, false, fmtSigned);
     bindSlider(m_highlights, [](cf::EditParams& p, int v) { p.highlights = v; }, false, fmtSigned);
     bindSlider(m_shadows, [](cf::EditParams& p, int v) { p.shadows = v; }, false, fmtSigned);
+    bindSlider(m_clarity, [](cf::EditParams& p, int v) { p.clarity = v; }, false, fmtSigned);
 
     // 2. LEVELS — open by default, Auto lives in the header
     m_levelsSection = addSection(QStringLiteral("LEVELS"), QStringLiteral("develop/section/levels"),
@@ -1160,8 +1589,8 @@ QWidget* MainWindow::buildLeftPanel()
                                false, QStringLiteral("sectionCropRotate"));
     auto* cropLay = m_cropSection->contentLayout();
     QWidget* cropParent = m_cropSection->contentWidget();
-    m_rotLeftBtn = makeSectionActionButton(QStringLiteral("-90°"), QStringLiteral("Rotate 90° counter-clockwise (Shift+R)"));
-    m_rotRightBtn = makeSectionActionButton(QStringLiteral("+90°"), QStringLiteral("Rotate 90° clockwise (R)"));
+    m_rotLeftBtn = makeSectionActionButton(QStringLiteral("-90°"), QStringLiteral("Rotate 90° counter-clockwise (Shift+R / Shift+К)"));
+    m_rotRightBtn = makeSectionActionButton(QStringLiteral("+90°"), QStringLiteral("Rotate 90° clockwise (R / К)"));
     m_cropSection->addHeaderWidget(m_rotLeftBtn);
     m_cropSection->addHeaderWidget(m_rotRightBtn);
 
@@ -1319,76 +1748,6 @@ QWidget* MainWindow::buildLeftPanel()
     m_controlsScroll->setWidget(content);
     root->addWidget(m_controlsScroll, 1);
 
-    // ---- pinned save footer (never collapses) ----
-    auto* footer = new QWidget(panel);
-    footer->setObjectName(QStringLiteral("saveFooter"));
-    m_saveFooter = footer;
-    auto* ft = new QVBoxLayout(footer);
-    ft->setContentsMargins(0, 7, 0, 6);
-    ft->setSpacing(5);
-
-    auto* qualityRow = new QHBoxLayout;
-    qualityRow->setSpacing(6);
-    qualityRow->addWidget(makeSectionLabel(QStringLiteral("QUICK SAVE · JPEG")), 0);
-    qualityRow->addStretch(1);
-    m_resetAllBtn = new QPushButton(QStringLiteral("Reset All"), footer);
-    m_resetAllBtn->setObjectName(QStringLiteral("ghostButton"));
-    m_resetAllBtn->setFixedHeight(25);
-    m_resetAllBtn->setFocusPolicy(Qt::NoFocus);
-    m_resetAllBtn->setCursor(Qt::PointingHandCursor);
-    m_resetAllBtn->setToolTip(QStringLiteral("Reset all edits on this photo (Ctrl+Z brings them back)"));
-    qualityRow->addWidget(m_resetAllBtn, 0);
-    m_qualitySpin = new QSpinBox(footer);
-    m_qualitySpin->setRange(70, 100);
-    m_qualitySpin->setValue(92);
-    m_qualitySpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    m_qualitySpin->setAlignment(Qt::AlignCenter);
-    m_qualitySpin->setFixedSize(48, 27);
-    m_qualitySpin->setToolTip(QStringLiteral("Quick Save Copy / Overwrite JPEG quality (default 92). Use Export As for more options."));
-    qualityRow->addWidget(m_qualitySpin, 0);
-    ft->addLayout(qualityRow);
-
-    auto* saveRow = new QHBoxLayout;
-    saveRow->setSpacing(5);
-    m_saveCopyBtn = new QPushButton(QStringLiteral("Save Copy"), footer);
-    m_saveCopyBtn->setObjectName(QStringLiteral("primaryButton"));
-    m_saveCopyBtn->setFixedHeight(33);
-    m_saveCopyBtn->setFocusPolicy(Qt::NoFocus);
-    m_saveCopyBtn->setCursor(Qt::PointingHandCursor);
-    m_saveCopyBtn->setToolTip(QStringLiteral("Quick JPEG copy at full resolution: <name>_edited.jpg (Ctrl+S)"));
-    m_exportAsBtn = new QPushButton(QStringLiteral("Export As…"), footer);
-    m_exportAsBtn->setObjectName(QStringLiteral("exportAsButton"));
-    m_exportAsBtn->setFixedSize(98, 33);
-    m_exportAsBtn->setFocusPolicy(Qt::NoFocus);
-    m_exportAsBtn->setCursor(Qt::PointingHandCursor);
-    m_exportAsBtn->setToolTip(QStringLiteral("Export with detailed options: JPEG / PNG / WebP / TIFF, size, quality and target file size (Ctrl+Shift+E)"));
-    m_overwriteBtn = new QPushButton(QStringLiteral("Overwrite"), footer);
-    m_overwriteBtn->setFixedHeight(33);
-    m_overwriteBtn->setFixedWidth(84);
-    m_overwriteBtn->setFocusPolicy(Qt::NoFocus);
-    m_overwriteBtn->setCursor(Qt::PointingHandCursor);
-    m_overwriteBtn->setToolTip(QStringLiteral("Replace the original JPEG — asks for confirmation (Ctrl+Shift+S)"));
-    saveRow->addWidget(m_saveCopyBtn, 1);
-    saveRow->addWidget(m_exportAsBtn, 0);
-    saveRow->addWidget(m_overwriteBtn, 0);
-    ft->addLayout(saveRow);
-
-    m_exportProgress = new QProgressBar(footer);
-    m_exportProgress->setRange(0, 0);
-    m_exportProgress->setTextVisible(false);
-    m_exportProgress->setFixedHeight(3);
-    m_exportProgress->hide();
-    ft->addWidget(m_exportProgress);
-
-    auto* toast = new ElidedLabel(Qt::ElideRight, footer);
-    toast->setObjectName(QStringLiteral("footerToast"));
-    toast->setFixedHeight(18);
-    toast->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    m_toastLabel = toast;
-    ft->addWidget(m_toastLabel);
-
-    root->addWidget(footer, 0);
-
     for (CollapsibleSection* section : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
                                         m_colorSection, m_cropSection, m_lensSection, m_presetsSection})
         wireTopLevelSection(section);
@@ -1523,6 +1882,7 @@ void MainWindow::resetSection(CollapsibleSection* section)
         next.contrast = def.contrast;
         next.highlights = def.highlights;
         next.shadows = def.shadows;
+        next.clarity = def.clarity;
     } else if (section == m_levelsSection) {
         next.blackPoint = def.blackPoint;
         next.whitePoint = def.whitePoint;
@@ -1601,7 +1961,8 @@ void MainWindow::updateSectionIndicators()
         return; // DEVELOP page not built yet
     const cf::EditParams def;
     m_lightSection->setDirty(m_params.brightness != def.brightness || m_params.contrast != def.contrast
-                             || m_params.highlights != def.highlights || m_params.shadows != def.shadows);
+                             || m_params.highlights != def.highlights || m_params.shadows != def.shadows
+                             || m_params.clarity != def.clarity);
     m_levelsSection->setDirty(m_params.blackPoint != def.blackPoint || m_params.whitePoint != def.whitePoint);
     m_whiteBalanceSection->setDirty(m_params.temp != def.temp || m_params.tint != def.tint);
     m_colorSection->setDirty(m_params.saturation != def.saturation || m_params.vibrance != def.vibrance
@@ -1746,6 +2107,10 @@ void MainWindow::connectTableSignals()
         if (m_mode == AppMode::Table)
             rotateTableRow(row, direction);
     });
+    connect(m_contactSheet, &ContactSheetWidget::deleteRequested, this, [this](int row) {
+        if (m_mode == AppMode::Table && row >= 0 && row < m_files.size())
+            removePhotos({row}, true);
+    });
     connect(m_contactSheet, &ContactSheetWidget::currentRowChanged, this, [this](int row) {
         if (m_mode == AppMode::Table && row >= 0 && row < m_files.size())
             m_currentIndex = row;
@@ -1862,6 +2227,7 @@ void MainWindow::applyMode(AppMode mode)
         }
         recomputeTableEditedPaths();
         updatePicksUi();
+        refreshSavedUi();
         if (m_currentIndex >= 0 && m_currentIndex < m_files.size())
             m_contactSheet->setCurrentRow(m_currentIndex, true);
         updateTableHeader();
@@ -1872,6 +2238,7 @@ void MainWindow::applyMode(AppMode mode)
         updatePreloadState();
         updateInfoBar();
         updateActionStates();
+        refreshSavedUi();
         if (m_pickBadge)
             m_pickBadge->setVisible(m_frame.ok && m_picksStore.isPicked(activePathKey()));
         if (m_canvas)
@@ -1989,6 +2356,42 @@ void MainWindow::refreshFilmstripPicks()
 {
     if (m_filmstrip)
         m_filmstrip->setPickedPaths(m_picksStore.picks());
+}
+
+void MainWindow::refreshSavedUi()
+{
+    if (m_contactSheet)
+        m_contactSheet->setSavedStates(m_savedStore.states());
+    if (m_filmstrip)
+        m_filmstrip->setSavedStates(m_savedStore.states());
+}
+
+void MainWindow::scheduleSavedStoreSave()
+{
+    m_savedStoreDirty = true;
+    if (m_savedStoreTimer)
+        m_savedStoreTimer->start();
+}
+
+void MainWindow::flushSavedStore()
+{
+    if (m_savedStoreTimer)
+        m_savedStoreTimer->stop();
+    if (!m_savedStoreDirty)
+        return;
+    if (m_savedStore.save())
+        m_savedStoreDirty = false;
+}
+
+void MainWindow::markFrameSaved(const QString& sourcePath, bool overwritten)
+{
+    if (sourcePath.trimmed().isEmpty())
+        return;
+    const QString abs = QFileInfo(sourcePath).absoluteFilePath();
+    if (!m_savedStore.markSaved(abs, overwritten))
+        return;
+    scheduleSavedStoreSave();
+    refreshSavedUi();
 }
 
 void MainWindow::updatePicksUi()
@@ -2153,7 +2556,7 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -2198,8 +2601,10 @@ void MainWindow::connectSignals()
             m_canvas->setGridVisible(false);
     });
     connect(m_toastTimer, &QTimer::timeout, this, [this]() {
-        if (m_toastLabel)
+        if (m_toastLabel) {
             m_toastLabel->clear();
+            m_toastLabel->hide();
+        }
         if (m_tableToastLabel)
             m_tableToastLabel->clear();
     });
@@ -2436,7 +2841,7 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     updateClipLabel(cf::HistogramData{});
     const QString folderName = QFileInfo(absFolder).fileName().isEmpty() ? absFolder : QFileInfo(absFolder).fileName();
     m_infoTitle->setText(folderName);
-    m_infoDetails->setText(QStringLiteral("Reading folder…"));
+    m_infoDetails->setMessage(QStringLiteral("Reading folder…"));
     if (m_tablePathLabel) {
         m_tablePathLabel->setText(prettyPath(absFolder));
         m_tablePathLabel->setToolTip(absFolder);
@@ -2530,6 +2935,8 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
     if (target < 0 && !m_files.isEmpty())
         target = 0;
 
+    if (m_savedStore.removeMissingInFolder(res.folder))
+        scheduleSavedStoreSave();
     recomputeTableEditedPaths();
     if (m_contactSheet) {
         m_contactSheet->setPicks(m_picksStore.picks());
@@ -2538,6 +2945,7 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
     if (m_filmstrip)
         m_filmstrip->setFiles(m_files, target);
     refreshFilmstripPicks();
+    refreshSavedUi();
 
     if (m_files.isEmpty()) {
         m_currentIndex = -1;
@@ -2637,7 +3045,7 @@ void MainWindow::clearFrame(const QString& placeholder)
         m_histogram->clear();
     updateClipLabel(cf::HistogramData{});
     m_infoTitle->setText(m_currentFolder.isEmpty() ? QStringLiteral("Cutting Floor") : QFileInfo(m_currentFolder).fileName());
-    m_infoDetails->setText(QStringLiteral("No photo"));
+    m_infoDetails->setMessage(QStringLiteral("No photo"));
     setWindowTitle(QStringLiteral("Cutting Floor"));
     updateActionStates();
 }
@@ -2710,7 +3118,7 @@ void MainWindow::showFrame(int index, bool forceReload)
         // startup and folder browsing stay light. The frame is loaded on demand
         // when the user actually switches to DEVELOP; Quick Look uses the
         // contact sheet's own preview cache.
-        m_infoDetails->setText(QStringLiteral("No photo"));
+        m_infoDetails->setMessage(QStringLiteral("No photo"));
         m_placeholderText = QStringLiteral("Press D or Return in TABLE to develop");
         if (m_canvas) {
             m_canvas->setImage(QImage());
@@ -2721,7 +3129,7 @@ void MainWindow::showFrame(int index, bool forceReload)
         return;
     }
 
-    m_infoDetails->setText(QStringLiteral("Loading…"));
+    m_infoDetails->setMessage(QStringLiteral("Loading…"));
 
     const int serial = ++m_loadSerial;
     m_loadingFrame = true;
@@ -2788,7 +3196,7 @@ void MainWindow::applyLoadedFrame(const cf::LoadedFrame& frame, int serial)
         m_frame = cf::LoadedFrame{};
         if (m_currentIndex >= 0 && m_currentIndex < m_files.size())
             setWindowTitle(QStringLiteral("%1 — Cutting Floor").arg(QFileInfo(m_files.at(m_currentIndex)).fileName()));
-        m_infoDetails->setText(QStringLiteral("Could not open photo"));
+        m_infoDetails->setMessage(QStringLiteral("Could not open photo"));
         m_placeholderText = QStringLiteral("Could not open photo\n%1").arg(frame.error);
         if (m_canvas) {
             m_canvas->setImage(QImage());
@@ -3263,7 +3671,7 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
     copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -3332,21 +3740,16 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
 
     if (deleteSourceFiles) {
         const QString first = QFileInfo(m_files.at(rows.first())).fileName();
-        QMessageBox box(this);
-        box.setIcon(QMessageBox::Warning);
-        box.setWindowTitle(QStringLiteral("Delete Photo + Source File"));
-        if (rows.size() == 1) {
-            box.setText(QStringLiteral("Delete \"%1\" together with its source file?").arg(first));
-            box.setInformativeText(QStringLiteral("The photo is removed from the filmstrip and its source file is moved to the desktop Trash. You can restore it from Trash."));
-        } else {
-            box.setText(QStringLiteral("Delete %1 photos together with their source files?").arg(rows.size()));
-            box.setInformativeText(QStringLiteral("The photos are removed from the filmstrip and their source files are moved to the desktop Trash. You can restore them from Trash."));
-        }
-        QPushButton* cancelBtn = box.addButton(QStringLiteral("Cancel"), QMessageBox::RejectRole);
-        QPushButton* delBtn = box.addButton(QStringLiteral("Move to Trash"), QMessageBox::DestructiveRole);
-        box.setDefaultButton(cancelBtn);
-        box.exec();
-        if (box.clickedButton() != delBtn)
+        const QString dialogTitle = rows.size() == 1
+            ? QStringLiteral("Delete Photo + Source File")
+            : QStringLiteral("Delete %1 Photos + Source Files").arg(rows.size());
+        const QString text = rows.size() == 1
+            ? QStringLiteral("Delete \"%1\" together with its source file?").arg(first)
+            : QStringLiteral("Delete %1 photos together with their source files?").arg(rows.size());
+        const QString info = rows.size() == 1
+            ? QStringLiteral("The photo is removed from the contact sheet and filmstrip; its source file is moved to the desktop Trash. Press Enter to confirm or Esc to cancel.")
+            : QStringLiteral("The photos are removed from the contact sheet and filmstrip; their source files are moved to the desktop Trash. Press Enter to confirm or Esc to cancel.");
+        if (!DarkConfirmDialog::confirm(this, dialogTitle, text, info, QStringLiteral("Move to Trash")))
             return;
     }
 
@@ -3354,9 +3757,11 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     const int oldActiveIndex = m_currentIndex;
     QSet<int> removeSet;
     QStringList removedNames;
+    QStringList removedPaths;
     QStringList failedNames;
     bool activeRemoved = false;
     bool picksChanged = false;
+    bool savedChanged = false;
     for (int r : rows) {
         const QString path = QFileInfo(m_files.at(r)).absoluteFilePath();
         if (deleteSourceFiles) {
@@ -3365,9 +3770,12 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
                 failedNames << QFileInfo(path).fileName();
                 continue;
             }
+            if (m_savedStore.clearPath(path))
+                savedChanged = true;
         }
         removeSet.insert(r);
         removedNames << QFileInfo(path).fileName();
+        removedPaths << path;
         if (!activeKey.isEmpty() && path == activeKey)
             activeRemoved = true;
         if (m_picksStore.setPicked(path, false))
@@ -3379,6 +3787,8 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     }
     if (picksChanged)
         m_picksStore.save();
+    if (savedChanged)
+        scheduleSavedStoreSave();
 
     if (activeRemoved) {
         // The active file is going away: drop its transient state without saving a session.
@@ -3428,9 +3838,14 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
         const QString path = QFileInfo(m_files.at(r)).absoluteFilePath();
         eraseSession(path);
         m_frameCache.remove(path);
+        m_thumbTokens.remove(path);
         QMutexLocker lock(&m_inflightMutex);
         m_inflightPreloads.remove(path);
     }
+    if (m_contactSheet)
+        m_contactSheet->forgetPaths(removedPaths);
+    if (m_filmstrip)
+        m_filmstrip->forgetPaths(removedPaths);
 
     QStringList newFiles;
     QList<int> keptOldIndices;
@@ -3478,8 +3893,11 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     else
         showFrame(nextNew >= 0 ? nextNew : 0);
     updatePicksUi();
+    refreshSavedUi();
     updateTableHeader();
     updateTableSideInfo();
+    if (m_mode == AppMode::Table && m_contactSheet && !m_files.isEmpty())
+        m_contactSheet->setFocus(Qt::OtherFocusReason);
     noteActivity();
 
     const int removedCount = removedNames.size();
@@ -4003,7 +4421,7 @@ void MainWindow::updateClipLabel(const cf::HistogramData& data)
 void MainWindow::updateInfoBar()
 {
     if (!m_frame.ok) {
-        m_infoDetails->setText(QStringLiteral("No photo"));
+        m_infoDetails->setMessage(QStringLiteral("No photo"));
         return;
     }
     const QFileInfo fi(m_frame.path);
@@ -4016,22 +4434,23 @@ void MainWindow::updateInfoBar()
     if (out.isValid() && out != full)
         dims += QStringLiteral(" → %1 × %2").arg(out.width()).arg(out.height());
 
-    QStringList parts;
-    parts << dims;
+    QStringList before;
+    before << dims;
+    QStringList after;
     const cf::ExifInfo& e = m_frame.exif;
-    if (!e.camera.isEmpty())
-        parts << e.camera;
     if (!e.iso.isEmpty())
-        parts << (e.iso.startsWith(QStringLiteral("ISO"), Qt::CaseInsensitive) ? e.iso : QStringLiteral("ISO %1").arg(e.iso));
+        after << (e.iso.startsWith(QStringLiteral("ISO"), Qt::CaseInsensitive) ? e.iso : QStringLiteral("ISO %1").arg(e.iso));
     if (!e.aperture.isEmpty())
-        parts << e.aperture;
+        after << e.aperture;
     if (!e.exposure.isEmpty())
-        parts << e.exposure;
+        after << e.exposure;
     if (!e.focal.isEmpty())
-        parts << e.focal;
+        after << e.focal;
+    if (!e.exposureBias.isEmpty())
+        after << e.exposureBias;
     if (!e.lens.isEmpty() && e.lens.compare(e.camera, Qt::CaseInsensitive) != 0)
-        parts << e.lens;
-    m_infoDetails->setText(parts.join(QStringLiteral("  ·  ")));
+        after << e.lens;
+    m_infoDetails->setSegments(before, e.camera, after);
 }
 
 void MainWindow::updateTitle()
@@ -4065,7 +4484,8 @@ void MainWindow::updateActionStates()
 
     // Editable controls
     const bool editable = loaded && !m_cropMode;
-    for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_blackPoint, m_whitePoint,
+    for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_clarity,
+                           m_blackPoint, m_whitePoint,
                            m_temp, m_tint, m_saturation, m_vibrance, m_colorCyan, m_colorGreen, m_colorRed,
                            m_defringe, m_chromaDenoise, m_sharpness}) {
         if (s)
@@ -4278,6 +4698,7 @@ void MainWindow::syncControlsFromParams()
     setSlider(m_contrast, m_params.contrast);
     setSlider(m_highlights, m_params.highlights);
     setSlider(m_shadows, m_params.shadows);
+    setSlider(m_clarity, m_params.clarity);
     setSlider(m_blackPoint, m_params.blackPoint);
     setSlider(m_whitePoint, m_params.whitePoint);
     setSlider(m_temp, m_params.temp);
@@ -5020,6 +5441,7 @@ void MainWindow::onExportFinished()
         ++m_batchDone;
         if (res.ok) {
             m_batchBytes += res.bytes;
+            markFrameSaved(job.sourcePath, job.overwriteOriginal);
         } else {
             ++m_batchFailed;
             m_batchErrors << QStringLiteral("%1: %2").arg(QFileInfo(job.sourcePath).fileName(), res.error);
@@ -5085,10 +5507,12 @@ void MainWindow::onExportFinished()
         showToast(QStringLiteral("Overwrote original · %1 × %2 · %3")
                       .arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4200);
         afterOriginalOverwritten(target);
+        markFrameSaved(job.sourcePath, true);
         trimMemory();
         noteActivity();
         return;
     }
+    markFrameSaved(job.sourcePath, false);
 
     QString info = QFileInfo(res.outputPath).fileName();
     if (fmt == QStringLiteral("png")) {
@@ -5165,6 +5589,7 @@ void MainWindow::showToast(const QString& message, int msec)
     if (m_toastLabel) {
         m_toastLabel->setText(message);
         m_toastLabel->setToolTip(message);
+        m_toastLabel->setVisible(!message.isEmpty());
     }
     if (m_tableToastLabel) {
         m_tableToastLabel->setText(message);
@@ -5446,11 +5871,20 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                 m_contactSheet->navigatePreview(+1);
                 return true;
             }
-            if (key == Qt::Key_R) {
+            if (isRotateKeyEvent(ke)) {
                 if (autoRepeat)
                     return true;
                 if (m_contactSheet->currentRow() >= 0)
                     rotateTableRow(m_contactSheet->currentRow(), shift ? -1 : +1);
+                return true;
+            }
+            if (key == Qt::Key_Delete || key == Qt::Key_Backspace) {
+                if (autoRepeat)
+                    return true;
+                const int row = m_contactSheet->currentRow();
+                m_contactSheet->stopPreview();
+                if (row >= 0)
+                    removePhotos({row}, true);
                 return true;
             }
             if (key == Qt::Key_P && !shift) {
@@ -5471,11 +5905,23 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             }
             return true;
         }
-        if (key == Qt::Key_R) {
+        if (isRotateKeyEvent(ke)) {
             if (autoRepeat)
                 return true;
             if (m_contactSheet->currentRow() >= 0)
                 rotateTableRow(m_contactSheet->currentRow(), shift ? -1 : +1);
+            return true;
+        }
+        if (key == Qt::Key_Delete || key == Qt::Key_Backspace) {
+            if (autoRepeat)
+                return true;
+            QWidget* focus = QApplication::focusWidget();
+            const bool tableFocus = !focus || focus == this || focus == m_contactSheet
+                || (m_contactSheet && m_contactSheet->isAncestorOf(focus));
+            if (!tableFocus)
+                return QMainWindow::eventFilter(watched, event);
+            if (m_contactSheet->currentRow() >= 0)
+                removePhotos({m_contactSheet->currentRow()}, true);
             return true;
         }
         if (key == Qt::Key_P && !shift) {
@@ -5563,7 +6009,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
         return true;
     }
-    if (key == Qt::Key_R) {
+    if (isRotateKeyEvent(ke)) {
         if (!m_cropMode) {
             rotateQuarter(shift ? -1 : +1);
             return true;

@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.7.3
+Version:        1.8
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, collapsible sections and a DAIDO preset
+Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, unified bottom dock, Clarity and a DAIDO preset
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -98,6 +98,19 @@ colour fringe) applied after the colour or DAIDO pipeline and exported/ROI
 rendered identically. Removes the redundant folder-name chip right of the
 DEVELOP tab (TABLE tab already opens the contact sheet) and ensures the
 section label reads LENS / SENSOR.
+Cutting Floor 1.8 merges QUICK SAVE · JPEG and the Filmstrip into one
+full-width bottom dock with a single top divider, full-height vertical
+separator, comfortable button padding and a 13 px scrollbar (9 px handle).
+Saved/overwritten frames get a small #E03A32 dot persisted in saved.json
+next to picks.json; R / Shift+R also accepts Ukrainian к/К; Backspace deletes TABLE
+frames to Trash after a dark Enter/Esc confirmation with focus/counter/cache
+cleanup; camera names are highlighted in Kodak yellow #FFB800 while the rest
+of EXIF stays neutral and EV is parsed from ExposureBiasValue; DEVELOP uses a
+normal light-grey filename with a subtle divider; circular ? help popups
+document TABLE and DEVELOP shortcuts; and Clarity (-100..100) adds
+luminance-only local midtone contrast in LIGHT using a resolution-scaled
+two-pass separable box blur with preallocated scratch buffers and CF_HOT_SIMD
+kernels (15 IFUNC families / 45 clone symbols, zero AVX outside v3).
 
 %prep
 %autosetup
@@ -123,6 +136,42 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.8-1
+- Unified full-width DEVELOP bottom dock: QUICK SAVE · JPEG (native
+  transparent left section, 356 px, padding 12/8, spacing 6, wider buttons)
+  and Filmstrip share one #0A0A0A background, continuous 1 px #222222 top
+  divider and full-height 1 px #1E1E1E vertical divider; symmetric 7 px
+  filmstrip margins; 13 px horizontal scrollbar with 9 px rounded handle
+  (#484848 / #6A6A6A hover / #8A8A8A pressed, #0C0C0C track) and dynamic
+  119 px dock height at 1080p without clipping labels/frames
+- Saved/overwritten markers: persistent JSON ~/.local/share/cutting-floor/
+  saved.json ({"version":1,"saved":[{"path":...,"state":"saved|overwritten"}]},
+  180 ms single-shot debounce + atomic QSaveFile); #E03A32 dot beside TABLE
+  filename and on Filmstrip thumb, distinct from white edited dot and pick
+  ring, with Saved/Overwritten tooltips; cleared on delete and pruned when
+  files disappear
+- Ukrainian layout rotation: R/К -> +90°, Shift+R/Shift+К -> -90° on TABLE,
+  Hold Space Quick Look and DEVELOP (Latin K untouched); tooltips/help updated
+- Backspace on TABLE (and safely from Hold Space) moves the frame + source
+  to Trash via a dark Confirm dialog (Enter confirms, Esc cancels); updates
+  counts/focus to next/previous frame and clears picks/saved/thumb caches
+- Kodak yellow #FFB800 camera model (TABLE rebate, hover status, Quick Look
+  and DEVELOP header) with neutral grey separators/other EXIF; EV from
+  ExposureBiasValue (-0.3 EV / +0.7 EV / 0.0 EV) after focal length and in
+  Quick Look when present; normal-weight #D2D2D2 DEVELOP filename with
+  #2A2A2A divider
+- Circular ? help buttons (Qt::NoFocus) left of TABLE counts and DEVELOP Fit
+  with lightweight dark Qt::Popup FAQ/shortcut cards closing on Esc/outside
+- Clarity (-100..+100, default 0) in LIGHT after Shadows: luminance-only
+  2-pass separable box blur (O(1) sliding sums, radius ~1.7% of long side
+  capped 256, midtone bell weight, equal RGB delta), preallocated thread-local
+  scratch, CF_HOT_SIMD default/v3 clones, exact ROI halo parity, included in
+  Undo/copy-paste/reset/export; 0 is a strict fast path
+- Tests: 2059 engine checks / 642 state checks (Clarity, EV rational parsing,
+  SavedStore persistence/atomic/malformed/pruning, export and ROI parity);
+  preserve 1.7.3 Sharpness, 1.7.2 layout, 1.7.1 full-res zoom/IFUNC/idle 0%;
+  update README/spec/screenshots and bump version to 1.8
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.3-1
 - Add Sharpness (0..100) slider in DEVELOP -> LENS / SENSOR with luminance
   unsharp mask (3x3 Gaussian luma blur, equal RGB delta preserves hue,

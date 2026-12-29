@@ -16,9 +16,10 @@ struct ExifInfo {
     QString aperture;
     QString iso;
     QString focal;
+    QString exposureBias; // formatted "-0.3 EV", "+0.7 EV", "0.0 EV"; empty when tag absent
     QString lens;
     bool hasExif = false;
-    bool isEmpty() const { return camera.isEmpty() && dateTime.isEmpty() && exposure.isEmpty() && aperture.isEmpty() && iso.isEmpty() && focal.isEmpty() && lens.isEmpty(); }
+    bool isEmpty() const { return camera.isEmpty() && dateTime.isEmpty() && exposure.isEmpty() && aperture.isEmpty() && iso.isEmpty() && focal.isEmpty() && exposureBias.isEmpty() && lens.isEmpty(); }
 };
 
 struct LoadedFrame {

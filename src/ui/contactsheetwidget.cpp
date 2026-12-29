@@ -4,6 +4,7 @@
 #include "engine/imageio.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFocusEvent>
@@ -161,6 +162,97 @@ void drawTextCenterVC(QPainter& p, const QRect& rect, const QFontMetrics& fm, co
     p.setPen(color);
     const int x = rect.x() + std::max(0, (rect.width() - fm.horizontalAdvance(text)) / 2);
     p.drawText(QPoint(x, baselineFor(rect, fm)), text);
+}
+
+// Mixed-colour text pieces sharing one baseline (camera model in Kodak
+// yellow, every other EXIF parameter and separator in neutral light grey).
+struct TextPiece {
+    QString text;
+    QColor color;
+};
+
+const QColor kCameraYellow(0xFF, 0xB8, 0x00);
+const QColor kInfoNeutral(0xC0, 0xC0, 0xC0);
+
+void drawPiecesLeftVC(QPainter& p, const QRect& rect, const QFontMetrics& fm,
+                      const QList<TextPiece>& pieces,
+                      Qt::TextElideMode elide = Qt::ElideRight)
+{
+    if (rect.width() <= 0 || pieces.isEmpty())
+        return;
+    const int baseline = baselineFor(rect, fm);
+    const int right = rect.x() + rect.width();
+    int x = rect.x();
+    p.save();
+    for (const TextPiece& piece : pieces) {
+        if (piece.text.isEmpty())
+            continue;
+        if (x >= right)
+            break;
+        const int avail = right - x;
+        if (avail <= 0)
+            break;
+        const QString shown = fm.elidedText(piece.text, elide, avail);
+        if (shown.isEmpty())
+            break;
+        p.setPen(piece.color);
+        p.drawText(QPoint(x, baseline), shown);
+        x += fm.horizontalAdvance(shown);
+        if (shown != piece.text || x >= right)
+            break;
+    }
+    p.restore();
+}
+
+QList<TextPiece> makeExifPieces(const QStringList& beforeCamera, const QString& camera,
+                                const QStringList& afterCamera,
+                                const QColor& neutral = kInfoNeutral)
+{
+    QList<TextPiece> out;
+    const QString sep = QStringLiteral(" · ");
+    auto addNeutral = [&](const QString& text) {
+        if (text.isEmpty())
+            return;
+        if (!out.isEmpty())
+            out.append(TextPiece{sep, neutral});
+        out.append(TextPiece{text, neutral});
+    };
+    for (const QString& part : beforeCamera)
+        addNeutral(part);
+    if (!camera.isEmpty()) {
+        if (!out.isEmpty())
+            out.append(TextPiece{sep, neutral});
+        out.append(TextPiece{camera, kCameraYellow});
+    }
+    for (const QString& part : afterCamera)
+        addNeutral(part);
+    return out;
+}
+
+int piecesWidth(const QFontMetrics& fm, const QList<TextPiece>& pieces)
+{
+    int w = 0;
+    for (const TextPiece& piece : pieces)
+        w += fm.horizontalAdvance(piece.text);
+    return w;
+}
+
+bool isCyrillicRotateKey(const QKeyEvent* event)
+{
+    if (!event)
+        return false;
+    if (event->key() == Qt::Key_R)
+        return true;
+    const ushort keyUnicode = static_cast<ushort>(event->key());
+    if (keyUnicode == 0x043A || keyUnicode == 0x041A) // к / К
+        return true;
+    const QString text = event->text();
+    if (text.size() == 1) {
+        const ushort u = text.at(0).unicode();
+        if (u == 0x043A || u == 0x041A)
+            return true;
+    }
+    return false;
 }
 
 // Draws a pixmap already scaled to its pre-rotation size into the rotated
@@ -334,6 +426,7 @@ struct DecodeResult {
     QString iso;
     QString aperture;
     QString exposure;
+    QString exposureBias;
     QString rebateLeft;
     int fullWidth = 0;
     int fullHeight = 0;
@@ -349,6 +442,7 @@ struct PreviewResult {
     QString iso;
     QString aperture;
     QString exposure;
+    QString exposureBias;
     int fullWidth = 0;
     int fullHeight = 0;
 };
@@ -370,6 +464,7 @@ struct ContactSheetImpl {
         QString iso;
         QString aperture;
         QString exposure;
+        QString exposureBias;
         QString rebateLeft;
         int fullWidth = 0;
         int fullHeight = 0;
@@ -387,6 +482,7 @@ struct ContactSheetImpl {
         QString iso;
         QString aperture;
         QString exposure;
+        QString exposureBias;
         int fullWidth = 0;
         int fullHeight = 0;
         int costKb = 0;
@@ -423,6 +519,7 @@ struct ContactSheetImpl {
     QVector<QString> keys;
     QSet<QString> picks;
     QSet<QString> editedPaths;
+    QHash<QString, QString> savedStates; // abs path -> "saved" / "overwritten"
     QHash<QString, int> rotations;
 
     QVector<int> visibleRows;
@@ -820,6 +917,7 @@ struct ContactSheetImpl {
         entry->iso = res.iso;
         entry->aperture = res.aperture;
         entry->exposure = res.exposure;
+        entry->exposureBias = res.exposureBias;
         entry->rebateLeft = res.rebateLeft.isEmpty() ? QStringLiteral("CUTTING FLOOR · SAFETY FILM") : res.rebateLeft;
         entry->fullWidth = res.fullWidth;
         entry->fullHeight = res.fullHeight;
@@ -944,6 +1042,66 @@ struct ContactSheetImpl {
         }
     }
 
+    void forgetPaths(const QStringList& paths)
+    {
+        if (paths.isEmpty())
+            return;
+        QSet<QString> gone;
+        for (const QString& path : paths) {
+            if (!path.trimmed().isEmpty())
+                gone.insert(QDir::cleanPath(QFileInfo(path).absoluteFilePath()));
+        }
+        if (gone.isEmpty())
+            return;
+        QSet<QString> thumbKeys;
+        for (int i = 0; i < items.size() && i < keys.size(); ++i) {
+            if (gone.contains(QDir::cleanPath(QFileInfo(items.at(i).path).absoluteFilePath())))
+                thumbKeys.insert(keys.at(i));
+        }
+        for (const QString& key : thumbKeys) {
+            auto cit = cache.find(key);
+            if (cit != cache.end()) {
+                cacheCostKb -= cit.value()->costKb;
+                lruOrder.erase(cit.value()->lruIt);
+                cache.erase(cit);
+            }
+            requestedKeys.remove(key);
+            QStringList pkeys;
+            for (auto it = previewCache.constBegin(); it != previewCache.constEnd(); ++it) {
+                if (it.key().startsWith(key + QLatin1Char('|')))
+                    pkeys.append(it.key());
+            }
+            for (const QString& pk : pkeys) {
+                auto pit = previewCache.find(pk);
+                if (pit != previewCache.end()) {
+                    previewCostKb -= pit.value()->costKb;
+                    previewLru.erase(pit.value()->lruIt);
+                    previewCache.erase(pit);
+                }
+            }
+            QStringList skeys;
+            for (auto it = scaledCache.constBegin(); it != scaledCache.constEnd(); ++it) {
+                if (it.key().startsWith(key + QLatin1Char('|'))
+                    || it.key().startsWith(QStringLiteral("pv|") + key + QLatin1Char('|')))
+                    skeys.append(it.key());
+            }
+            for (const QString& sk : skeys) {
+                auto sit = scaledCache.find(sk);
+                if (sit != scaledCache.end()) {
+                    scaledCostKb -= sit.value().costKb;
+                    scaledLru.erase(sit.value().lruIt);
+                    scaledCache.erase(sit);
+                }
+            }
+        }
+        for (const QString& path : gone) {
+            picks.remove(path);
+            editedPaths.remove(path);
+            savedStates.remove(path);
+            rotations.remove(path);
+        }
+    }
+
     void schedulePreview()
     {
         if (!previewActive || currentRow < 0 || currentRow >= items.size() || !isRowVisible(currentRow))
@@ -1008,6 +1166,7 @@ struct ContactSheetImpl {
             entry->iso = res.iso;
             entry->aperture = res.aperture;
             entry->exposure = res.exposure;
+            entry->exposureBias = res.exposureBias;
             entry->fullWidth = res.fullWidth;
             entry->fullHeight = res.fullHeight;
             entry->costKb = static_cast<int>(entry->image.sizeInBytes() / 1024) + 1;
@@ -1255,7 +1414,48 @@ struct ContactSheetImpl {
             parts.append(entry->aperture);
         if (!entry->exposure.isEmpty())
             parts.append(entry->exposure);
+        if (!entry->exposureBias.isEmpty())
+            parts.append(entry->exposureBias);
+        const QString savedState = savedStates.value(item.path);
+        if (savedState == QStringLiteral("overwritten"))
+            parts.append(QStringLiteral("Overwritten"));
+        else if (!savedState.isEmpty())
+            parts.append(QStringLiteral("Saved"));
         return parts.join(QStringLiteral(" · "));
+    }
+
+    QList<TextPiece> statusPiecesForRow(int origRow)
+    {
+        if (origRow < 0 || origRow >= items.size())
+            return {};
+        const ContactSheetItem& item = items.at(origRow);
+        QStringList before;
+        before.append(item.fileName.isEmpty() ? item.path : item.fileName);
+        const ThumbEntry* entry = lookupEntry(keys.at(origRow));
+        if (!entry) {
+            return makeExifPieces(before, {}, {});
+        }
+        if (entry->failed) {
+            before.append(QStringLiteral("unreadable"));
+            return makeExifPieces(before, {}, {});
+        }
+        if (entry->fullWidth > 0 && entry->fullHeight > 0) {
+            int fw = entry->fullWidth;
+            int fh = entry->fullHeight;
+            if (rotations.value(item.path, 0) % 2 == 1)
+                std::swap(fw, fh);
+            before.append(QStringLiteral("%1 × %2").arg(fw).arg(fh));
+        }
+        QStringList after;
+        if (!entry->iso.isEmpty())
+            after.append(entry->iso);
+        if (!entry->aperture.isEmpty())
+            after.append(entry->aperture);
+        if (!entry->exposure.isEmpty())
+            after.append(entry->exposure);
+        if (!entry->exposureBias.isEmpty())
+            after.append(entry->exposureBias);
+        return makeExifPieces(before, entry->camera, after);
     }
 
     void updateTooltip()
@@ -1685,16 +1885,25 @@ struct ContactSheetImpl {
         drawTextLeftVC(p, indexRect, indexFont.metrics, QColor(0xEE, 0xEE, 0xEE), num);
         const int numW = indexFont.metrics.horizontalAdvance(num);
 
-        const int dotReserve = item.edited ? 12 : 0;
+        const bool saved = savedStates.contains(item.path);
+        const int dotReserve = (item.edited ? 12 : 0) + (saved ? 12 : 0);
+        const int cy = indexTop + kIndexLine / 2;
+        const int rightDotX = gate.x() + gate.width() - 4;
+        const int editedDotX = saved ? rightDotX - 12 : rightDotX;
+        p.setRenderHint(QPainter::Antialiasing, true);
         if (item.edited) {
-            const int cx = gate.x() + gate.width() - 4;
-            const int cy = indexTop + kIndexLine / 2;
-            p.setRenderHint(QPainter::Antialiasing, true);
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(0xE6, 0xE6, 0xE6));
-            p.drawEllipse(QPointF(cx, cy), 2.2, 2.2);
+            p.drawEllipse(QPointF(editedDotX, cy), 2.2, 2.2);
             p.setBrush(Qt::NoBrush);
         }
+        if (saved) {
+            p.setPen(QPen(QColor(0x3A, 0x12, 0x10), 1.0));
+            p.setBrush(QColor(0xE0, 0x3A, 0x32));
+            p.drawEllipse(QPointF(rightDotX, cy), 3.0, 3.0);
+            p.setBrush(Qt::NoBrush);
+        }
+        p.setRenderHint(QPainter::Antialiasing, false);
 
         const int fnLeft = gate.x() + numW + 10;
         const int fnRight = gate.x() + gate.width() - dotReserve;
@@ -1706,39 +1915,36 @@ struct ContactSheetImpl {
                             fileFont.metrics, QColor(0xD6, 0xD6, 0xD6), elided);
         }
 
-        // Rebate text below the gate.
+        // Rebate text below the gate: camera model in Kodak yellow, ISO and
+        // the separator in neutral light grey, sharing one baseline.
         const int rebateTop = gateY + gateH;
         const FontSet& rebateFs = (columns >= 8 ? rebateCompactFont : rebateFont);
-        const QString leftText = (entry && !entry->failed && !entry->rebateLeft.isEmpty())
-                                     ? entry->rebateLeft
-                                     : QStringLiteral("CUTTING FLOOR · SAFETY FILM");
-        // In dense 8-row strips shorten the less important film-stock prefix
-        // so the camera and ISO still fit on the left with a clear gap.
+        const QString camera = (entry && !entry->failed) ? shortenCamera(entry->camera) : QString();
+        const QString iso = (entry && !entry->failed) ? entry->iso.trimmed() : QString();
         const QString rightMark = gate.width() < 190 ? QStringLiteral("400") : rightRebate;
         const int rightMarkW = rightRebateFont.metrics.horizontalAdvance(rightMark);
         const int rebateGap = 12;
         const int leftMax = gate.width() - rightMarkW - rebateGap;
         if (leftMax > 8) {
-            QString shown = leftText;
-            if (rebateFs.metrics.horizontalAdvance(shown) > leftMax) {
-                if (entry && !entry->failed && !entry->iso.isEmpty()) {
-                    const QString cam = shortenCamera(entry->camera);
-                    const QStringList toks = cam.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-                    QString compactCam = cam;
-                    if (toks.size() >= 3)
-                        compactCam = toks.first() + QLatin1Char(' ') + toks.last();
-                    const QString candidate = compactCam.isEmpty()
-                                                  ? entry->iso
-                                                  : compactCam + QStringLiteral(" · ") + entry->iso;
-                    if (rebateFs.metrics.horizontalAdvance(candidate) <= leftMax)
-                        shown = candidate;
-                }
-                if (rebateFs.metrics.horizontalAdvance(shown) > leftMax)
-                    shown = rebateFs.metrics.elidedText(shown, Qt::ElideRight, leftMax);
-            }
             p.setFont(rebateFs.font);
-            drawTextLeftVC(p, QRect(gate.x(), rebateTop, leftMax, kRebateLine),
-                           rebateFs.metrics, QColor(0xC2, 0xC2, 0xC2), shown);
+            QList<TextPiece> pieces;
+            if (camera.isEmpty() && iso.isEmpty()) {
+                pieces = makeExifPieces({QStringLiteral("CUTTING FLOOR · SAFETY FILM")}, {}, {});
+            } else {
+                pieces = makeExifPieces({}, camera, iso.isEmpty() ? QStringList{} : QStringList{iso});
+                if (piecesWidth(rebateFs.metrics, pieces) > leftMax && !camera.isEmpty()) {
+                    const QStringList toks = camera.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                    if (toks.size() >= 3) {
+                        const QString compact = toks.first() + QLatin1Char(' ') + toks.last();
+                        const auto candidate = makeExifPieces(
+                            {}, compact, iso.isEmpty() ? QStringList{} : QStringList{iso});
+                        if (piecesWidth(rebateFs.metrics, candidate) <= leftMax)
+                            pieces = candidate;
+                    }
+                }
+            }
+            drawPiecesLeftVC(p, QRect(gate.x(), rebateTop, leftMax, kRebateLine),
+                             rebateFs.metrics, pieces);
         }
         if (gate.width() > rightMarkW + 8) {
             p.setFont(rightRebateFont.font);
@@ -1867,14 +2073,15 @@ struct ContactSheetImpl {
 
     void paintStatus(QPainter& p)
     {
-        const QString text = statusTextForRow(hoverRow);
-        if (text.isEmpty())
+        if (statusTextForRow(hoverRow).isEmpty())
+            return;
+        const QList<TextPiece> pieces = statusPiecesForRow(hoverRow);
+        if (pieces.isEmpty())
             return;
         const int vw = q->viewport()->width();
         const int vh = q->viewport()->height();
         const int maxTextW = std::max(40, vw - 20 - 16);
-        const QString shown = statusFont.metrics.elidedText(text, Qt::ElideRight, maxTextW);
-        const int tw = statusFont.metrics.horizontalAdvance(shown);
+        const int tw = std::min(maxTextW, piecesWidth(statusFont.metrics, pieces));
         const int th = statusFont.metrics.height();
         const int boxW = std::min(vw - 2, tw + 16);
         const int boxH = th + 8;
@@ -1884,7 +2091,7 @@ struct ContactSheetImpl {
         p.setBrush(Qt::NoBrush);
         p.drawRect(box.adjusted(0, 0, -1, -1));
         p.setFont(statusFont.font);
-        drawTextLeftVC(p, box.adjusted(8, 0, -8, 0), statusFont.metrics, QColor(0xD8, 0xD8, 0xD8), shown);
+        drawPiecesLeftVC(p, box.adjusted(8, 0, -8, 0), statusFont.metrics, pieces);
     }
 
     void paintPreview(QPainter& p)
@@ -1908,6 +2115,7 @@ struct ContactSheetImpl {
         QString iso;
         QString aperture;
         QString exposure;
+        QString exposureBias;
         if (thumb && !thumb->failed) {
             fullW = thumb->fullWidth;
             fullH = thumb->fullHeight;
@@ -1915,6 +2123,7 @@ struct ContactSheetImpl {
             iso = thumb->iso;
             aperture = thumb->aperture;
             exposure = thumb->exposure;
+            exposureBias = thumb->exposureBias;
         }
         if (pe && !pe->failed) {
             if (pe->fullWidth > 0 && pe->fullHeight > 0) {
@@ -1929,6 +2138,8 @@ struct ContactSheetImpl {
                 aperture = pe->aperture;
             if (!pe->exposure.isEmpty())
                 exposure = pe->exposure;
+            if (!pe->exposureBias.isEmpty())
+                exposureBias = pe->exposureBias;
         }
         if (turns % 2 == 1)
             std::swap(fullW, fullH);
@@ -2028,28 +2239,27 @@ struct ContactSheetImpl {
 
         const QString num = QStringLiteral("%1").arg(orig + 1, 2, 10, QLatin1Char('0'));
         const QString fileName = item.fileName.isEmpty() ? item.path : item.fileName;
-        QStringList parts;
-        parts << num << fileName;
+        QStringList before;
+        before << num << fileName;
         if (fullW > 0 && fullH > 0)
-            parts << QStringLiteral("%1 × %2").arg(fullW).arg(fullH);
-        if (!camera.isEmpty())
-            parts << camera;
+            before << QStringLiteral("%1 × %2").arg(fullW).arg(fullH);
+        QStringList after;
         if (!iso.isEmpty())
-            parts << iso;
+            after << iso;
         if (!aperture.isEmpty())
-            parts << aperture;
+            after << aperture;
         if (!exposure.isEmpty())
-            parts << exposure;
-        const QString info = parts.join(QStringLiteral(" · "));
+            after << exposure;
+        if (!exposureBias.isEmpty())
+            after << exposureBias;
 
         const int infoX = 28;
         const int badgeW = picked ? 58 : 0;
         const int infoRightReserve = 28 + (picked ? badgeW + 12 : 0);
         const int infoW = std::max(40, bar.width() - infoX - infoRightReserve);
-        const QString infoShown = previewInfoFont.metrics.elidedText(info, Qt::ElideRight, infoW);
         p.setFont(previewInfoFont.font);
-        drawTextLeftVC(p, QRect(infoX, bar.y() + 10, infoW, 22), previewInfoFont.metrics,
-                       QColor(0xEA, 0xEA, 0xEA), infoShown);
+        drawPiecesLeftVC(p, QRect(infoX, bar.y() + 10, infoW, 22), previewInfoFont.metrics,
+                         makeExifPieces(before, camera, after));
 
         if (picked) {
             const QRect badge(bar.x() + bar.width() - 28 - badgeW, bar.y() + 10, badgeW, 22);
@@ -2064,7 +2274,7 @@ struct ContactSheetImpl {
         p.setFont(previewHintFont.font);
         drawTextLeftVC(p, QRect(infoX, bar.y() + 36, std::max(40, bar.width() - 2 * infoX), 20),
                        previewHintFont.metrics, QColor(0xC0, 0xC0, 0xC0),
-                       QStringLiteral("←/→: Next · R: Rotate · P: Pick · Enter: Develop"));
+                       QStringLiteral("←/→: Next · R / К: Rotate · P: Pick · Enter: Develop"));
     }
 };
 
@@ -2117,6 +2327,7 @@ public:
                 res.iso = exif.iso;
                 res.aperture = exif.aperture;
                 res.exposure = exif.exposure;
+                res.exposureBias = exif.exposureBias;
                 res.rebateLeft = buildRebateLeft(exif);
 
                 const QImage color = img.format() == QImage::Format_RGB888
@@ -2206,6 +2417,7 @@ public:
                 res.iso = exif.iso;
                 res.aperture = exif.aperture;
                 res.exposure = exif.exposure;
+                res.exposureBias = exif.exposureBias;
 
                 const QImage color = img.format() == QImage::Format_RGB888
                                          ? img
@@ -2391,7 +2603,7 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
             d->navigatePreview(+1);
             return;
         }
-        if (key == Qt::Key_R) {
+        if (isCyrillicRotateKey(event)) {
             if (!event->isAutoRepeat() && d->currentRow >= 0)
                 emit rotateRequested(d->currentRow, mods.testFlag(Qt::ShiftModifier) ? -1 : +1);
             return;
@@ -2399,6 +2611,15 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
         if (key == Qt::Key_P) {
             if (!event->isAutoRepeat() && d->currentRow >= 0)
                 togglePickAt(d->currentRow);
+            return;
+        }
+        if (key == Qt::Key_Delete || key == Qt::Key_Backspace) {
+            if (!event->isAutoRepeat()) {
+                const int row = d->currentRow;
+                d->stopPreview();
+                if (row >= 0)
+                    emit deleteRequested(row);
+            }
             return;
         }
         if (key == Qt::Key_D || key == Qt::Key_Return || key == Qt::Key_Enter) {
@@ -2413,7 +2634,21 @@ void ContactSheetWidget::keyPressEvent(QKeyEvent* event)
         return;
     }
 
-    if (key == Qt::Key_R) {
+    if (key == Qt::Key_Delete || key == Qt::Key_Backspace) {
+        if (event->isAutoRepeat()) {
+            event->accept();
+            return;
+        }
+        if (d->currentRow >= 0) {
+            emit deleteRequested(d->currentRow);
+            event->accept();
+            return;
+        }
+        QAbstractScrollArea::keyPressEvent(event);
+        return;
+    }
+
+    if (isCyrillicRotateKey(event)) {
         if (event->isAutoRepeat()) {
             event->accept();
             return;
@@ -2743,6 +2978,32 @@ void ContactSheetWidget::setPicks(const QSet<QString>& picks)
 QSet<QString> ContactSheetWidget::picks() const
 {
     return d ? d->picks : QSet<QString>();
+}
+
+void ContactSheetWidget::setSavedStates(const QHash<QString, QString>& states)
+{
+    if (!d)
+        return;
+    d->savedStates.clear();
+    for (auto it = states.constBegin(); it != states.constEnd(); ++it) {
+        if (it.key().trimmed().isEmpty())
+            continue;
+        const QString path = QDir::cleanPath(QFileInfo(it.key()).absoluteFilePath());
+        d->savedStates.insert(path, it.value().trimmed().compare(QStringLiteral("overwritten"), Qt::CaseInsensitive) == 0
+                                       ? QStringLiteral("overwritten")
+                                       : QStringLiteral("saved"));
+    }
+    if (d->previewActive || d->hoverRow >= 0)
+        d->updateTooltip();
+    viewport()->update();
+}
+
+void ContactSheetWidget::forgetPaths(const QStringList& paths)
+{
+    if (!d)
+        return;
+    d->forgetPaths(paths);
+    viewport()->update();
 }
 
 bool ContactSheetWidget::togglePickAt(int row)

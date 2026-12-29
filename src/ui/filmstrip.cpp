@@ -30,8 +30,9 @@
 
 namespace {
 
-constexpr int kTopHairline = 1;
-constexpr int kBottomMargin = 6;
+constexpr int kTopMargin = 5;
+constexpr int kBottomMargin = 5;
+constexpr int kSideMargin = 7;
 constexpr int kItemWidth = 116;
 constexpr int kThumbWidth = 108;
 constexpr int kThumbHeight = 64;
@@ -39,7 +40,7 @@ constexpr int kThumbTop = 5;
 constexpr int kLabelGap = 5;
 constexpr int kLabelMinHeight = 16;
 constexpr int kItemBottomPadding = 5;
-constexpr int kHorizontalScrollbarHeight = 5;
+constexpr int kHorizontalScrollbarHeight = 13;
 constexpr int kThumbDecodeDim = 192;
 constexpr int kMaxInFlight = 12; // bounded queue, keeps near-first priority effective
 
@@ -101,6 +102,7 @@ enum FilmstripRole {
     PathRole,
     SelectedRole,
     PickedRole,
+    SavedRole,
 };
 
 QString thumbKey(const QFileInfo& fi)
@@ -125,6 +127,7 @@ struct FilmstripEntry {
     bool requested = false; // a job has been queued for the current file list
     bool selected = false;  // part of the multi-selection
     bool picked = false;    // marked with a red wax ring on the TABLE
+    QString savedState;     // "saved" / "overwritten" / empty
 };
 
 class FilmstripModel : public QAbstractListModel {
@@ -149,6 +152,10 @@ public:
         case Qt::AccessibleTextRole:
             return e.fileName;
         case Qt::ToolTipRole:
+            if (e.savedState == QStringLiteral("overwritten"))
+                return e.path + QStringLiteral("\nOverwritten");
+            if (!e.savedState.isEmpty())
+                return e.path + QStringLiteral("\nSaved");
             return e.path;
         case ThumbnailRole:
             return e.thumb;
@@ -164,6 +171,8 @@ public:
             return e.selected;
         case PickedRole:
             return e.picked;
+        case SavedRole:
+            return e.savedState;
         default:
             return {};
         }
@@ -203,6 +212,19 @@ public:
             e.picked = picked;
             const QModelIndex idx = index(row, 0);
             emit dataChanged(idx, idx, {PickedRole});
+        }
+    }
+
+    void setSavedStates(const QHash<QString, QString>& states)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            const QString state = states.value(e.path);
+            if (e.savedState == state)
+                continue;
+            e.savedState = state;
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {SavedRole, Qt::ToolTipRole});
         }
     }
 
@@ -346,7 +368,14 @@ public:
         const QRect item = option.rect;
         p->save();
         p->setRenderHint(QPainter::Antialiasing, false);
-        p->fillRect(item, (active || selected) ? QColor(0x20, 0x20, 0x20) : QColor(0x17, 0x17, 0x17));
+        QColor itemBg(0x0A, 0x0A, 0x0A);
+        if (active)
+            itemBg = QColor(0x20, 0x20, 0x20);
+        else if (selected)
+            itemBg = QColor(0x1B, 0x1B, 0x1B);
+        else if (hovered)
+            itemBg = QColor(0x12, 0x12, 0x12);
+        p->fillRect(item, itemBg);
 
         const QRect thumb(item.x() + (item.width() - kThumbWidth) / 2, item.y() + kThumbTop,
                           kThumbWidth, kThumbHeight);
@@ -402,6 +431,17 @@ public:
             p->setPen(QPen(QColor(0x10, 0x10, 0x10), 1.6));
             p->setBrush(QColor(0xD6, 0x33, 0x2A));
             p->drawEllipse(dot, 4.2, 4.2);
+            p->setRenderHint(QPainter::Antialiasing, false);
+        }
+
+        // Saved / overwritten frame: compact #E03A32 dot in the top-left
+        // corner so it never collides with the pick marker on the right.
+        if (!e.savedState.isEmpty()) {
+            const QPointF dot(thumb.left() + 8.0, thumb.top() + 8.0);
+            p->setRenderHint(QPainter::Antialiasing, true);
+            p->setPen(QPen(QColor(0x3A, 0x12, 0x10), 1.0));
+            p->setBrush(QColor(0xE0, 0x3A, 0x32));
+            p->drawEllipse(dot, 3.0, 3.0);
             p->setRenderHint(QPainter::Antialiasing, false);
         }
 
@@ -516,13 +556,13 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
 
     // Fallback palette for when the app stylesheet is not active.
     QPalette viewPal = m_view->palette();
-    viewPal.setColor(QPalette::Base, QColor(0x17, 0x17, 0x17));
-    viewPal.setColor(QPalette::Window, QColor(0x17, 0x17, 0x17));
+    viewPal.setColor(QPalette::Base, QColor(0x0A, 0x0A, 0x0A));
+    viewPal.setColor(QPalette::Window, QColor(0x0A, 0x0A, 0x0A));
     viewPal.setColor(QPalette::Text, QColor(0xE0, 0xE0, 0xE0));
     m_view->setPalette(viewPal);
 
     m_itemHeight = filmstripItemHeightForFont(m_view->font());
-    m_preferredHeight = kTopHairline + m_itemHeight + kHorizontalScrollbarHeight + kBottomMargin;
+    m_preferredHeight = kTopMargin + m_itemHeight + kHorizontalScrollbarHeight + kBottomMargin;
     m_view->setMinimumHeight(m_itemHeight + kHorizontalScrollbarHeight);
     m_view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
@@ -534,7 +574,7 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     hbar->setToolTip(QStringLiteral("Scroll through the filmstrip"));
 
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, kTopHairline, 0, kBottomMargin);
+    layout->setContentsMargins(kSideMargin, kTopMargin, kSideMargin, kBottomMargin);
     layout->setSpacing(0);
     layout->addWidget(m_view, 1);
     setFixedHeight(m_preferredHeight);
@@ -599,6 +639,7 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
 
     m_model->resetEntries(std::move(entries), row);
     applyPickedToModel();
+    applySavedToModel();
     m_selectedPaths.clear();
     m_selectionAnchorRow = row;
     m_pressRow = -1;
@@ -766,6 +807,56 @@ void FilmstripWidget::setPickedPaths(const QSet<QString>& paths)
 
 void FilmstripWidget::applyPickedToModel()
 {
+    if (m_model)
+        m_model->setPickedPaths(m_pickedPaths);
+}
+
+void FilmstripWidget::setSavedStates(const QHash<QString, QString>& states)
+{
+    m_savedStates.clear();
+    for (auto it = states.constBegin(); it != states.constEnd(); ++it) {
+        if (it.key().trimmed().isEmpty())
+            continue;
+        const QString abs = QFileInfo(it.key()).absoluteFilePath();
+        m_savedStates.insert(abs, it.value().trimmed().compare(QStringLiteral("overwritten"), Qt::CaseInsensitive) == 0
+                                      ? QStringLiteral("overwritten")
+                                      : QStringLiteral("saved"));
+    }
+    applySavedToModel();
+}
+
+void FilmstripWidget::applySavedToModel()
+{
+    if (m_model)
+        m_model->setSavedStates(m_savedStates);
+}
+
+void FilmstripWidget::forgetPaths(const QStringList& paths)
+{
+    if (paths.isEmpty())
+        return;
+    QSet<QString> gone;
+    for (const QString& path : paths) {
+        if (!path.trimmed().isEmpty())
+            gone.insert(QFileInfo(path).absoluteFilePath());
+    }
+    if (gone.isEmpty())
+        return;
+    if (m_model) {
+        const QList<FilmstripEntry>& entries = m_model->entriesRef();
+        for (const FilmstripEntry& e : entries) {
+            if (!gone.contains(e.path))
+                continue;
+            m_cache.remove(e.key);
+            m_failed.remove(e.key);
+            m_overrides.remove(e.path);
+        }
+    }
+    for (const QString& path : gone) {
+        m_selectedPaths.remove(path);
+        m_pickedPaths.remove(path);
+        m_savedStates.remove(path);
+    }
     if (m_model)
         m_model->setPickedPaths(m_pickedPaths);
 }
@@ -998,8 +1089,7 @@ QSize FilmstripWidget::sizeHint() const
 void FilmstripWidget::paintEvent(QPaintEvent* /*event*/)
 {
     QPainter p(this);
-    p.fillRect(rect(), QColor(0x17, 0x17, 0x17));
-    p.fillRect(QRect(0, 0, width(), kTopHairline), QColor(0x2E, 0x2E, 0x2E));
+    p.fillRect(rect(), QColor(0x0A, 0x0A, 0x0A));
 }
 
 void FilmstripWidget::resizeEvent(QResizeEvent* event)
