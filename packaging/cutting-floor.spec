@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.8
+Version:        1.9
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, unified bottom dock, Clarity and a DAIDO preset
+Summary:        Fast frameless darkroom photo editor for JPEG and DNG RAW with exact 1:1 zoom, Clarity and a DAIDO preset
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -16,6 +16,7 @@ BuildRequires:  qt6-qtbase-devel
 BuildRequires:  qt6-qtsvg-devel
 BuildRequires:  exiv2-devel
 BuildRequires:  libjpeg-turbo-devel
+BuildRequires:  LibRaw-devel
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  desktop-file-utils
 
@@ -24,11 +25,12 @@ Requires:       qt6-qtsvg
 Requires:       qt6-qtimageformats
 Requires:       exiv2-libs
 Requires:       libjpeg-turbo
+Requires:       LibRaw
 Requires:       hicolor-icon-theme
 
 %description
-Cutting Floor is a fast, minimalist darkroom for JPEG photos from old digital
-cameras. Everything lives in one frameless graphite-dark window with custom
+Cutting Floor is a fast, minimalist darkroom for JPEG and DNG RAW photos from
+old digital cameras (including the Ricoh Caplio GX100 DNG workflow). Everything lives in one frameless graphite-dark window with custom
 window controls: a live RGB and luma histogram with clipping readouts,
 brightness, contrast, highlights, shadows, levels with Pick Black / Pick White
 eyedroppers, white balance, interactive crop and rotate controls with a Level
@@ -39,7 +41,8 @@ Proxies are decoded at DCT scale with libjpeg-turbo and kept in an LRU cache,
 while full-resolution export runs on a background thread. Save Copy produces a
 JPEG copy; Export As supports JPEG, PNG, WebP and TIFF with long-edge resizing,
 quality / compression control and target file-size fitting. EXIF, IPTC and XMP
-metadata are preserved through Exiv2. Supports JPEG, PNG, WebP and BMP input.
+metadata are preserved through Exiv2. Supports JPEG, PNG, WebP, BMP and DNG
+RAW input (decoded through thread-safe libraw_r).
 Per-photo edit sessions (including undo history) are remembered while browsing
 folders, edited thumbnails update live, and the filmstrip context menu offers
 Copy/Paste Settings, batch Save Copy for multi-selected photos, Remove Photo
@@ -111,6 +114,22 @@ document TABLE and DEVELOP shortcuts; and Clarity (-100..100) adds
 luminance-only local midtone contrast in LIGHT using a resolution-scaled
 two-pass separable box blur with preallocated scratch buffers and CF_HOT_SIMD
 kernels (15 IFUNC families / 45 clone symbols, zero AVX outside v3).
+Cutting Floor 1.9 fixes the LENS / SENSOR header tracking so the word SENSOR no
+longer reads as "SENS OR"; repairs Crop handle dragging on ThinkPad TrackPoint
+and mixed Wayland pointer/touchpad events with explicit pressed-state tracking,
+14 px corner / 12 px edge hit zones, safe grab/focus/leave/ungrab/touch-cancel
+handling and optional CF_DEBUG_INPUT=1 diagnostics; adds Ctrl+Shift+C/V
+Copy/Paste Settings with Ukrainian layout support (с/С for Copy, м/М for Paste; physical C/V keys),
+menu entries Copy Settings (With Crop & Rotate) and Paste Settings (No Crop),
+and Undo integration; persists live per-photo edit sessions keyed by canonical
+path with white edited dots on TABLE and Filmstrip; raises the default JPEG
+quality to 100 (including Export As and migration of the old stored 92 default
+under jpegQualityMigratedV19) and adds read-only DNG RAW support via libraw_r:
+embedded JPEG thumbnail fast path with half-size demosaic fallback, half-size
+Develop proxies, full-resolution decoding only for the active frame/export,
+Exiv2 + LibRaw EXIF fallback, DNG badges on TABLE/Filmstrip, disabled Overwrite
+with "RAW files are read-only — saves as JPEG", and Save Copy / Export writing
+name_edited.jpg at quality 100 while keeping the source .dng untouched.
 
 %prep
 %autosetup
@@ -136,6 +155,40 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9-1
+- Fix LENS / SENSOR header letter-spacing (0.3 px, explicit Noto Sans/DejaVu
+  Sans, kerning on) so SENSOR no longer reads as "SENS OR"
+- Fix Crop dragging on ThinkPad TrackPoint and mixed Wayland pointer events:
+  explicit m_cropButtonDown/m_draggingCrop state (buttons().testFlag), no
+  event->button()/device filtering, 14 px corner and 12 px edge hit zones,
+  safe focus/grab/ungrab/leave/touch-cancel handling, canvas guarded from
+  frameless window edge-resize interception, optional CF_DEBUG_INPUT=1 logs
+- Copy/Paste Settings + Undo: Ctrl+Shift+C / Ctrl+Shift+V (also Ukrainian
+  layout с/С and м/М, physical C/V), default Copy excludes crop/rotate/straighten,
+  explicit "Copy Settings (With Crop & Rotate)" keeps geometry, "Paste
+  Settings (No Crop)" preserves target geometry; paste pushes Undo, updates
+  params/sessions/sliders/dots/render/histogram
+- Session persistence: canonical-path live QHash edit store updated on every
+  edit, restored on frame/folder/table round-trips, Reset All remains
+  undoable; white edited dots in TABLE and Filmstrip; robust lazy filmstrip
+  thumbnail refresh
+- JPEG quality default 100 across Quick Save, Export As, engine fallbacks and
+  Save Copy; one-time QSettings migration jpegQualityMigratedV19 upgrades
+  absent/old 92 to 100 while preserving pre-existing custom values
+- DNG RAW (.dng) support via thread-safe libraw_r: folder scan, CLI/UI,
+  DNG kept alongside JPG, TABLE/Filmstrip DNG badges, embedded JPEG thumb
+  fast path + half-size fallback, half-size Develop proxy, full-res only
+  active frame/export, all EXIF orientations mapped correctly, Exiv2 + LibRaw
+  metadata fallback, read-only Overwrite disabled with tooltip "RAW files are
+  read-only — saves as JPEG", Save Copy/Export writes name_edited.jpg q100,
+  metadata preserved; packaging BuildRequires LibRaw-devel / Requires LibRaw,
+  desktop MIME image/x-adobe-dng
+- Tests: 2204 engine checks (+145: DNG decode full/half/preview/thumb/
+  orientation 1..8/preview-too-small fallback/EXIF/export/read-only overwrite
+  protection, DNG suffix),
+  648 state checks (+6: DNG scanner suffix/counts); preserve 1.6-1.8
+  performance/IFUNC/idle 0%; update README/spec/screenshots; bump to 1.9
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.8-1
 - Unified full-width DEVELOP bottom dock: QUICK SAVE · JPEG (native
   transparent left section, 356 px, padding 12/8, spacing 6, wider buttons)

@@ -1726,7 +1726,11 @@ static void testIoHelpers()
     CHECK(!IO::isJpegPath(""));
 
     const QStringList suffixes = IO::supportedSuffixes();
-    CHECK(suffixes == QStringList({"jpg", "jpeg", "png", "webp", "bmp"}));
+    CHECK(suffixes == QStringList({"jpg", "jpeg", "png", "webp", "bmp", "dng"}));
+    CHECK(IO::isDngPath("a.dng"));
+    CHECK(IO::isDngPath("a.DNG"));
+    CHECK(!IO::isDngPath("a.jpg"));
+    CHECK(!IO::isJpegPath("a.dng"));
     CHECK(IO::kProxyMaxDim == 1920);
 }
 
@@ -3105,6 +3109,385 @@ static void testNonJpegAndCorrupt()
 // Colour controls, defringe and chroma denoise
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// DNG / LibRaw support
+// ---------------------------------------------------------------------------
+
+static void testDngSupport()
+{
+    section("DNG / LibRaw support (preview, half/full decode, EXIF, read-only export)");
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+
+    // Minimal uncompressed RGGB 16-bit DNG writer used as a self-contained
+    // fixture (no external raw files are required by the test suite).
+    auto writeDng = [&dir](const QString& name, int w, int h, int orientation,
+                           bool withPreview, bool withExif) -> QString {
+        const QString path = dir.filePath(name);
+        struct Entry { quint16 tag; quint16 type; quint32 count; QByteArray bytes; };
+        auto u16 = [](quint16 v) { QByteArray b; b.append(char(v & 0xff)); b.append(char((v >> 8) & 0xff)); return b; };
+        auto u32 = [](quint32 v) { QByteArray b; for (int i = 0; i < 4; ++i) b.append(char((v >> (8 * i)) & 0xff)); return b; };
+        auto shorts = [&](const std::initializer_list<quint16>& vals) {
+            QByteArray b;
+            for (quint16 v : vals) b.append(u16(v));
+            return b;
+        };
+        auto longs = [&](const std::initializer_list<quint32>& vals) {
+            QByteArray b;
+            for (quint32 v : vals) b.append(u32(v));
+            return b;
+        };
+        auto ascii = [](const char* t) { return QByteArray(t) + '\0'; };
+
+        QByteArray raw;
+        raw.reserve(w * h * 2);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                int r, g, b;
+                if (y < h / 2 && x < w / 2) { r = 220; g = 40; b = 30; }
+                else if (y < h / 2) { r = 30; g = 210; b = 50; }
+                else if (x < w / 2) { r = 30; g = 50; b = 220; }
+                else { r = 230; g = 210; b = 40; }
+                int v;
+                if ((y & 1) == 0 && (x & 1) == 0) v = r;
+                else if ((y & 1) == 1 && (x & 1) == 1) v = b;
+                else v = g;
+                raw.append(u16(static_cast<quint16>(v * 257)));
+            }
+        }
+
+        QList<Entry> ifd0;
+        ifd0.append({254, 4, 1, u32(0)});
+        ifd0.append({256, 4, 1, u32(w)});
+        ifd0.append({257, 4, 1, u32(h)});
+        ifd0.append({258, 3, 1, u16(16)});
+        ifd0.append({259, 3, 1, u16(1)});
+        ifd0.append({262, 3, 1, u16(32803)});
+        ifd0.append({271, 2, 6, ascii("RICOH")});
+        ifd0.append({272, 2, 13, ascii("Caplio GX100")});
+        ifd0.append({273, 4, 1, QByteArray()}); // strip offset patched below
+        ifd0.append({274, 3, 1, u16(static_cast<quint16>(orientation))});
+        ifd0.append({277, 3, 1, u16(1)});
+        ifd0.append({278, 4, 1, u32(h)});
+        ifd0.append({279, 4, 1, u32(raw.size())});
+        ifd0.append({284, 3, 1, u16(1)});
+        ifd0.append({33421, 3, 2, shorts({2, 2})});
+        ifd0.append({33422, 1, 4, QByteArray::fromHex("00010102")});
+        ifd0.append({50706, 1, 4, QByteArray::fromHex("01040000")});
+        ifd0.append({50707, 1, 4, QByteArray::fromHex("01010000")});
+        ifd0.append({50708, 2, 20, ascii("Ricoh Caplio GX100")});
+        ifd0.append({50710, 1, 3, QByteArray::fromHex("000102")});
+        ifd0.append({50711, 3, 1, u16(1)});
+        ifd0.append({50713, 3, 2, shorts({1, 1})});
+        ifd0.append({50714, 5, 1, longs({0, 1})});
+        ifd0.append({50717, 4, 1, u32(65535)});
+        ifd0.append({50719, 3, 2, shorts({0, 0})});
+        ifd0.append({50720, 3, 2, shorts({static_cast<quint16>(w), static_cast<quint16>(h)})});
+        QByteArray colorMatrix;
+        const qint32 cm[18] = {10000, 1, 0, 1, 0, 1, 0, 1, 10000, 1, 0, 1, 0, 1, 0, 1, 10000, 1};
+        for (qint32 v : cm) colorMatrix.append(u32(static_cast<quint32>(v)));
+        ifd0.append({50721, 10, 9, colorMatrix});
+        ifd0.append({50728, 5, 3, longs({1, 1, 1, 1, 1, 1})});
+        ifd0.append({50778, 3, 1, u16(21)});
+        std::sort(ifd0.begin(), ifd0.end(), [](const Entry& a, const Entry& b) { return a.tag < b.tag; });
+
+        QByteArray previewJpeg;
+        int pw = 0, ph = 0;
+        if (withPreview) {
+            const QString pjpg = dir.filePath(QStringLiteral("dng_preview.jpg"));
+            writeJpegRgb(pjpg, makeFlat(80, 60, 240, 20, 220), 92);
+            QFile pf(pjpg);
+            if (pf.open(QIODevice::ReadOnly))
+                previewJpeg = pf.readAll();
+            pw = 80;
+            ph = 60;
+        }
+        QList<Entry> ifd1;
+        if (!previewJpeg.isEmpty()) {
+            ifd1.append({254, 4, 1, u32(1)});
+            ifd1.append({256, 4, 1, u32(pw)});
+            ifd1.append({257, 4, 1, u32(ph)});
+            ifd1.append({258, 3, 3, shorts({8, 8, 8})});
+            ifd1.append({259, 3, 1, u16(7)});
+            ifd1.append({262, 3, 1, u16(6)});
+            ifd1.append({273, 4, 1, QByteArray()}); // patched below
+            ifd1.append({274, 3, 1, u16(1)});
+            ifd1.append({277, 3, 1, u16(3)});
+            ifd1.append({278, 4, 1, u32(ph)});
+            ifd1.append({279, 4, 1, u32(previewJpeg.size())});
+            ifd1.append({284, 3, 1, u16(1)});
+            std::sort(ifd1.begin(), ifd1.end(), [](const Entry& a, const Entry& b) { return a.tag < b.tag; });
+        }
+        // Extra EXIF tags go into a minimal Exif IFD appended as a TIFF entry
+        // by Exiv2 after writing the raw container (tested below).
+        const quint32 ifd0Size = 2 + ifd0.size() * 12 + 4;
+        const quint32 ifd1Size = ifd1.isEmpty() ? 0 : (2 + ifd1.size() * 12 + 4);
+        const quint32 ifd0Off = 8;
+        const quint32 ifd1Off = ifd0Off + ifd0Size;
+        quint32 dataOff = ifd0Off + ifd0Size + ifd1Size;
+        QByteArray extra;
+        auto alloc = [&](const QByteArray& b, int align = 4) -> quint32 {
+            while ((dataOff + extra.size()) % align != 0) extra.append('\0');
+            const quint32 off = dataOff + static_cast<quint32>(extra.size());
+            extra.append(b);
+            return off;
+        };
+        const quint32 rawOff = alloc(raw, 4);
+        const quint32 prevOff = previewJpeg.isEmpty() ? 0 : alloc(previewJpeg, 4);
+        for (Entry& e : ifd0) if (e.tag == 273) e.bytes = u32(rawOff);
+        for (Entry& e : ifd1) if (e.tag == 273) e.bytes = u32(prevOff);
+        auto emitIfd = [&](const QList<Entry>& ifd, quint32 nextIfd) {
+            QByteArray out = u16(static_cast<quint16>(ifd.size()));
+            for (const Entry& e : ifd) {
+                QByteArray value = e.bytes;
+                if (value.size() <= 4) {
+                    value.append(QByteArray(4 - value.size(), '\0'));
+                } else {
+                    const quint32 off = alloc(value, (e.type == 3 || e.type == 1) ? 2 : 4);
+                    value = u32(off);
+                }
+                out.append(u16(e.tag));
+                out.append(u16(e.type));
+                out.append(u32(e.count));
+                out.append(value);
+            }
+            out.append(u32(nextIfd));
+            return out;
+        };
+        QByteArray out("II");
+        out.append(u16(42));
+        out.append(u32(ifd0Off));
+        out.append(emitIfd(ifd0, ifd1.isEmpty() ? 0 : ifd1Off));
+        if (!ifd1.isEmpty())
+            out.append(emitIfd(ifd1, 0));
+        out.append(extra);
+        QFile f(path);
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(out);
+        f.close();
+        if (withExif) {
+            try {
+                auto im = Exiv2::ImageFactory::open(QFile::encodeName(path).toStdString());
+                im->readMetadata();
+                Exiv2::ExifData& ex = im->exifData();
+                ex["Exif.Photo.ExposureTime"] = Exiv2::URational(1, 500);
+                ex["Exif.Photo.FNumber"] = Exiv2::URational(28, 10);
+                ex["Exif.Photo.ISOSpeedRatings"] = static_cast<uint16_t>(100);
+                ex["Exif.Photo.FocalLength"] = Exiv2::URational(51, 10);
+                ex["Exif.Photo.ExposureBiasValue"] = Exiv2::Rational(-1, 3);
+                im->writeMetadata();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "writeDng exiv failed: %s\n", e.what());
+            }
+        }
+        return path;
+    };
+
+    const QString dngPlain = writeDng(QStringLiteral("GX100.dng"), 64, 48, 1, false, true);
+    const QString dngPreview = writeDng(QStringLiteral("GX100_preview.dng"), 64, 48, 1, true, false);
+    const QString dngRot = writeDng(QStringLiteral("GX100_rot.dng"), 64, 48, 6, false, false);
+
+    {
+        const ExifInfo ex = IO::readExif(dngPlain);
+        CHECK(ex.camera.contains(QStringLiteral("Caplio GX100"), Qt::CaseInsensitive));
+        CHECK(ex.exposure == "1/500 s");
+        CHECK(ex.aperture == "f/2.8");
+        CHECK(ex.iso == "ISO 100");
+        CHECK(ex.focal == "5.1 mm");
+        CHECK(ex.exposureBias == "-0.3 EV");
+
+        QString err;
+        const QImage full = IO::decodeFull(dngPlain, &err);
+        CHECK(!full.isNull());
+        CHECK(err.isEmpty());
+        CHECK(full.format() == QImage::Format_RGB888);
+        CHECK(full.size() == QSize(64, 48));
+        // RGGB quadrants: TL reddish, TR greenish, BL bluish, BR yellowish.
+        const QColor tl = px(full, 8, 6);
+        const QColor tr = px(full, 56, 6);
+        const QColor bl = px(full, 8, 42);
+        CHECK(tl.red() > tl.blue() + 50);
+        CHECK(tr.green() > tr.red() + 50);
+        CHECK(bl.blue() > bl.red() + 50);
+
+        const QImage thumb = IO::decodeScaled(dngPlain, 48, &err);
+        CHECK(!thumb.isNull());
+        CHECK(std::max(thumb.width(), thumb.height()) <= 48);
+        CHECK(thumb.size() == QSize(32, 24)); // half_size fallback scaled
+
+        const LoadedFrame proxy = IO::loadProxy(dngPlain, 64);
+        CHECK(proxy.ok);
+        CHECK(proxy.originalWidth == 64 && proxy.originalHeight == 48);
+        CHECK(proxy.proxy.size() == QSize(32, 24)); // half_size proxy
+        CHECK(proxy.exif.camera.contains(QStringLiteral("Caplio GX100"), Qt::CaseInsensitive));
+
+        // Embedded JPEG preview is preferred for the TABLE thumbnail size.
+        QString perr;
+        const QImage pthumb = IO::decodeScaled(dngPreview, 64, &perr);
+        CHECK(!pthumb.isNull());
+        CHECK(pthumb.format() == QImage::Format_RGB888);
+        CHECK(std::max(pthumb.width(), pthumb.height()) <= 64);
+        const QColor pm = pthumb.pixelColor(pthumb.width() / 2, pthumb.height() / 2);
+        CHECK(pm.red() > 160 && pm.blue() > 150 && pm.green() < 90); // magenta preview
+
+        // A preview smaller than the requested size falls back to half-size
+        // demosaic instead of returning an undersized thumbnail.
+        QString berr;
+        const QImage fallbackScaled = IO::decodeScaled(dngPreview, 128, &berr);
+        CHECK(!fallbackScaled.isNull());
+        CHECK(fallbackScaled.size() == QSize(32, 24));
+        const QColor fb = px(fallbackScaled, 4, 3);
+        CHECK(!(fb.red() > 160 && fb.blue() > 150 && fb.green() < 90));
+        // A full-resolution decodeScaled request (maxDim <= 0) must not use the
+        // embedded preview either.
+        QString ferr;
+        const QImage fullScaled = IO::decodeScaled(dngPreview, 0, &ferr);
+        CHECK(!fullScaled.isNull());
+        CHECK(fullScaled.size() == QSize(64, 48));
+        const QColor fc = px(fullScaled, 8, 6);
+        CHECK(!(fc.red() > 160 && fc.blue() > 150 && fc.green() < 90));
+
+        // Orientation 6 rotates 64x48 into portrait 48x64.
+        int ori = 0;
+        QString rerr;
+        const QImage rot = IO::decodeFull(dngRot, &rerr, &ori);
+        CHECK(!rot.isNull());
+        CHECK(ori == 6);
+        CHECK(rot.size() == QSize(48, 64));
+        const LoadedFrame rotProxy = IO::loadProxy(dngRot, 64);
+        CHECK(rotProxy.ok);
+        CHECK(rotProxy.originalWidth == 48 && rotProxy.originalHeight == 64);
+        CHECK(rotProxy.proxy.size() == QSize(24, 32));
+
+        // Every EXIF orientation 1..8 maps correctly through LibRaw's tiff_flip
+        // codes (0,1,2,3,4,5,6,7 -> 1,2,4,3,5,8,6,7) and libraw_r bakes the
+        // same physical orientation into full/thumbnail/proxy pixels.
+        auto orientExpected = [](const QImage& src, int o) -> QImage {
+            if (o <= 1 || o > 8)
+                return src;
+            const int W = src.width();
+            const int H = src.height();
+            const bool swap = o >= 5;
+            QImage out(swap ? H : W, swap ? W : H, QImage::Format_RGB888);
+            for (int yd = 0; yd < out.height(); ++yd) {
+                for (int xd = 0; xd < out.width(); ++xd) {
+                    int xs = xd, ys = yd;
+                    switch (o) {
+                    case 2: xs = W - 1 - xd; ys = yd; break;
+                    case 3: xs = W - 1 - xd; ys = H - 1 - yd; break;
+                    case 4: xs = xd; ys = H - 1 - yd; break;
+                    case 5: xs = yd; ys = xd; break;
+                    case 6: xs = yd; ys = H - 1 - xd; break;
+                    case 7: xs = W - 1 - yd; ys = H - 1 - xd; break;
+                    case 8: xs = W - 1 - yd; ys = xd; break;
+                    default: break;
+                    }
+                    const uchar* sp = src.constScanLine(ys) + xs * 3;
+                    uchar* dp = out.scanLine(yd) + xd * 3;
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                }
+            }
+            return out;
+        };
+        auto sampleMatches = [](const QImage& a, const QImage& b) -> bool {
+            if (a.size() != b.size())
+                return false;
+            for (int y = 5; y < a.height() - 4; y += 9) {
+                for (int x = 5; x < a.width() - 4; x += 9) {
+                    if (px(a, x, y) != px(b, x, y))
+                        return false;
+                }
+            }
+            return true;
+        };
+        for (int o = 1; o <= 8; ++o) {
+            if (o == 6)
+                continue; // already checked above (keeps rot checks explicit)
+            const QString op = writeDng(QStringLiteral("GX100_ori%1.dng").arg(o), 64, 48, o, false, false);
+            QString oe;
+            int gotOri = 0;
+            const QImage dimg = IO::decodeFull(op, &oe, &gotOri);
+            CHECK(!dimg.isNull());
+            CHECK(oe.isEmpty());
+            CHECK(gotOri == o);
+            const QImage expected = orientExpected(full, o);
+            CHECK(sampleMatches(dimg, expected));
+            int exOri = 0;
+            IO::readExif(op, &exOri);
+            CHECK(exOri == o);
+            const LoadedFrame oframe = IO::loadProxy(op, 128);
+            CHECK(oframe.ok);
+            CHECK(oframe.originalWidth == expected.width() && oframe.originalHeight == expected.height());
+            CHECK(oframe.proxy.size() == QSize(expected.width() / 2, expected.height() / 2));
+            // No embedded preview: decodeScaled falls back to half-size demosaic
+            // (never upscales a small half-size image to maxDim).
+            const QImage othumb = IO::decodeScaled(op, 64, &oe);
+            CHECK(!othumb.isNull());
+            CHECK(othumb.size() == QSize(expected.width() / 2, expected.height() / 2));
+        }
+
+        // Export from DNG -> JPEG (Save Copy default q100) and PNG.
+        EditParams p;
+        p.clarity = 25;
+        p.brightness = 5;
+        const QString copyJpg = IO::editedCopyPath(dngPlain);
+        CHECK(copyJpg.endsWith(QStringLiteral("GX100_edited.jpg")));
+        const SaveResult jsr = IO::exportEdited(dngPlain, p, 100, copyJpg);
+        CHECK(jsr.ok);
+        CHECK(jsr.qualityUsed == 100);
+        CHECK(jsr.width == 64 && jsr.height == 48);
+        const QImage jrd = IO::decodeFull(copyJpg);
+        CHECK(!jrd.isNull());
+        CHECK(IO::readOrientation(copyJpg) == 1);
+        CHECK(IO::readExif(copyJpg).camera.contains(QStringLiteral("Caplio GX100"), Qt::CaseInsensitive));
+
+        ExportOptions pngOpt;
+        pngOpt.format = "png";
+        pngOpt.compression = 4;
+        const QString outPng = dir.filePath(QStringLiteral("dng_export.png"));
+        const SaveResult psr = IO::exportEditedWithOptions(dngPlain, p, pngOpt, outPng);
+        CHECK(psr.ok);
+        CHECK(psr.format == "png");
+        CHECK(IO::decodeFull(outPng).size() == QSize(64, 48));
+
+        // DNG is read-only: overwriting the source path is rejected and leaves
+        // the original bytes untouched.
+        QFile srcFile(dngPlain);
+        CHECK(srcFile.open(QIODevice::ReadOnly));
+        const QByteArray before = srcFile.readAll();
+        srcFile.close();
+        ExportOptions jpgOpt;
+        jpgOpt.format = "jpg";
+        jpgOpt.quality = 100;
+        const SaveResult overwrite = IO::exportEditedWithOptions(dngPlain, p, jpgOpt, dngPlain);
+        CHECK(!overwrite.ok);
+        CHECK(overwrite.error.contains(QStringLiteral("read-only"), Qt::CaseInsensitive));
+        const SaveResult saveSame = IO::saveJpeg(makeFlat(8, 8, 1, 2, 3), dngPlain, dngPlain, 100);
+        CHECK(!saveSame.ok);
+        CHECK(saveSame.error.contains(QStringLiteral("read-only"), Qt::CaseInsensitive));
+        CHECK(srcFile.open(QIODevice::ReadOnly));
+        CHECK(srcFile.readAll() == before);
+        srcFile.close();
+    }
+
+    // Corrupt DNG fails cleanly without crashing.
+    {
+        const QString bad = dir.filePath(QStringLiteral("bad.dng"));
+        {
+            QFile f(bad);
+            CHECK(f.open(QIODevice::WriteOnly));
+            f.write("not a real DNG");
+        }
+        QString err;
+        CHECK(IO::decodeScaled(bad, 256, &err).isNull());
+        CHECK(!err.isEmpty());
+        CHECK(IO::decodeFull(bad, &err).isNull());
+        CHECK(!IO::loadProxy(bad).ok);
+        CHECK(IO::readExif(bad).isEmpty());
+        CHECK(IO::exportEdited(bad, EditParams{}, 100, dir.filePath(QStringLiteral("bad_out.jpg"))).ok == false);
+    }
+}
+
 static void testColorControls()
 {
     section("colour controls / defringe / chroma denoise");
@@ -3925,6 +4308,7 @@ int main(int argc, char** argv)
     testExportOptions();
     testExifOrientations();
     testNonJpegAndCorrupt();
+    testDngSupport();
     testColorControls();
     testOptimizedEdges();
     testColorRegion();

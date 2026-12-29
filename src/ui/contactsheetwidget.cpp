@@ -1820,6 +1820,7 @@ struct ContactSheetImpl {
         const ContactSheetItem& item = items.at(orig);
         const ThumbEntry* entry = lookupEntry(keys.at(orig));
         const int turns = rotations.value(item.path, 0);
+        const bool isDng = item.path.endsWith(QStringLiteral(".dng"), Qt::CaseInsensitive);
 
         int cellLeft = 0;
         int cellW = 0;
@@ -1905,7 +1906,21 @@ struct ContactSheetImpl {
         }
         p.setRenderHint(QPainter::Antialiasing, false);
 
-        const int fnLeft = gate.x() + numW + 10;
+        int fnLeft = gate.x() + numW + 10;
+        if (isDng) {
+            const QRect dbadge(fnLeft, indexTop + 2, 26, 14);
+            p.fillRect(dbadge, QColor(0x18, 0x18, 0x18));
+            p.setPen(QPen(QColor(0x4E, 0x4E, 0x4E), 1.0));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(dbadge.adjusted(0, 0, -1, -1));
+            QFont dbFont = fileFont.font;
+            dbFont.setPixelSize(8);
+            dbFont.setWeight(QFont::Bold);
+            p.setFont(dbFont);
+            p.setPen(QColor(0xD8, 0xD8, 0xD8));
+            p.drawText(dbadge, Qt::AlignCenter, QStringLiteral("DNG"));
+            fnLeft += 30;
+        }
         const int fnRight = gate.x() + gate.width() - dotReserve;
         if (fnRight - fnLeft > 8) {
             const QString fileName = item.fileName.isEmpty() ? item.path : item.fileName;

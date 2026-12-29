@@ -23,7 +23,7 @@ bool isSupportedSuffixImpl(QString suffix)
     suffix = suffix.toLower();
     return suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")
         || suffix == QLatin1String("png") || suffix == QLatin1String("webp")
-        || suffix == QLatin1String("bmp");
+        || suffix == QLatin1String("bmp") || suffix == QLatin1String("dng");
 }
 
 QString folderKey(const QString& path)

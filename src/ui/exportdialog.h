@@ -56,7 +56,7 @@ private:
     QList<FormatInfo> m_formats;
     QString m_lastSuggestedPath;
     QString m_lastExt = QStringLiteral("jpg");
-    int m_savedLossyQuality = 92;
+    int m_savedLossyQuality = 100;
     int m_savedPngCompression = 6;
     bool m_updating = false;
 

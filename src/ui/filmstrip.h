@@ -70,6 +70,10 @@ public:
     // Painted as a small #E03A32 dot on the thumbnail; full state in tooltip.
     void setSavedStates(const QHash<QString, QString>& states);
 
+    // Unsaved session edits (white dot + Edited tooltip line).
+    void setEditedPaths(const QSet<QString>& paths);
+    void setEditedPath(const QString& path, bool edited);
+
     // Drops decoded thumbnail cache/overrides/markers for deleted source paths.
     void forgetPaths(const QStringList& paths);
 
@@ -103,6 +107,7 @@ private:
     void applySelectionToModel();
     void applyPickedToModel();
     void applySavedToModel();
+    void applyEditedToModel();
     void collapseSelectionToRow(int row);
     void toggleRowSelection(int row);
     void selectRangeToRow(int row, bool additive);
@@ -121,6 +126,7 @@ private:
     QSet<QString> m_selectedPaths;
     QSet<QString> m_pickedPaths;
     QHash<QString, QString> m_savedStates;
+    QSet<QString> m_editedPaths;
     int m_selectionAnchorRow = -1;
     int m_pressRow = -1;
     bool m_leftPressed = false;

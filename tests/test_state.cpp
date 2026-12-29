@@ -543,6 +543,8 @@ static void testFolderScanner()
     CHECK(isSupportedImageSuffix(QStringLiteral(".WEBP")));
     CHECK(isSupportedImageSuffix(QStringLiteral("bmp")));
     CHECK(isSupportedImageSuffix(QStringLiteral(".BMP")));
+    CHECK(isSupportedImageSuffix(QStringLiteral("dng")));
+    CHECK(isSupportedImageSuffix(QStringLiteral(".DNG")));
     CHECK(!isSupportedImageSuffix(QString()));
     CHECK(!isSupportedImageSuffix(QStringLiteral(".")));
     CHECK(!isSupportedImageSuffix(QStringLiteral("gif")));
@@ -579,6 +581,7 @@ static void testFolderScanner()
         QStringLiteral("IMG_3.WebP"),
         QStringLiteral("img_4.png"),
         QStringLiteral("IMG_5.bmp"),
+        QStringLiteral("IMG_7.DNG"),
     };
     for (const QString& name : supportedNames)
         CHECK(writeFile(QDir(photoDir).filePath(name), QByteArrayLiteral("x")));
@@ -596,7 +599,7 @@ static void testFolderScanner()
     CHECK(res.error.isEmpty());
     CHECK(!res.canceled);
     CHECK(res.folder == cleanPhotoDir);
-    CHECK(res.files.size() == 5);
+    CHECK(res.files.size() == 6);
     for (const QString& name : supportedNames) {
         const QString abs = QDir(photoDir).filePath(name);
         CHECK(res.files.contains(abs));
@@ -616,7 +619,7 @@ static void testFolderScanner()
     CHECK(cleaned.error.isEmpty());
     CHECK(!cleaned.canceled);
     CHECK(cleaned.folder == cleanPhotoDir);
-    CHECK(cleaned.files.size() == 5);
+    CHECK(cleaned.files.size() == 6);
 
     const QString emptyDir = tmp.filePath(QStringLiteral("empty"));
     CHECK(QDir().mkpath(emptyDir));

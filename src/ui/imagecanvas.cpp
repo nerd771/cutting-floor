@@ -2,6 +2,7 @@
 #include "imagecanvas.h"
 
 #include <QFontMetrics>
+#include <QByteArray>
 #include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace {
 constexpr double kRadToDeg = 57.2957795130823208768;
@@ -36,6 +38,8 @@ ImageCanvas::ImageCanvas(QWidget* parent)
     setAttribute(Qt::WA_OpaquePaintEvent, true);
     setMinimumSize(320, 240);
     setCursor(Qt::ArrowCursor);
+    const QByteArray dbg = qgetenv("CF_DEBUG_INPUT");
+    m_debugInput = (dbg == "1" || dbg.compare("true", Qt::CaseInsensitive) == 0);
 }
 
 void ImageCanvas::setImage(const QImage& image)
@@ -304,6 +308,7 @@ void ImageCanvas::setCropMode(bool enabled, const QRectF& currentCropNormalized)
 {
     m_cropMode = enabled;
     m_draggingCrop = false;
+    m_cropButtonDown = false;
     m_dragHandle = Handle::None;
     m_hoverHandle = Handle::None;
     if (enabled) {
@@ -379,34 +384,59 @@ ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos) const
     if (!m_cropMode || m_image.isNull())
         return Handle::None;
     const QRectF cr = screenCropRect();
+    if (cr.width() <= 0.0 || cr.height() <= 0.0)
+        return Handle::None;
+    // Comfortable 14 px corner radius and 12 px edge strips. The bands work
+    // slightly outside the frame too, so TrackPoint buttons / touchpad do not
+    // need pixel-perfect aim on the 1 px border.
+    constexpr double kCornerHit = 14.0;
+    constexpr double kEdgeHit = 12.0;
+    const QPointF c = cr.center();
     struct Hit {
         Handle h;
         QPointF p;
     };
-    const QPointF c = cr.center();
-    const Hit hits[] = {
+    const Hit corners[] = {
         {Handle::TopLeft, cr.topLeft()},
         {Handle::TopRight, cr.topRight()},
         {Handle::BottomRight, cr.bottomRight()},
         {Handle::BottomLeft, cr.bottomLeft()},
-        {Handle::Top, QPointF(c.x(), cr.top())},
-        {Handle::Right, QPointF(c.x() * 0.0 + cr.right(), c.y())},
-        {Handle::Bottom, QPointF(c.x(), cr.bottom())},
-        {Handle::Left, QPointF(cr.left(), c.y())},
     };
-    Handle best = Handle::None;
-    double bestDist = 11.0 * 11.0;
-    for (const auto& hit : hits) {
+    Handle bestCorner = Handle::None;
+    double bestCornerD2 = kCornerHit * kCornerHit;
+    for (const Hit& hit : corners) {
         const double dx = pos.x() - hit.p.x();
         const double dy = pos.y() - hit.p.y();
         const double d2 = dx * dx + dy * dy;
-        if (d2 <= bestDist) {
-            bestDist = d2;
-            best = hit.h;
+        if (d2 <= bestCornerD2) {
+            bestCornerD2 = d2;
+            bestCorner = hit.h;
         }
     }
-    if (best != Handle::None)
-        return best;
+    if (bestCorner != Handle::None)
+        return bestCorner;
+
+    const bool withinX = pos.x() >= cr.left() - kEdgeHit && pos.x() <= cr.right() + kEdgeHit;
+    const bool withinY = pos.y() >= cr.top() - kEdgeHit && pos.y() <= cr.bottom() + kEdgeHit;
+    Handle bestSide = Handle::None;
+    double bestSideDist = kEdgeHit + 1.0;
+    auto considerSide = [&](Handle h, double dist) {
+        if (dist <= kEdgeHit && dist < bestSideDist) {
+            bestSideDist = dist;
+            bestSide = h;
+        }
+    };
+    if (withinY) {
+        considerSide(Handle::Left, std::abs(pos.x() - cr.left()));
+        considerSide(Handle::Right, std::abs(pos.x() - cr.right()));
+    }
+    if (withinX) {
+        considerSide(Handle::Top, std::abs(pos.y() - cr.top()));
+        considerSide(Handle::Bottom, std::abs(pos.y() - cr.bottom()));
+    }
+    (void)c;
+    if (bestSide != Handle::None)
+        return bestSide;
     if (cr.contains(pos))
         return Handle::Move;
     return Handle::None;
@@ -808,15 +838,65 @@ void ImageCanvas::resizeEvent(QResizeEvent* event)
     emit viewChanged();
 }
 
+void ImageCanvas::logMouseEvent(const char* what, const QMouseEvent* event) const
+{
+    if (!m_debugInput || !event)
+        return;
+    std::fprintf(stderr,
+                 "[cf-input] %s type=%d button=%d buttons=0x%x source=%d pos=(%.1f,%.1f) "
+                 "cropMode=%d dragging=%d handle=%d down=%d\n",
+                 what, int(event->type()), int(event->button()), int(event->buttons()),
+                 int(event->source()), event->position().x(), event->position().y(),
+                 m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0, int(m_dragHandle),
+                 m_cropButtonDown ? 1 : 0);
+    std::fflush(stderr);
+}
+
+bool ImageCanvas::event(QEvent* event)
+{
+    if (m_debugInput && event
+        && (event->type() == QEvent::UngrabMouse
+            || event->type() == QEvent::TouchCancel
+            || event->type() == QEvent::Leave)) {
+        std::fprintf(stderr, "[cf-input] event type=%d cropMode=%d dragging=%d down=%d\n",
+                     int(event->type()), m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0,
+                     m_cropButtonDown ? 1 : 0);
+        std::fflush(stderr);
+    }
+    if (event && (event->type() == QEvent::TouchCancel || event->type() == QEvent::UngrabMouse)) {
+        // Normal releases clear these in mouseReleaseEvent() before Qt drops
+        // the implicit grab. If the grab is lost mid-drag (focus loss, modal
+        // window, compositor touch cancel), do not stay stuck in a drag.
+        m_panning = false;
+        m_levelDragging = false;
+        if (m_draggingCrop || m_cropButtonDown) {
+            m_draggingCrop = false;
+            m_cropButtonDown = false;
+            m_dragHandle = Handle::None;
+            m_hoverHandle = Handle::None;
+            updateHoverCursor(QPointF(-10000.0, -10000.0));
+            update();
+        }
+    }
+    return QWidget::event(event);
+}
+
 void ImageCanvas::mousePressEvent(QMouseEvent* event)
 {
+    logMouseEvent("press", event);
     if (m_image.isNull()) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    const bool leftDown = event->buttons().testFlag(Qt::LeftButton)
+        || event->button() == Qt::LeftButton;
+    if (!leftDown) {
         QWidget::mousePressEvent(event);
         return;
     }
     const QPointF pos = event->position();
 
-    if (m_pickMode == PickMode::Level && event->button() == Qt::LeftButton) {
+    if (m_pickMode == PickMode::Level) {
         const QRectF ir = imageRect();
         if (!ir.contains(pos)) {
             event->accept();
@@ -828,12 +908,13 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
         m_levelCurrentNorm = m_levelStartNorm;
         m_levelStartWidget = m_levelCurrentWidget = pos;
         m_levelDragging = true;
+        setFocus(Qt::MouseFocusReason);
         update();
         event->accept();
         return;
     }
 
-    if (m_pickMode != PickMode::None && event->button() == Qt::LeftButton) {
+    if (m_pickMode != PickMode::None) {
         const QPointF img = widgetToImage(pos);
         if (m_documentSize.isEmpty())
             return;
@@ -852,13 +933,12 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
     }
 
     if (m_cropMode) {
-        if (event->button() != Qt::LeftButton)
-            return;
         const QRectF ir = imageRect();
         if (!ir.contains(pos)) {
             event->accept();
             return;
         }
+        setFocus(Qt::MouseFocusReason);
         const QPointF img = widgetToImage(pos);
         m_pressNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
                               clamp01(img.y() / m_documentSize.height()));
@@ -866,21 +946,18 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
         m_dragStartRect = m_cropNorm;
         m_dragMoved = false;
         Handle h = handleAt(pos);
-        if (h == Handle::None) {
-            if (normToScreen(m_cropNorm).contains(pos))
-                h = Handle::Move;
-            else
-                h = Handle::NewRect;
-        }
+        if (h == Handle::None)
+            h = normToScreen(m_cropNorm).contains(pos) ? Handle::Move : Handle::NewRect;
         m_dragHandle = h;
         m_hoverHandle = h;
         m_draggingCrop = true;
+        m_cropButtonDown = true;
         updateHoverCursor(pos);
         event->accept();
         return;
     }
 
-    if (event->button() == Qt::LeftButton) {
+    if (leftDown) {
         const double s = logicalScale();
         const bool canPan = !m_fitMode
             && (m_documentSize.width() * s > width() + 0.5
@@ -898,6 +975,7 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
 
 void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
 {
+    logMouseEvent("move", event);
     if (m_image.isNull())
         return;
     const QPointF pos = event->position();
@@ -932,6 +1010,9 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
         return;
     }
 
+    // TrackPoint physical buttons and touchpad motion can arrive from
+    // different logical sub-devices on Wayland. Never depend on event->button()
+    // or device identity here: our own pressed state drives the active drag.
     if (m_cropMode && m_draggingCrop) {
         if (!m_dragMoved && QLineF(pos, m_pressWidgetPos).length() > 3.0)
             m_dragMoved = true;
@@ -951,21 +1032,26 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
 
 void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
 {
-    if (event->button() != Qt::LeftButton) {
+    logMouseEvent("release", event);
+    if (m_image.isNull()) {
         QWidget::mouseReleaseEvent(event);
         return;
     }
-    if (m_pickMode == PickMode::Level) {
-        if (m_levelDragging) {
-            m_levelDragging = false;
-            const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_documentSize.width();
-            const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_documentSize.height();
-            if (std::hypot(dx, dy) >= 12.0) {
-                const double angle = std::atan2(dy, dx) * kRadToDeg;
-                emit levelLinePicked(m_levelStartNorm, m_levelCurrentNorm, angle);
-            }
-            update();
+    const bool leftRelease = event->button() == Qt::LeftButton
+        || !event->buttons().testFlag(Qt::LeftButton);
+    if (!leftRelease) {
+        QWidget::mouseReleaseEvent(event);
+        return;
+    }
+    if (m_pickMode == PickMode::Level && m_levelDragging) {
+        m_levelDragging = false;
+        const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_documentSize.width();
+        const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_documentSize.height();
+        if (std::hypot(dx, dy) >= 12.0) {
+            const double angle = std::atan2(dy, dx) * kRadToDeg;
+            emit levelLinePicked(m_levelStartNorm, m_levelCurrentNorm, angle);
         }
+        update();
         event->accept();
         return;
     }
@@ -975,9 +1061,10 @@ void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
         event->accept();
         return;
     }
-    if (m_draggingCrop) {
+    if (m_draggingCrop || m_cropButtonDown) {
         const bool wasClick = !m_dragMoved;
         m_draggingCrop = false;
+        m_cropButtonDown = false;
         if (wasClick) {
             m_cropNorm = m_dragStartRect;
             emit cropChanged();
@@ -994,7 +1081,8 @@ void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
 
 void ImageCanvas::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if (m_image.isNull() || event->button() != Qt::LeftButton || m_pickMode != PickMode::None) {
+    if (m_image.isNull() || m_pickMode != PickMode::None
+        || !(event->button() == Qt::LeftButton || event->buttons().testFlag(Qt::LeftButton))) {
         QWidget::mouseDoubleClickEvent(event);
         return;
     }
@@ -1052,6 +1140,11 @@ void ImageCanvas::wheelEvent(QWheelEvent* event)
 
 void ImageCanvas::leaveEvent(QEvent* event)
 {
+    if (m_debugInput) {
+        std::fprintf(stderr, "[cf-input] leave cropMode=%d dragging=%d down=%d\n",
+                     m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0, m_cropButtonDown ? 1 : 0);
+        std::fflush(stderr);
+    }
     QWidget::leaveEvent(event);
     if (!m_panning && !m_draggingCrop) {
         m_hoverHandle = Handle::None;

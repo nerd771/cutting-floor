@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.8 LANGUAGES CXX)
+project(cutting-floor VERSION 1.9 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,6 +41,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Concurrent Svg)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(EXIV2 REQUIRED IMPORTED_TARGET exiv2)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
+pkg_check_modules(LIBRAW REQUIRED IMPORTED_TARGET libraw_r)
 
 add_library(cf_engine STATIC
     src/engine/folderscanner.cpp
@@ -51,7 +52,7 @@ add_library(cf_engine STATIC
     src/engine/savedstore.cpp
 )
 target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG)
+target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG PkgConfig::LIBRAW)
 target_compile_options(cf_engine PRIVATE -Wall -Wextra -Wpedantic)
 
 qt_add_executable(cutting-floor

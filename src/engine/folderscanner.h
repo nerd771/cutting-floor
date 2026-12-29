@@ -28,7 +28,7 @@ struct FolderScanResult {
     bool canceled = false;
 };
 
-// Lists supported image files (JPEG, PNG, WebP, BMP; hidden files excluded)
+// Lists supported image files (JPEG, PNG, WebP, BMP, DNG; hidden files excluded)
 // in a single folder (non-recursive). Checks the cancel flag periodically so
 // quickly switching folders aborts obsolete scans early.
 FolderScanResult scanImageFolder(const QString& folder, const FolderScanCancel& cancel);

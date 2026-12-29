@@ -40,7 +40,7 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.8"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.9"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
 
     // Bound global decode/pixmap caches to keep memory predictable on 16 GB
@@ -90,7 +90,7 @@ int main(int argc, char** argv)
     }
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Cutting Floor — a fast, minimalist darkroom for JPEG photos from old digital cameras."));
+    parser.setApplicationDescription(QStringLiteral("Cutting Floor — a fast, minimalist darkroom for JPEG and DNG RAW photos from old digital cameras."));
     parser.addHelpOption();
     parser.addVersionOption();
     parser.addPositionalArgument(QStringLiteral("path"), QStringLiteral("Image file or folder to open"), QStringLiteral("[path]"));

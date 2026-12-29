@@ -206,6 +206,9 @@ private:
     void pasteSettingsToRows(const QList<int>& rows, bool noCrop = false);
 
     QString activePathKey() const;
+    QString sessionKeyForPath(const QString& path) const;
+    void syncActiveEditState();
+    void updateEditedIndicatorForPath(const QString& path);
     void saveCurrentSession();
     bool restoreSession(const QString& path);
     void eraseSession(const QString& path);
@@ -213,8 +216,11 @@ private:
     void scheduleActiveThumbnailUpdate();
     void updateActiveThumbnailNow();
     void refreshThumbnailForPath(const QString& path);
-    void copySettingsFromRow(int row, bool includeGeometry = true);
+    void copySettingsFromRow(int row, bool includeGeometry = false);
     void pasteSettingsToSelected();
+    int currentSettingsRow() const;
+    void copyCurrentSettings();
+    void pasteSettingsToCurrent();
     void showPhotoContextMenu(int clickedRow, const QPoint& globalPos);
     void showCurrentPhotoActions();
     void execPhotoMenu(int clickedRow, const QList<int>& targetRows, const QPoint& globalPos, int anchorAboveRow = -1);
@@ -243,6 +249,7 @@ private:
     void commitPendingUndo();
     void pushDiscreteUndo();
     void undo();
+    void undoTableCurrent();
     void resetAll();
     void syncControlsFromParams();
     void syncCropRatioFromParams();
@@ -467,7 +474,7 @@ private:
     // --- adaptive memory profile ---
     bool m_memoryTight = true;
     int m_preloadRadius = 2;
-    int m_qualityValue = 92;
+    int m_qualityValue = 100;
 
     // --- state: folder / frame ---
     cf::FrameCache m_frameCache{12};
@@ -500,10 +507,12 @@ private:
     QList<cf::EditParams> m_undoStack;
     QHash<const ParamSlider*, std::function<QString(int)>> m_sliderFormatters;
     QHash<QString, EditSession> m_sessions;
+    QHash<QString, cf::EditParams> m_sessionEdits; // canonical path -> live EditParams
     bool m_hasClipboard = false;
     cf::EditParams m_clipboardParams;
     int m_clipboardRatioIndex = 0;
     bool m_hasNoCropClipboard = false;
+    bool m_clipboardHasGeometry = false;
     cf::EditParams m_clipboardNoCropParams;
     quint64 m_thumbTokenCounter = 0;
     QHash<QString, quint64> m_thumbTokens;

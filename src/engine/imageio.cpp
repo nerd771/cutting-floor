@@ -3,6 +3,7 @@
 #include "imagepipeline.h"
 
 #include <exiv2/exiv2.hpp>
+#include <libraw/libraw.h>
 
 #include <jpeglib.h>
 
@@ -633,6 +634,226 @@ QImage decodeWithQt(const QString& path, int maxDim, int exifOrientation, QSize*
 }
 
 // ---------------------------------------------------------------------------
+// DNG (LibRaw) helpers
+// ---------------------------------------------------------------------------
+
+bool isDngPathImpl(const QString& path)
+{
+    return QFileInfo(path).suffix().compare(QStringLiteral("dng"), Qt::CaseInsensitive) == 0;
+}
+
+int exifOrientationFromLibRawFlip(int flip)
+{
+    // LibRaw's sizes.flip uses dcraw's tiff_flip codes (0..7), which are a
+    // permutation of EXIF Orientation values rather than the EXIF numbers.
+    switch (flip) {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 4;
+    case 3: return 3;
+    case 4: return 5;
+    case 5: return 8;
+    case 6: return 6;
+    case 7: return 7;
+    default: return 1;
+    }
+}
+
+QString libRawErrorText(int code)
+{
+    const char* text = LibRaw::strerror(code);
+    return text ? QString::fromUtf8(text) : QStringLiteral("LibRaw error %1").arg(code);
+}
+
+void configureDngLibRaw(LibRaw& raw, bool halfSize)
+{
+    raw.imgdata.params.use_camera_wb = 1;
+    raw.imgdata.params.use_auto_wb = 0;
+    raw.imgdata.params.output_bps = 8;
+    raw.imgdata.params.output_color = 1; // sRGB
+    raw.imgdata.params.user_flip = -1;   // apply camera/DNG orientation
+    raw.imgdata.params.half_size = halfSize ? 1 : 0;
+    // Keep half_size and full-resolution outputs on the same exposure scale.
+    raw.imgdata.params.no_auto_bright = 1;
+}
+
+QImage scaleToMaxDim(QImage img, int maxDim)
+{
+    if (img.isNull() || maxDim <= 0)
+        return img;
+    const int longSide = std::max(img.width(), img.height());
+    if (longSide <= maxDim)
+        return img;
+    const double s = static_cast<double>(maxDim) / static_cast<double>(longSide);
+    const int tw = std::max(1, static_cast<int>(std::lround(img.width() * s)));
+    const int th = std::max(1, static_cast<int>(std::lround(img.height() * s)));
+    QImage scaled = img.scaled(tw, th, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    return scaled.isNull() ? img : scaled;
+}
+
+struct DngRawResult {
+    QImage image;
+    QString error;
+    int fullWidth = 0;
+    int fullHeight = 0;
+    int orientation = 1;
+};
+
+DngRawResult decodeDngRaw(const QString& path, bool halfSize, int maxDim)
+{
+    DngRawResult res;
+    try {
+        LibRaw raw;
+        const QByteArray native = QFile::encodeName(path);
+        int rc = raw.open_file(native.constData());
+        if (rc != LIBRAW_SUCCESS) {
+            res.error = libRawErrorText(rc);
+            return res;
+        }
+        const int rawW = std::max<int>(raw.imgdata.sizes.width, raw.imgdata.sizes.iwidth);
+        const int rawH = std::max<int>(raw.imgdata.sizes.height, raw.imgdata.sizes.iheight);
+        const int flip = raw.imgdata.sizes.flip;
+        const bool swapDims = flip >= 4 && flip <= 7;
+        res.fullWidth = swapDims ? rawH : rawW;
+        res.fullHeight = swapDims ? rawW : rawH;
+        res.orientation = exifOrientationFromLibRawFlip(flip);
+        configureDngLibRaw(raw, halfSize);
+        rc = raw.unpack();
+        if (rc != LIBRAW_SUCCESS) {
+            res.error = libRawErrorText(rc);
+            return res;
+        }
+        rc = raw.dcraw_process();
+        if (rc != LIBRAW_SUCCESS) {
+            res.error = libRawErrorText(rc);
+            return res;
+        }
+        int err = 0;
+        libraw_processed_image_t* out = raw.dcraw_make_mem_image(&err);
+        if (!out || err != 0) {
+            if (out)
+                LibRaw::dcraw_clear_mem(out);
+            res.error = QStringLiteral("LibRaw failed to create image (%1)").arg(err);
+            return res;
+        }
+        if (out->type != LIBRAW_IMAGE_BITMAP || out->bits != 8 || out->colors != 3
+            || out->width <= 0 || out->height <= 0
+            || out->data_size < static_cast<unsigned>(out->width) * out->height * 3u) {
+            LibRaw::dcraw_clear_mem(out);
+            res.error = QStringLiteral("Unsupported LibRaw output format");
+            return res;
+        }
+        QImage img(out->width, out->height, QImage::Format_RGB888);
+        if (img.isNull()) {
+            LibRaw::dcraw_clear_mem(out);
+            res.error = QStringLiteral("Cannot allocate DNG image buffer");
+            return res;
+        }
+        const size_t rowBytes = static_cast<size_t>(out->width) * 3u;
+        for (unsigned y = 0; y < out->height; ++y) {
+            std::memcpy(img.scanLine(static_cast<int>(y)),
+                        out->data + static_cast<size_t>(y) * rowBytes, rowBytes);
+        }
+        LibRaw::dcraw_clear_mem(out);
+        img = scaleToMaxDim(std::move(img), maxDim);
+        res.image = img;
+    } catch (const std::exception& e) {
+        res.error = QStringLiteral("DNG decode failed: %1").arg(QString::fromUtf8(e.what()));
+    } catch (...) {
+        res.error = QStringLiteral("DNG decode failed");
+    }
+    return res;
+}
+
+// Fast path for TABLE / Filmstrip / Hold Space: decode the embedded JPEG
+// preview with libraw_r's unpack_thumb(); returns false if absent or invalid.
+bool decodeDngThumbnail(const QString& path, int maxDim, QImage& out)
+{
+    out = QImage();
+    try {
+        LibRaw raw;
+        const QByteArray native = QFile::encodeName(path);
+        if (raw.open_file(native.constData()) != LIBRAW_SUCCESS)
+            return false;
+        if (raw.unpack_thumb() != LIBRAW_SUCCESS)
+            return false;
+        // Prefer the preview IFD's own orientation over the main raw IFD.
+        int flip = raw.imgdata.sizes.flip;
+        const auto& thumbList = raw.imgdata.thumbs_list;
+        bool matchedThumb = false;
+        for (int i = 0; i < thumbList.thumbcount && i < LIBRAW_THUMBNAIL_MAXCOUNT; ++i) {
+            const auto& item = thumbList.thumblist[i];
+            if (item.twidth == raw.imgdata.thumbnail.twidth
+                && item.theight == raw.imgdata.thumbnail.theight) {
+                flip = item.tflip;
+                matchedThumb = true;
+                break;
+            }
+        }
+        if (!matchedThumb && thumbList.thumbcount > 0)
+            flip = thumbList.thumblist[0].tflip;
+        const int orientation = exifOrientationFromLibRawFlip(flip);
+        int err = 0;
+        libraw_processed_image_t* thumb = raw.dcraw_make_mem_thumb(&err);
+        if (!thumb || err != 0) {
+            if (thumb)
+                LibRaw::dcraw_clear_mem(thumb);
+            return false;
+        }
+        QImage img;
+        if (thumb->type == LIBRAW_IMAGE_JPEG) {
+            const QByteArray jpeg(reinterpret_cast<const char*>(thumb->data),
+                                  static_cast<int>(thumb->data_size));
+            QBuffer buf;
+            buf.setData(jpeg);
+            if (!buf.open(QIODevice::ReadOnly)) {
+                LibRaw::dcraw_clear_mem(thumb);
+                return false;
+            }
+            QImageReader reader(&buf);
+            reader.setAutoTransform(true);
+            const QImageIOHandler::Transformations readerTransform = reader.transformation();
+            if (maxDim > 0) {
+                const QSize full = reader.size();
+                if (full.isValid() && std::max(full.width(), full.height()) > maxDim) {
+                    const double s = static_cast<double>(maxDim)
+                                   / static_cast<double>(std::max(full.width(), full.height()));
+                    reader.setScaledSize(QSize(std::max(1, static_cast<int>(std::lround(full.width() * s))),
+                                               std::max(1, static_cast<int>(std::lround(full.height() * s)))));
+                }
+            }
+            img = reader.read();
+            if (!img.isNull() && orientation > 1 && orientation <= 8
+                && readerTransform == QImageIOHandler::TransformationNone) {
+                const QImage oriented = orientImage(img, orientation);
+                if (!oriented.isNull())
+                    img = oriented;
+            }
+        } else if (thumb->type == LIBRAW_IMAGE_BITMAP && thumb->bits == 8
+                   && thumb->width > 0 && thumb->height > 0 && thumb->colors == 3
+                   && thumb->data_size >= static_cast<unsigned>(thumb->width) * thumb->height * 3u) {
+            img = QImage(thumb->width, thumb->height, QImage::Format_RGB888);
+            if (!img.isNull()) {
+                const size_t rowBytes = static_cast<size_t>(thumb->width) * 3u;
+                for (unsigned y = 0; y < thumb->height; ++y) {
+                    std::memcpy(img.scanLine(static_cast<int>(y)),
+                                thumb->data + static_cast<size_t>(y) * rowBytes, rowBytes);
+                }
+            }
+        }
+        LibRaw::dcraw_clear_mem(thumb);
+        if (img.isNull())
+            return false;
+        if (img.format() != QImage::Format_RGB888)
+            img = img.convertToFormat(QImage::Format_RGB888);
+        out = scaleToMaxDim(std::move(img), maxDim);
+        return !out.isNull();
+    } catch (...) {
+        return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JPEG encoding + metadata transfer for saveJpeg()
 // ---------------------------------------------------------------------------
 
@@ -890,6 +1111,27 @@ QImage decodeScaled(const QString& path, int maxDim, QString* error)
         return QImage();
     }
 
+    if (isDngPathImpl(path)) {
+        if (maxDim > 0) {
+            QImage thumb;
+            if (decodeDngThumbnail(path, maxDim, thumb)) {
+                const int thumbLong = std::max(thumb.width(), thumb.height());
+                // Use the embedded JPEG preview only when it is large enough
+                // for this request; otherwise fall back to the half-size
+                // demosaic below. A full-resolution request (maxDim <= 0)
+                // never uses the embedded preview.
+                if (thumbLong >= std::min(maxDim, 900))
+                    return thumb;
+            }
+        }
+        DngRawResult raw = decodeDngRaw(path, maxDim > 0, maxDim);
+        if (raw.image.isNull()) {
+            *err = raw.error.isEmpty() ? QStringLiteral("Failed to decode DNG") : raw.error;
+            return QImage();
+        }
+        return raw.image;
+    }
+
     RawJpeg raw = decodeJpegScaledRaw(path, maxDim);
     if (!raw.notJpeg) {
         if (raw.image.isNull()) {
@@ -918,6 +1160,20 @@ QImage decodeFull(const QString& path, QString* error, int* orientationOut)
     if (path.isEmpty()) {
         *err = QStringLiteral("Empty image path");
         return QImage();
+    }
+
+    if (isDngPathImpl(path)) {
+        DngRawResult raw = decodeDngRaw(path, false, 0);
+        if (raw.image.isNull()) {
+            *err = raw.error.isEmpty() ? QStringLiteral("Failed to decode DNG") : raw.error;
+            return QImage();
+        }
+        int ori = readOrientation(path);
+        if (raw.orientation > 1 && ori == 1)
+            ori = raw.orientation;
+        if (orientationOut)
+            *orientationOut = (ori >= 1 && ori <= 8) ? ori : 1;
+        return raw.image;
     }
 
     RawJpeg raw = decodeJpegScaledRaw(path, 0);
@@ -950,6 +1206,32 @@ LoadedFrame loadProxy(const QString& path, int maxDim)
 
     if (path.isEmpty()) {
         frame.error = QStringLiteral("Empty image path");
+        return frame;
+    }
+
+    if (isDngPathImpl(path)) {
+        int ori = 1;
+        frame.exif = readExif(path, &ori);
+        frame.orientation = (ori >= 1 && ori <= 8) ? ori : 1;
+        const bool halfSize = maxDim > 0;
+        DngRawResult raw = decodeDngRaw(path, halfSize, maxDim);
+        if (raw.image.isNull()) {
+            frame.error = raw.error.isEmpty() ? QStringLiteral("Failed to decode DNG") : raw.error;
+            return frame;
+        }
+        frame.proxy = raw.image;
+        if (frame.proxy.format() != QImage::Format_RGB888)
+            frame.proxy = frame.proxy.convertToFormat(QImage::Format_RGB888);
+        if (frame.proxy.isNull()) {
+            frame.error = QStringLiteral("Failed to convert image to RGB888");
+            return frame;
+        }
+        frame.originalWidth = raw.fullWidth > 0 ? raw.fullWidth : frame.proxy.width();
+        frame.originalHeight = raw.fullHeight > 0 ? raw.fullHeight : frame.proxy.height();
+        if (frame.orientation == 1 && raw.orientation > 1)
+            frame.orientation = raw.orientation;
+        frame.ok = true;
+        frame.error.clear();
         return frame;
     }
 
@@ -1025,71 +1307,109 @@ ExifInfo readExif(const QString& path, int* orientationOut)
         return info;
 
     int ori = 1;
+    bool exivRead = false;
     try {
         const QByteArray native = QFile::encodeName(path);
         auto image = Exiv2::ImageFactory::open(std::string(native.constData()));
-        if (!image)
-            return info;
-        image->readMetadata();
-        const Exiv2::ExifData& exif = image->exifData();
-        info.hasExif = !exif.empty();
+        if (image) {
+            image->readMetadata();
+            exivRead = true;
+            const Exiv2::ExifData& exif = image->exifData();
+            info.hasExif = !exif.empty();
 
-        double v = 0.0;
-        if (exifNumber(exif, "Exif.Image.Orientation", v)) {
-            const long long iv = std::llround(v);
-            if (iv >= 1 && iv <= 8)
-                ori = static_cast<int>(iv);
-        }
-
-        info.camera = combineCamera(exifText(exif, "Exif.Image.Make"), exifText(exif, "Exif.Image.Model"));
-
-        const char* dateKeys[] = {"Exif.Photo.DateTimeOriginal", "Exif.Photo.DateTimeDigitized", "Exif.Image.DateTime"};
-        for (const char* key : dateKeys) {
-            const QString dt = exifText(exif, key);
-            if (!dt.isEmpty() && !dt.startsWith(QLatin1String("0000"))) {
-                info.dateTime = dt;
-                break;
+            double v = 0.0;
+            if (exifNumber(exif, "Exif.Image.Orientation", v)) {
+                const long long iv = std::llround(v);
+                if (iv >= 1 && iv <= 8)
+                    ori = static_cast<int>(iv);
             }
-        }
 
-        if (exifNumber(exif, "Exif.Photo.ExposureTime", v) && v > 0.0)
-            info.exposure = formatExposure(v);
-        else if (exifNumber(exif, "Exif.Photo.ShutterSpeedValue", v))
-            info.exposure = formatExposure(std::pow(2.0, -v));
+            info.camera = combineCamera(exifText(exif, "Exif.Image.Make"), exifText(exif, "Exif.Image.Model"));
 
-        if (exifNumber(exif, "Exif.Photo.FNumber", v) && v > 0.0)
-            info.aperture = formatAperture(v);
-        else if (exifNumber(exif, "Exif.Photo.ApertureValue", v))
-            info.aperture = formatAperture(std::pow(2.0, v / 2.0));
-
-        const char* isoKeys[] = {"Exif.Photo.ISOSpeedRatings", "Exif.Photo.PhotographicSensitivity", "Exif.Photo.ISOSpeed"};
-        for (const char* key : isoKeys) {
-            if (exifNumber(exif, key, v) && v > 0.0) {
-                info.iso = QStringLiteral("ISO %1").arg(static_cast<qint64>(std::llround(v)));
-                break;
+            const char* dateKeys[] = {"Exif.Photo.DateTimeOriginal", "Exif.Photo.DateTimeDigitized", "Exif.Image.DateTime"};
+            for (const char* key : dateKeys) {
+                const QString dt = exifText(exif, key);
+                if (!dt.isEmpty() && !dt.startsWith(QLatin1String("0000"))) {
+                    info.dateTime = dt;
+                    break;
+                }
             }
+
+            if (exifNumber(exif, "Exif.Photo.ExposureTime", v) && v > 0.0)
+                info.exposure = formatExposure(v);
+            else if (exifNumber(exif, "Exif.Photo.ShutterSpeedValue", v))
+                info.exposure = formatExposure(std::pow(2.0, -v));
+
+            if (exifNumber(exif, "Exif.Photo.FNumber", v) && v > 0.0)
+                info.aperture = formatAperture(v);
+            else if (exifNumber(exif, "Exif.Photo.ApertureValue", v))
+                info.aperture = formatAperture(std::pow(2.0, v / 2.0));
+
+            const char* isoKeys[] = {"Exif.Photo.ISOSpeedRatings", "Exif.Photo.PhotographicSensitivity", "Exif.Photo.ISOSpeed"};
+            for (const char* key : isoKeys) {
+                if (exifNumber(exif, key, v) && v > 0.0) {
+                    info.iso = QStringLiteral("ISO %1").arg(static_cast<qint64>(std::llround(v)));
+                    break;
+                }
+            }
+
+            if (exifNumber(exif, "Exif.Photo.FocalLength", v) && v > 0.0)
+                info.focal = formatFocal(v);
+            else if (exifNumber(exif, "Exif.Photo.FocalLengthIn35mmFilm", v) && v > 0.0)
+                info.focal = formatFocal(v);
+
+            if (exifRational(exif, "Exif.Photo.ExposureBiasValue", v))
+                info.exposureBias = formatExposureBias(v);
+
+            info.lens = exifText(exif, "Exif.Photo.LensModel");
         }
-
-        if (exifNumber(exif, "Exif.Photo.FocalLength", v) && v > 0.0)
-            info.focal = formatFocal(v);
-        else if (exifNumber(exif, "Exif.Photo.FocalLengthIn35mmFilm", v) && v > 0.0)
-            info.focal = formatFocal(v);
-
-        if (exifRational(exif, "Exif.Photo.ExposureBiasValue", v))
-            info.exposureBias = formatExposureBias(v);
-
-        info.lens = exifText(exif, "Exif.Photo.LensModel");
     } catch (...) {
-        if (orientationOut)
-            *orientationOut = 1;
-        return ExifInfo{};
+        exivRead = false;
+        info = ExifInfo{};
+        ori = 1;
+    }
+    (void)exivRead;
+
+    if (isDngPathImpl(path)) {
+        // DNG fallback directly from LibRaw's metadata structs when Exiv2
+        // lacks a tag (or cannot open a variant); also derives orientation
+        // from sizes.flip when the EXIF Orientation tag is absent.
+        try {
+            LibRaw raw;
+            const QByteArray native = QFile::encodeName(path);
+            if (raw.open_file(native.constData()) == LIBRAW_SUCCESS) {
+                const QString make = cleanExifText(QString::fromUtf8(raw.imgdata.idata.make));
+                const QString model = cleanExifText(QString::fromUtf8(raw.imgdata.idata.model));
+                if (info.camera.isEmpty() && (!make.isEmpty() || !model.isEmpty()))
+                    info.camera = combineCamera(make, model);
+                const double iso = raw.imgdata.other.iso_speed;
+                if (info.iso.isEmpty() && iso > 0.0 && std::isfinite(iso))
+                    info.iso = QStringLiteral("ISO %1").arg(static_cast<qint64>(std::llround(iso)));
+                const double aperture = raw.imgdata.other.aperture;
+                if (info.aperture.isEmpty() && aperture > 0.0 && std::isfinite(aperture))
+                    info.aperture = formatAperture(aperture);
+                const double shutter = raw.imgdata.other.shutter;
+                if (info.exposure.isEmpty() && shutter > 0.0 && std::isfinite(shutter))
+                    info.exposure = formatExposure(shutter);
+                const double focal = raw.imgdata.other.focal_len;
+                if (info.focal.isEmpty() && focal > 0.0 && std::isfinite(focal))
+                    info.focal = formatFocal(focal);
+                if (ori == 1) {
+                    const int mapped = exifOrientationFromLibRawFlip(raw.imgdata.sizes.flip);
+                    if (mapped >= 1 && mapped <= 8)
+                        ori = mapped;
+                }
+                if (!info.isEmpty())
+                    info.hasExif = true;
+            }
+        } catch (...) {
+        }
     }
 
     if (orientationOut)
         *orientationOut = ori;
     return info;
 }
-
 int readOrientation(const QString& path)
 {
     int ori = 1;
@@ -1112,6 +1432,12 @@ SaveResult saveJpeg(const QImage& image, const QString& sourcePath, const QStrin
     }
 
     const QFileInfo outInfo(outputPath);
+    if (isDngPathImpl(sourcePath)
+        && (QFileInfo(outputPath).absoluteFilePath() == QFileInfo(sourcePath).absoluteFilePath()
+            || QFileInfo(outputPath).canonicalFilePath() == QFileInfo(sourcePath).canonicalFilePath())) {
+        result.error = QStringLiteral("RAW files are read-only — saves as JPEG");
+        return result;
+    }
     const QDir outDir = outInfo.absoluteDir();
     if (!outDir.exists()) {
         result.error = QStringLiteral("Output folder does not exist: %1").arg(outDir.absolutePath());
@@ -1241,6 +1567,12 @@ SaveResult exportEditedWithOptions(const QString& sourcePath, const EditParams& 
     }
     if (outputPath.isEmpty()) {
         result.error = QStringLiteral("Empty output path");
+        return result;
+    }
+    if (isDngPathImpl(sourcePath)
+        && (QFileInfo(outputPath).absoluteFilePath() == QFileInfo(sourcePath).absoluteFilePath()
+            || QFileInfo(outputPath).canonicalFilePath() == QFileInfo(sourcePath).canonicalFilePath())) {
+        result.error = QStringLiteral("RAW files are read-only — saves as JPEG");
         return result;
     }
 
@@ -1557,10 +1889,15 @@ bool isJpegPath(const QString& path)
     return suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg");
 }
 
+bool isDngPath(const QString& path)
+{
+    return isDngPathImpl(path);
+}
+
 QStringList supportedSuffixes()
 {
     return {QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
-            QStringLiteral("webp"), QStringLiteral("bmp")};
+            QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("dng")};
 }
 
 } // namespace ImageIO

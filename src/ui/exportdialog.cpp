@@ -161,7 +161,10 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     m_summaryLabel->setWordWrap(true);
     root->addWidget(m_summaryLabel);
 
-    m_hintLabel = new QLabel(QStringLiteral("EXIF, IPTC and XMP metadata are preserved and EXIF Orientation is reset to 1. Resizing uses smooth downscaling and never upscales."), this);
+    const QString hintText = cf::ImageIO::isDngPath(m_sourcePath)
+        ? QStringLiteral("DNG RAW is read-only: export writes a new file (default name_edited.jpg) with metadata preserved and EXIF Orientation reset to 1. Resizing uses smooth downscaling and never upscales.")
+        : QStringLiteral("EXIF, IPTC and XMP metadata are preserved and EXIF Orientation is reset to 1. Resizing uses smooth downscaling and never upscales.");
+    m_hintLabel = new QLabel(hintText, this);
     m_hintLabel->setObjectName(QStringLiteral("dialogHint"));
     m_hintLabel->setWordWrap(true);
     root->addWidget(m_hintLabel);
@@ -522,7 +525,9 @@ void ExportDialog::accept()
     QFileInfo fi(path);
     const QFileInfo src(m_sourcePath);
     if (fi.absoluteFilePath() == src.absoluteFilePath()) {
-        m_hintLabel->setText(QStringLiteral("That is the original file. Choose another name, or use Overwrite to replace the original."));
+        m_hintLabel->setText(cf::ImageIO::isDngPath(m_sourcePath)
+            ? QStringLiteral("RAW files are read-only — choose a JPEG/PNG name.")
+            : QStringLiteral("That is the original file. Choose another name, or use Overwrite to replace the original."));
         m_pathEdit->setFocus();
         m_pathEdit->selectAll();
         return;

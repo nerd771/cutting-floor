@@ -109,10 +109,15 @@ public:
         setMouseTracking(true);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
 
+        // Keep tracking subtle: 1.1 px absolute spacing made the S/O pair in
+        // "LENS / SENSOR" read like a split word at 8.5 pt. 0.3 px stays airy
+        // while keeping every glyph pair visually even across all sections.
         m_titleFont = font();
+        m_titleFont.setFamilies({QStringLiteral("Noto Sans"), QStringLiteral("DejaVu Sans")});
         m_titleFont.setPointSizeF(8.5);
         m_titleFont.setBold(true);
-        m_titleFont.setLetterSpacing(QFont::AbsoluteSpacing, 1.1);
+        m_titleFont.setKerning(true);
+        m_titleFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.3);
 
         m_arrowFont = font();
         m_arrowFont.setFamilies({QStringLiteral("DejaVu Sans"), QStringLiteral("Noto Sans")});

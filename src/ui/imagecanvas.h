@@ -62,6 +62,7 @@ signals:
     void cropCommittedByDoubleClick();
 
 protected:
+    bool event(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -91,6 +92,7 @@ private:
     QRectF rectFromAnchor(const QPointF& anchor, const QPointF& pos, double aspect, double minW, double minH) const;
     QRectF fitLargestCentered(double aspect, const QPointF& around) const;
     void drawThirds(QPainter& p, const QRectF& r, int alpha) const;
+    void logMouseEvent(const char* what, const QMouseEvent* event) const;
 
     QImage m_image;
     QSize m_documentSize;
@@ -124,6 +126,8 @@ private:
     QPointF m_lastPanPos;
 
     bool m_draggingCrop = false;
+    bool m_cropButtonDown = false;
+    bool m_debugInput = false;
     bool m_dragMoved = false;
     Handle m_dragHandle = Handle::None;
     Handle m_hoverHandle = Handle::None;

@@ -103,6 +103,7 @@ enum FilmstripRole {
     SelectedRole,
     PickedRole,
     SavedRole,
+    EditedRole,
 };
 
 QString thumbKey(const QFileInfo& fi)
@@ -127,6 +128,7 @@ struct FilmstripEntry {
     bool requested = false; // a job has been queued for the current file list
     bool selected = false;  // part of the multi-selection
     bool picked = false;    // marked with a red wax ring on the TABLE
+    bool edited = false;    // unsaved session edits or _edited copy
     QString savedState;     // "saved" / "overwritten" / empty
 };
 
@@ -151,12 +153,18 @@ public:
         case Qt::DisplayRole:
         case Qt::AccessibleTextRole:
             return e.fileName;
-        case Qt::ToolTipRole:
+        case Qt::ToolTipRole: {
+            QString tip = e.path;
+            if (e.fileName.endsWith(QStringLiteral(".dng"), Qt::CaseInsensitive))
+                tip += QStringLiteral("\nDNG RAW");
+            if (e.edited)
+                tip += QStringLiteral("\nEdited");
             if (e.savedState == QStringLiteral("overwritten"))
-                return e.path + QStringLiteral("\nOverwritten");
-            if (!e.savedState.isEmpty())
-                return e.path + QStringLiteral("\nSaved");
-            return e.path;
+                tip += QStringLiteral("\nOverwritten");
+            else if (!e.savedState.isEmpty())
+                tip += QStringLiteral("\nSaved");
+            return tip;
+        }
         case ThumbnailRole:
             return e.thumb;
         case StateRole:
@@ -173,6 +181,8 @@ public:
             return e.picked;
         case SavedRole:
             return e.savedState;
+        case EditedRole:
+            return e.edited;
         default:
             return {};
         }
@@ -225,6 +235,31 @@ public:
             e.savedState = state;
             const QModelIndex idx = index(row, 0);
             emit dataChanged(idx, idx, {SavedRole, Qt::ToolTipRole});
+        }
+    }
+
+    void setEditedPaths(const QSet<QString>& paths)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            const bool edited = paths.contains(e.path);
+            if (e.edited == edited)
+                continue;
+            e.edited = edited;
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {EditedRole, Qt::ToolTipRole});
+        }
+    }
+
+    void setEditedPath(const QString& path, bool edited)
+    {
+        for (int row = 0; row < static_cast<int>(m_entries.size()); ++row) {
+            FilmstripEntry& e = m_entries[row];
+            if (e.path != path || e.edited == edited)
+                continue;
+            e.edited = edited;
+            const QModelIndex idx = index(row, 0);
+            emit dataChanged(idx, idx, {EditedRole, Qt::ToolTipRole});
         }
     }
 
@@ -424,6 +459,22 @@ public:
             }
         }
 
+        // DNG badge in the bottom-left corner of the thumbnail.
+        if (e.fileName.endsWith(QStringLiteral(".dng"), Qt::CaseInsensitive)) {
+            QFont badgeFont = option.font;
+            badgeFont.setPixelSize(8);
+            badgeFont.setWeight(QFont::Bold);
+            const QFontMetrics bfm(badgeFont);
+            const QRect badge(thumb.left() + 4, thumb.bottom() - 15, bfm.horizontalAdvance(QStringLiteral("DNG")) + 8, 12);
+            p->fillRect(badge, QColor(0x12, 0x12, 0x12));
+            p->setPen(QPen(QColor(0x4E, 0x4E, 0x4E), 1.0));
+            p->setBrush(Qt::NoBrush);
+            p->drawRect(badge.adjusted(0, 0, -1, -1));
+            p->setFont(badgeFont);
+            p->setPen(QColor(0xE0, 0xE0, 0xE0));
+            p->drawText(badge, Qt::AlignCenter, QStringLiteral("DNG"));
+        }
+
         // Pick marker: small red wax dot in the top-right corner of the thumb.
         if (e.picked) {
             const QPointF dot(thumb.right() - 8.0, thumb.top() + 8.0);
@@ -442,6 +493,17 @@ public:
             p->setPen(QPen(QColor(0x3A, 0x12, 0x10), 1.0));
             p->setBrush(QColor(0xE0, 0x3A, 0x32));
             p->drawEllipse(dot, 3.0, 3.0);
+            p->setRenderHint(QPainter::Antialiasing, false);
+        }
+
+        // Unsaved session edits / _edited copy: small white dot in the
+        // bottom-right corner, away from saved (top-left) and pick (top-right).
+        if (e.edited) {
+            const QPointF dot(thumb.right() - 8.0, thumb.bottom() - 8.0);
+            p->setRenderHint(QPainter::Antialiasing, true);
+            p->setPen(QPen(QColor(0x10, 0x10, 0x10), 1.0));
+            p->setBrush(QColor(0xE6, 0xE6, 0xE6));
+            p->drawEllipse(dot, 2.5, 2.5);
             p->setRenderHint(QPainter::Antialiasing, false);
         }
 
@@ -640,6 +702,7 @@ void FilmstripWidget::setFiles(const QStringList& paths, int currentRow)
     m_model->resetEntries(std::move(entries), row);
     applyPickedToModel();
     applySavedToModel();
+    applyEditedToModel();
     m_selectedPaths.clear();
     m_selectionAnchorRow = row;
     m_pressRow = -1;
@@ -831,6 +894,35 @@ void FilmstripWidget::applySavedToModel()
         m_model->setSavedStates(m_savedStates);
 }
 
+void FilmstripWidget::setEditedPaths(const QSet<QString>& paths)
+{
+    m_editedPaths.clear();
+    for (const QString& p : paths) {
+        if (!p.trimmed().isEmpty())
+            m_editedPaths.insert(QFileInfo(p).absoluteFilePath());
+    }
+    applyEditedToModel();
+}
+
+void FilmstripWidget::setEditedPath(const QString& path, bool edited)
+{
+    if (path.trimmed().isEmpty())
+        return;
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    if (edited)
+        m_editedPaths.insert(abs);
+    else
+        m_editedPaths.remove(abs);
+    if (m_model)
+        m_model->setEditedPath(abs, edited);
+}
+
+void FilmstripWidget::applyEditedToModel()
+{
+    if (m_model)
+        m_model->setEditedPaths(m_editedPaths);
+}
+
 void FilmstripWidget::forgetPaths(const QStringList& paths)
 {
     if (paths.isEmpty())
@@ -856,6 +948,7 @@ void FilmstripWidget::forgetPaths(const QStringList& paths)
         m_selectedPaths.remove(path);
         m_pickedPaths.remove(path);
         m_savedStates.remove(path);
+        m_editedPaths.remove(path);
     }
     if (m_model)
         m_model->setPickedPaths(m_pickedPaths);

@@ -407,6 +407,8 @@ QString helpHtml(bool tableMode)
         row(QStringLiteral("Sliders &amp; sections"),
             QStringLiteral("Double-click a slider to reset · • marks changes · ↺ resets one section · "
                            "right-click a section header for Solo Mode / Expand All / Collapse All"));
+        row(QStringLiteral("Copy / paste settings"),
+            QStringLiteral("Ctrl+Shift+C copies tone/colour/lens/preset (no crop) · Ctrl+Shift+V pastes to the current frame · Ctrl+Z Undo"));
         row(QStringLiteral("Actions"),
             QStringLiteral("P Pick · Ctrl+S Save Copy · Ctrl+Z Undo · F11 Fullscreen"));
     }
@@ -537,6 +539,35 @@ public:
         return dlg.exec() == QDialog::Accepted;
     }
 };
+
+bool keyMatchesWithCyrillic(const QKeyEvent* event, int latinKey, ushort lowerCyr, ushort upperCyr)
+{
+    if (!event)
+        return false;
+    if (event->key() == latinKey)
+        return true;
+    const ushort keyUnicode = static_cast<ushort>(event->key());
+    if (keyUnicode == lowerCyr || keyUnicode == upperCyr)
+        return true;
+    const QString text = event->text();
+    if (text.size() == 1) {
+        const ushort u = text.at(0).unicode();
+        if (u == lowerCyr || u == upperCyr)
+            return true;
+    }
+    return false;
+}
+
+// Physical C/V on a Ukrainian layout produce Cyrillic с/С and м/М.
+bool isCopySettingsKeyEvent(const QKeyEvent* event)
+{
+    return keyMatchesWithCyrillic(event, Qt::Key_C, 0x0441, 0x0421);
+}
+
+bool isPasteSettingsKeyEvent(const QKeyEvent* event)
+{
+    return keyMatchesWithCyrillic(event, Qt::Key_V, 0x043C, 0x041C);
+}
 
 bool isRotateKeyEvent(const QKeyEvent* event)
 {
@@ -700,10 +731,20 @@ MainWindow::~MainWindow()
 void MainWindow::loadSettings()
 {
     QSettings s;
+    const bool migrated = s.value(QStringLiteral("jpegQualityMigratedV19"), false).toBool();
     bool ok = false;
-    int q = s.value(QStringLiteral("jpegQuality"), 92).toInt(&ok);
+    int q = s.value(QStringLiteral("jpegQuality"), 100).toInt(&ok);
     if (!ok)
-        q = 92;
+        q = 100;
+    if (!migrated) {
+        // One-time upgrade from the old 92 default to 100. A deliberately
+        // customised pre-1.9 value is preserved; subsequent manual changes
+        // are saved normally because the migration flag stays set.
+        if (!ok || q == 92)
+            q = 100;
+        s.setValue(QStringLiteral("jpegQuality"), q);
+        s.setValue(QStringLiteral("jpegQualityMigratedV19"), true);
+    }
     q = std::clamp(q, 70, 100);
     m_qualityValue = q;
     if (m_qualitySpin) {
@@ -840,7 +881,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.8"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.9"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -1095,11 +1136,11 @@ QWidget* MainWindow::buildBottomDock()
     qualityRow->addWidget(m_resetAllBtn, 0);
     m_qualitySpin = new QSpinBox(footer);
     m_qualitySpin->setRange(70, 100);
-    m_qualitySpin->setValue(92);
+    m_qualitySpin->setValue(100);
     m_qualitySpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_qualitySpin->setAlignment(Qt::AlignCenter);
     m_qualitySpin->setFixedSize(48, 27);
-    m_qualitySpin->setToolTip(QStringLiteral("Quick Save Copy / Overwrite JPEG quality (default 92). Use Export As for more options."));
+    m_qualitySpin->setToolTip(QStringLiteral("Quick Save Copy / Overwrite JPEG quality (default 100). Use Export As for more options."));
     qualityRow->addWidget(m_qualitySpin, 0);
     ft->addLayout(qualityRow);
 
@@ -1316,8 +1357,11 @@ void MainWindow::ensureDevelopPage()
         // the filmstrip existed (lazy page construction).
         for (const QString& raw : m_files) {
             const QString key = QFileInfo(raw).absoluteFilePath();
-            const auto it = m_sessions.constFind(key);
-            if (it != m_sessions.constEnd() && !(it->params == cf::EditParams{}))
+            const QString editKey = sessionKeyForPath(key);
+            const auto it = m_sessions.constFind(editKey);
+            const bool edited = m_sessionEdits.contains(editKey)
+                || (it != m_sessions.constEnd() && !(it->params == cf::EditParams{}));
+            if (edited)
                 refreshThumbnailForPath(key);
         }
     }
@@ -2274,11 +2318,14 @@ QList<ContactSheetItem> MainWindow::buildContactSheetItems() const
 bool MainWindow::isPathEditedForTable(const QString& path) const
 {
     const QString key = QFileInfo(path).absoluteFilePath();
+    const QString editKey = sessionKeyForPath(key);
     cf::EditParams p;
-    if (m_frame.ok && activePathKey() == key) {
+    if (m_frame.ok && !activePathKey().isEmpty() && sessionKeyForPath(activePathKey()) == editKey) {
         p = m_params;
+    } else if (!editKey.isEmpty() && m_sessionEdits.contains(editKey)) {
+        p = m_sessionEdits.value(editKey);
     } else {
-        const auto it = m_sessions.constFind(key);
+        const auto it = m_sessions.constFind(editKey);
         if (it != m_sessions.constEnd())
             p = it->params;
     }
@@ -2290,11 +2337,14 @@ bool MainWindow::isPathEditedForTable(const QString& path) const
 int MainWindow::quarterTurnsForPath(const QString& path) const
 {
     const QString key = QFileInfo(path).absoluteFilePath();
+    const QString editKey = sessionKeyForPath(key);
     int turns = 0;
-    if (m_frame.ok && activePathKey() == key) {
+    if (m_frame.ok && !activePathKey().isEmpty() && sessionKeyForPath(activePathKey()) == editKey) {
         turns = m_params.quarterTurns;
+    } else if (!editKey.isEmpty() && m_sessionEdits.contains(editKey)) {
+        turns = m_sessionEdits.value(editKey).quarterTurns;
     } else {
-        const auto it = m_sessions.constFind(key);
+        const auto it = m_sessions.constFind(editKey);
         if (it != m_sessions.constEnd())
             turns = it->params.quarterTurns;
     }
@@ -2318,6 +2368,8 @@ void MainWindow::recomputeTableEditedPaths()
         m_contactSheet->setEditedPaths(edited);
         m_contactSheet->setRotations(rotations);
     }
+    if (m_filmstrip)
+        m_filmstrip->setEditedPaths(edited);
 }
 
 void MainWindow::rotateTableRow(int row, int direction)
@@ -2325,26 +2377,31 @@ void MainWindow::rotateTableRow(int row, int direction)
     if (row < 0 || row >= m_files.size() || m_exporting)
         return;
     const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
+    const QString editKey = sessionKeyForPath(key);
     const int step = direction >= 0 ? 1 : 3;
-    if (m_frame.ok && activePathKey() == key && !m_cropMode) {
+    if (m_frame.ok && !activePathKey().isEmpty() && sessionKeyForPath(activePathKey()) == editKey && !m_cropMode) {
         rotateQuarter(direction);
         recomputeTableEditedPaths();
         return;
     }
-    auto it = m_sessions.find(key);
-    const cf::EditParams oldParams = it != m_sessions.constEnd() ? it->params : cf::EditParams{};
+    auto it = m_sessions.find(editKey);
+    cf::EditParams oldParams = m_sessionEdits.contains(editKey)
+        ? m_sessionEdits.value(editKey)
+        : (it != m_sessions.constEnd() ? it->params : cf::EditParams{});
     cf::EditParams next = oldParams;
     next.quarterTurns = (next.quarterTurns + step) % 4;
     next.crop = cf::ImagePipeline::rotatedCrop(next.crop, direction >= 0 ? 1 : -1);
     if (it == m_sessions.constEnd())
-        it = m_sessions.insert(key, EditSession{});
+        it = m_sessions.insert(editKey, EditSession{});
     EditSession& session = it.value();
     session.undoStack.append(oldParams);
     while (session.undoStack.size() > kUndoLimit)
         session.undoStack.removeFirst();
     session.params = next;
     session.lastCommitted = next;
+    m_sessionEdits.insert(editKey, next);
     refreshThumbnailForPath(key);
+    updateEditedIndicatorForPath(key);
     recomputeTableEditedPaths();
     showToast(QStringLiteral("%1 · %2")
                   .arg(direction >= 0 ? QStringLiteral("Rotated +90°") : QStringLiteral("Rotated −90°"),
@@ -2555,13 +2612,15 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     QAction* pickAct = menu.addAction(picked ? QStringLiteral("Unpick Frame (P)") : QStringLiteral("Pick Frame (P)"));
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
-    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
+    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
+    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
+    copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
-    pasteAct->setEnabled(m_hasClipboard);
+    pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
+    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
-    pasteNoCropAct->setEnabled(m_hasNoCropClipboard);
-    pasteNoCropAct->setToolTip(QStringLiteral("Paste colour/tone settings only — keep this photo's crop and rotation"));
+    pasteNoCropAct->setEnabled(m_hasNoCropClipboard || m_hasClipboard);
+    pasteNoCropAct->setToolTip(QStringLiteral("Paste settings while always keeping this photo's crop and rotation"));
     QAction* saveAct = menu.addAction(QStringLiteral("Save Copy"));
     saveAct->setEnabled(!m_exporting && !m_cropMode);
     menu.addSeparator();
@@ -2578,9 +2637,9 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     else if (chosen == pickAct)
         togglePickForPath(key);
     else if (chosen == copyAct)
-        copySettingsFromRow(row, true);
-    else if (chosen == copyNoCropAct)
         copySettingsFromRow(row, false);
+    else if (chosen == copyNoCropAct)
+        copySettingsFromRow(row, true);
     else if (chosen == pasteAct)
         pasteSettingsToRows({row}, false);
     else if (chosen == pasteNoCropAct)
@@ -2950,7 +3009,7 @@ void MainWindow::handleFolderScanResult(const FolderScanResult& res)
     if (m_files.isEmpty()) {
         m_currentIndex = -1;
         m_startInDevelop = false;
-        clearFrame(QStringLiteral("No photos in this folder\nSupports JPEG, PNG, WebP and BMP"));
+        clearFrame(QStringLiteral("No photos in this folder\nSupports JPEG, PNG, WebP, BMP and DNG"));
         updatePicksUi();
         updateTableHeader();
         updateTableSideInfo();
@@ -3372,12 +3431,68 @@ QString MainWindow::activePathKey() const
     return QFileInfo(m_frame.path).absoluteFilePath();
 }
 
+QString MainWindow::sessionKeyForPath(const QString& path) const
+{
+    if (path.trimmed().isEmpty())
+        return {};
+    const QFileInfo fi(path);
+    const QString canonical = fi.canonicalFilePath();
+    if (!canonical.isEmpty())
+        return canonical;
+    return QDir::cleanPath(fi.absoluteFilePath());
+}
+
+void MainWindow::syncActiveEditState()
+{
+    if (!m_frame.ok)
+        return;
+    const QString abs = activePathKey();
+    if (abs.isEmpty())
+        return;
+    const QString key = sessionKeyForPath(abs);
+    if (key.isEmpty())
+        return;
+    if (m_params == cf::EditParams{})
+        m_sessionEdits.remove(key);
+    else
+        m_sessionEdits.insert(key, m_params);
+    auto it = m_sessions.find(key);
+    if (it != m_sessions.end()) {
+        it->params = m_params;
+        it->lastCommitted = m_lastCommittedParams;
+        if (m_cropRatioCombo)
+            it->ratioIndex = std::clamp(m_cropRatioCombo->currentIndex(), 0, 6);
+        if (m_params == cf::EditParams{} && it->undoStack.isEmpty() && it->ratioIndex <= 0)
+            m_sessions.erase(it);
+    }
+    updateEditedIndicatorForPath(abs);
+}
+
+void MainWindow::updateEditedIndicatorForPath(const QString& path)
+{
+    if (path.trimmed().isEmpty())
+        return;
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    const bool edited = isPathEditedForTable(abs);
+    if (edited)
+        m_tableEditedPaths.insert(abs);
+    else
+        m_tableEditedPaths.remove(abs);
+    if (m_contactSheet)
+        m_contactSheet->updateItemEdited(abs, edited);
+    if (m_filmstrip)
+        m_filmstrip->setEditedPath(abs, edited);
+}
+
 void MainWindow::saveCurrentSession()
 {
     if (!m_frame.ok)
         return;
     commitPendingUndo();
-    const QString key = activePathKey();
+    const QString abs = activePathKey();
+    if (abs.isEmpty())
+        return;
+    const QString key = sessionKeyForPath(abs);
     if (key.isEmpty())
         return;
     EditSession s;
@@ -3389,11 +3504,17 @@ void MainWindow::saveCurrentSession()
         m_sessions.remove(key);
     else
         m_sessions.insert(key, s);
+    if (m_params == cf::EditParams{})
+        m_sessionEdits.remove(key);
+    else
+        m_sessionEdits.insert(key, m_params);
+    updateEditedIndicatorForPath(abs);
 }
 
 bool MainWindow::restoreSession(const QString& path)
 {
-    const QString key = QFileInfo(path).absoluteFilePath();
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    const QString key = sessionKeyForPath(abs);
     cf::EditParams p;
     cf::EditParams last;
     QList<cf::EditParams> stack;
@@ -3406,6 +3527,15 @@ bool MainWindow::restoreSession(const QString& path)
         stack = it->undoStack;
         ratio = it->ratioIndex;
         restored = true;
+    } else if (m_sessionEdits.contains(key)) {
+        p = m_sessionEdits.value(key);
+        last = p;
+        restored = true;
+    } else if (!m_sessionEdits.contains(key)) {
+        // A stale in-memory edit entry may have been reset while the frame was
+        // inactive; a neutral default is the correct snapshot then.
+        p = cf::EditParams{};
+        last = p;
     }
     m_params = p;
     m_lastCommittedParams = last;
@@ -3417,6 +3547,17 @@ bool MainWindow::restoreSession(const QString& path)
     }
     if (m_canvas)
         m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo ? m_cropRatioCombo->currentIndex() : 0));
+    if (m_frame.ok && !activePathKey().isEmpty()) {
+        // Keep the live store/indicators in sync with the restored session.
+        const QString editKey = sessionKeyForPath(activePathKey());
+        if (editKey == key) {
+            if (m_params == cf::EditParams{})
+                m_sessionEdits.remove(key);
+            else
+                m_sessionEdits.insert(key, m_params);
+            updateEditedIndicatorForPath(abs);
+        }
+    }
     return restored;
 }
 
@@ -3424,21 +3565,33 @@ void MainWindow::eraseSession(const QString& path)
 {
     if (path.isEmpty())
         return;
-    const QString key = QFileInfo(path).absoluteFilePath();
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    const QString key = sessionKeyForPath(abs);
     m_sessions.remove(key);
+    m_sessionEdits.remove(key);
     ++m_thumbTokenCounter;
-    m_thumbTokens.insert(key, m_thumbTokenCounter);
+    m_thumbTokens.insert(abs, m_thumbTokenCounter);
     if (m_filmstrip)
-        m_filmstrip->clearEditedThumbnail(key);
+        m_filmstrip->clearEditedThumbnail(abs);
+    const bool edited = QFileInfo::exists(cf::ImageIO::editedCopyPath(abs));
+    if (!edited)
+        m_tableEditedPaths.remove(abs);
+    if (m_contactSheet)
+        m_contactSheet->updateItemEdited(abs, edited);
+    if (m_filmstrip)
+        m_filmstrip->setEditedPath(abs, edited);
 }
 
 cf::EditParams MainWindow::paramsForPath(const QString& path)
 {
-    const QString key = QFileInfo(path).absoluteFilePath();
-    if (m_frame.ok && activePathKey() == key) {
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    const QString key = sessionKeyForPath(abs);
+    if (m_frame.ok && !activePathKey().isEmpty() && sessionKeyForPath(activePathKey()) == key) {
         commitPendingUndo();
         return m_params;
     }
+    if (m_sessionEdits.contains(key))
+        return m_sessionEdits.value(key);
     const auto it = m_sessions.constFind(key);
     return it != m_sessions.constEnd() ? it->params : cf::EditParams{};
 }
@@ -3517,62 +3670,123 @@ void MainWindow::refreshThumbnailForPath(const QString& path)
 
 void MainWindow::copySettingsFromRow(int row, bool includeGeometry)
 {
-    if (row < 0 || row >= m_files.size())
-        return;
-    const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
-    const cf::EditParams source = paramsForPath(key);
-    if (!includeGeometry) {
-        cf::EditParams colorOnly = source;
-        colorOnly.quarterTurns = 0;
-        colorOnly.straighten = 0.0;
-        colorOnly.crop = QRectF(0.0, 0.0, 1.0, 1.0);
-        m_clipboardNoCropParams = colorOnly;
-        m_hasNoCropClipboard = true;
-        showToast(QStringLiteral("Colour settings copied (no crop) from %1").arg(QFileInfo(key).fileName()), 2300);
+    if (row < 0 || row >= m_files.size()) {
+        showToast(QStringLiteral("Nothing copied"), 1800);
         return;
     }
-    m_clipboardParams = source;
+    const QString absKey = QFileInfo(m_files.at(row)).absoluteFilePath();
+    const QString editKey = sessionKeyForPath(absKey);
+    const cf::EditParams source = paramsForPath(absKey);
+    cf::EditParams colorOnly = source;
+    colorOnly.quarterTurns = 0;
+    colorOnly.straighten = 0.0;
+    colorOnly.crop = QRectF(0.0, 0.0, 1.0, 1.0);
+    m_clipboardNoCropParams = colorOnly;
+    m_hasNoCropClipboard = true;
     m_hasClipboard = true;
-    if (m_frame.ok && activePathKey() == key) {
-        m_clipboardRatioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
+    m_clipboardHasGeometry = includeGeometry;
+    if (includeGeometry) {
+        m_clipboardParams = source;
+        if (m_frame.ok && !activePathKey().isEmpty()
+            && sessionKeyForPath(activePathKey()) == editKey) {
+            m_clipboardRatioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
+        } else {
+            const auto it = m_sessions.constFind(editKey);
+            const int ratio = it != m_sessions.constEnd() ? it->ratioIndex : 0;
+            m_clipboardRatioIndex = std::clamp(ratio, 0, 6);
+        }
     } else {
-        const auto it = m_sessions.constFind(key);
-        m_clipboardRatioIndex = it != m_sessions.constEnd() ? std::clamp(it->ratioIndex, 0, 6) : 0;
+        m_clipboardParams = colorOnly;
+        m_clipboardRatioIndex = 0;
     }
-    showToast(QStringLiteral("Settings copied from %1").arg(QFileInfo(key).fileName()), 2300);
+    showToast(QStringLiteral("Copied settings"), 1700);
 }
 
 void MainWindow::pasteSettingsToSelected()
 {
-    pasteSettingsToRows(m_filmstrip->selectedRows());
+    if (m_filmstrip)
+        pasteSettingsToRows(m_filmstrip->selectedRows(), false);
+}
+
+int MainWindow::currentSettingsRow() const
+{
+    if (m_files.isEmpty())
+        return -1;
+    if (m_mode == AppMode::Table && m_contactSheet) {
+        const int r = m_contactSheet->currentRow();
+        if (r >= 0 && r < m_files.size())
+            return r;
+    }
+    if (m_currentIndex >= 0 && m_currentIndex < m_files.size())
+        return m_currentIndex;
+    if (m_contactSheet) {
+        const int r = m_contactSheet->currentRow();
+        if (r >= 0 && r < m_files.size())
+            return r;
+    }
+    return -1;
+}
+
+void MainWindow::copyCurrentSettings()
+{
+    copySettingsFromRow(currentSettingsRow(), false);
+}
+
+void MainWindow::pasteSettingsToCurrent()
+{
+    pasteSettingsToRows({currentSettingsRow()}, false);
 }
 
 void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn, bool noCrop)
 {
-    if (noCrop ? !m_hasNoCropClipboard : !m_hasClipboard)
+    if (!m_hasClipboard && !m_hasNoCropClipboard) {
+        showToast(QStringLiteral("Nothing copied"), 1800);
         return;
-    if (rowsIn.isEmpty())
+    }
+    if (rowsIn.isEmpty()) {
+        showToast(QStringLiteral("Nothing copied"), 1800);
         return;
+    }
     QList<int> rows;
     for (int r : rowsIn) {
         if (r >= 0 && r < m_files.size() && !rows.contains(r))
             rows.append(r);
     }
-    if (rows.isEmpty())
+    if (rows.isEmpty()) {
+        showToast(QStringLiteral("Nothing copied"), 1800);
         return;
-    const cf::EditParams source = noCrop ? m_clipboardNoCropParams : m_clipboardParams;
-    const int pastedRatio = (cropIsFull(m_clipboardParams.crop) && m_clipboardRatioIndex == 1) ? 1 : 0;
-    const QString activeKey = activePathKey();
+    }
+
+    cf::EditParams source;
+    if (noCrop) {
+        if (m_hasNoCropClipboard) {
+            source = m_clipboardNoCropParams;
+        } else {
+            source = m_clipboardParams;
+            source.quarterTurns = 0;
+            source.straighten = 0.0;
+            source.crop = QRectF(0.0, 0.0, 1.0, 1.0);
+        }
+    } else {
+        source = m_clipboardParams;
+    }
+    const bool applyGeometry = !noCrop && m_clipboardHasGeometry;
+    const int pastedRatio = applyGeometry ? std::clamp(m_clipboardRatioIndex, 0, 6) : 0;
+    const QString activeEditKey = (m_frame.ok && !activePathKey().isEmpty())
+        ? sessionKeyForPath(activePathKey()) : QString();
     int applied = 0;
+
     for (int row : rows) {
         if (row < 0 || row >= m_files.size())
             continue;
-        const QString key = QFileInfo(m_files.at(row)).absoluteFilePath();
-        if (m_frame.ok && key == activeKey) {
+        const QString absKey = QFileInfo(m_files.at(row)).absoluteFilePath();
+        const QString editKey = sessionKeyForPath(absKey);
+        if (m_frame.ok && !activeEditKey.isEmpty() && editKey == activeEditKey) {
             commitPendingUndo();
             if (m_cropMode)
                 exitCropMode(false);
-            const cf::EditParams target = noCrop ? colorSettingsWithGeometry(source, m_params) : source;
+            const cf::EditParams target = applyGeometry
+                ? source : colorSettingsWithGeometry(source, m_params);
             if (m_params == target) {
                 ++applied;
                 continue;
@@ -3581,54 +3795,60 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn, bool noCrop)
             m_params = target;
             m_lastCommittedParams = m_params;
             m_pickMode = ImageCanvas::PickMode::None;
-            m_canvas->setPickMode(ImageCanvas::PickMode::None);
+            if (m_canvas)
+                m_canvas->setPickMode(ImageCanvas::PickMode::None);
             m_syncingUi = true;
             syncControlsFromParams();
-            if (!noCrop && m_cropRatioCombo) {
+            if (applyGeometry && m_cropRatioCombo) {
                 const QSignalBlocker b(m_cropRatioCombo);
                 m_cropRatioCombo->setCurrentIndex(pastedRatio);
             }
-            if (!noCrop)
+            if (applyGeometry && m_canvas)
                 m_canvas->setCropAspect(aspectForRatio(pastedRatio));
             m_syncingUi = false;
-            rebuildImage(!noCrop);
+            rebuildImage(applyGeometry);
             updateInfoBar();
             updateActionStates();
             ++applied;
         } else {
-            auto it = m_sessions.find(key);
-            const cf::EditParams oldParams = it != m_sessions.constEnd() ? it->params : cf::EditParams{};
-            const cf::EditParams target = noCrop ? colorSettingsWithGeometry(source, oldParams) : source;
+            auto it = m_sessions.find(editKey);
+            const cf::EditParams oldParams = m_sessionEdits.contains(editKey)
+                ? m_sessionEdits.value(editKey)
+                : (it != m_sessions.constEnd() ? it->params : cf::EditParams{});
+            const cf::EditParams target = applyGeometry
+                ? source : colorSettingsWithGeometry(source, oldParams);
             if (oldParams == target) {
                 ++applied;
                 continue;
             }
             if (it == m_sessions.constEnd())
-                it = m_sessions.insert(key, EditSession{});
+                it = m_sessions.insert(editKey, EditSession{});
             EditSession& s = it.value();
             s.undoStack.append(oldParams);
             while (s.undoStack.size() > kUndoLimit)
                 s.undoStack.removeFirst();
             s.params = target;
             s.lastCommitted = target;
-            if (!noCrop)
+            if (applyGeometry)
                 s.ratioIndex = pastedRatio;
-            refreshThumbnailForPath(key);
+            if (target == cf::EditParams{})
+                m_sessionEdits.remove(editKey);
+            else
+                m_sessionEdits.insert(editKey, target);
+            updateEditedIndicatorForPath(absKey);
+            refreshThumbnailForPath(absKey);
             ++applied;
         }
+    }
+    if (applied == 0) {
+        showToast(QStringLiteral("Nothing copied"), 1800);
+        return;
     }
     updateActionStates();
     if (m_mode == AppMode::Table)
         recomputeTableEditedPaths();
-    if (noCrop) {
-        showToast(applied == 1 ? QStringLiteral("Settings pasted without crop to 1 photo")
-                               : QStringLiteral("Settings pasted without crop to %1 photos").arg(applied), 2500);
-    } else {
-        showToast(applied == 1 ? QStringLiteral("Settings pasted to 1 photo")
-                               : QStringLiteral("Settings pasted to %1 photos").arg(applied), 2500);
-    }
+    showToast(QStringLiteral("Pasted settings"), 1700);
 }
-
 void MainWindow::showPhotoContextMenu(int clickedRow, const QPoint& globalPos)
 {
     if (!m_filmstrip || m_files.isEmpty())
@@ -3669,14 +3889,16 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     menu.ensurePolished();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
-    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
+    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
+    QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
     copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
+    copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
-    pasteAct->setEnabled(m_hasClipboard);
+    pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
+    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
-    pasteNoCropAct->setEnabled(m_hasNoCropClipboard);
-    pasteNoCropAct->setToolTip(QStringLiteral("Paste colour/tone settings only — keep this photo's crop and rotation"));
+    pasteNoCropAct->setEnabled(m_hasNoCropClipboard || m_hasClipboard);
+    pasteNoCropAct->setToolTip(QStringLiteral("Paste settings while always keeping this photo's crop and rotation"));
     menu.addSeparator();
     QAction* saveAct = menu.addAction(n > 1 ? QStringLiteral("Save Copy (%1 photos)").arg(n) : QStringLiteral("Save Copy"));
     saveAct->setEnabled(!m_exporting && !m_cropMode);
@@ -3706,9 +3928,9 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     if (!chosen)
         return;
     if (chosen == copyAct)
-        copySettingsFromRow(clickedRow, true);
-    else if (chosen == copyNoCropAct)
         copySettingsFromRow(clickedRow, false);
+    else if (chosen == copyNoCropAct)
+        copySettingsFromRow(clickedRow, true);
     else if (chosen == pasteAct)
         pasteSettingsToRows(targets, false);
     else if (chosen == pasteNoCropAct)
@@ -4562,8 +4784,17 @@ void MainWindow::updateActionStates()
         m_saveCopyBtn->setEnabled(loaded && !exporting && !m_cropMode);
     if (m_exportAsBtn)
         m_exportAsBtn->setEnabled(loaded && !exporting && !m_cropMode);
-    if (m_overwriteBtn)
-        m_overwriteBtn->setEnabled(loaded && !exporting && !m_cropMode && cf::ImageIO::isJpegPath(m_frame.path));
+    if (m_overwriteBtn) {
+        const bool dng = loaded && cf::ImageIO::isDngPath(m_frame.path);
+        const bool jpeg = loaded && cf::ImageIO::isJpegPath(m_frame.path);
+        m_overwriteBtn->setEnabled(loaded && !exporting && !m_cropMode && jpeg);
+        if (dng)
+            m_overwriteBtn->setToolTip(QStringLiteral("RAW files are read-only — saves as JPEG"));
+        else if (loaded && !jpeg)
+            m_overwriteBtn->setToolTip(QStringLiteral("Overwrite is available for JPEG originals only"));
+        else
+            m_overwriteBtn->setToolTip(QStringLiteral("Replace the original JPEG — asks for confirmation (Ctrl+Shift+S)"));
+    }
     if (m_resetAllBtn)
         m_resetAllBtn->setEnabled(loaded && (m_cropMode || !(m_params == cf::EditParams{})));
     if (m_qualitySpin)
@@ -4571,6 +4802,7 @@ void MainWindow::updateActionStates()
     if (m_exportProgress)
         m_exportProgress->setVisible(exporting);
     updateSectionIndicators();
+    syncActiveEditState();
 }
 
 // ===========================================================================
@@ -4638,6 +4870,38 @@ void MainWindow::undo()
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
+    showToast(QStringLiteral("Undo"), 1600);
+}
+
+void MainWindow::undoTableCurrent()
+{
+    if (!m_contactSheet || m_files.isEmpty())
+        return;
+    int row = m_contactSheet->currentRow();
+    if (row < 0 || row >= m_files.size())
+        row = m_currentIndex;
+    if (row < 0 || row >= m_files.size())
+        return;
+    const QString absKey = QFileInfo(m_files.at(row)).absoluteFilePath();
+    const QString editKey = sessionKeyForPath(absKey);
+    auto it = m_sessions.find(editKey);
+    if (it == m_sessions.end() || it->undoStack.isEmpty()) {
+        showToast(QStringLiteral("Nothing to undo"), 1800);
+        return;
+    }
+    const cf::EditParams prev = it->undoStack.takeLast();
+    it->params = prev;
+    it->lastCommitted = prev;
+    if (prev == cf::EditParams{}) {
+        m_sessionEdits.remove(editKey);
+        if (it->undoStack.isEmpty() && it->ratioIndex <= 0)
+            m_sessions.erase(it);
+    } else {
+        m_sessionEdits.insert(editKey, prev);
+    }
+    refreshThumbnailForPath(absKey);
+    updateEditedIndicatorForPath(absKey);
+    recomputeTableEditedPaths();
     showToast(QStringLiteral("Undo"), 1600);
 }
 
@@ -5295,7 +5559,9 @@ void MainWindow::exportAs()
     const QString target = QFileInfo(dlg.outputPath()).absoluteFilePath();
     const QString sourceAbs = QFileInfo(m_frame.path).absoluteFilePath();
     if (target == sourceAbs) {
-        showToast(QStringLiteral("Export As cannot overwrite the original — use Overwrite or pick another name"), 3800);
+        showToast(cf::ImageIO::isDngPath(sourceAbs)
+                      ? QStringLiteral("RAW files are read-only — choose a JPEG/PNG name")
+                      : QStringLiteral("Export As cannot overwrite the original — use Overwrite or pick another name"), 3800);
         if (fromTable)
             releaseDevelopFrame();
         return;
@@ -5319,6 +5585,12 @@ void MainWindow::requestOverwrite()
     }
     if (m_cropMode) {
         showToast(QStringLiteral("Apply or cancel the crop before saving"), 2200);
+        if (fromTable)
+            releaseDevelopFrame();
+        return;
+    }
+    if (cf::ImageIO::isDngPath(m_frame.path)) {
+        showToast(QStringLiteral("RAW files are read-only — saves as JPEG"), 3200);
         if (fromTable)
             releaseDevelopFrame();
         return;
@@ -5462,8 +5734,7 @@ void MainWindow::onExportFinished()
         if (m_exportProgress)
             m_exportProgress->setRange(0, 0);
         updateActionStates();
-        if (m_mode == AppMode::Table)
-            recomputeTableEditedPaths();
+        recomputeTableEditedPaths();
         const int okCount = m_batchTotal - m_batchFailed;
         if (m_batchFailed == 0) {
             showToast(okCount == 1 ? QStringLiteral("Saved 1 copy · %1").arg(formatBytes(m_batchBytes))
@@ -5529,8 +5800,7 @@ void MainWindow::onExportFinished()
     } else if (!fmt.isEmpty()) {
         info += QStringLiteral(" · ") + fmt.toUpper();
     }
-    if (m_mode == AppMode::Table)
-        recomputeTableEditedPaths();
+    recomputeTableEditedPaths();
     showToast(QStringLiteral("Saved %1 · %2 × %3 · %4")
                   .arg(info).arg(res.width).arg(res.height).arg(formatBytes(res.bytes)), 4600);
     trimMemory();
@@ -5556,7 +5826,9 @@ void MainWindow::afterOriginalOverwritten(const QString& path)
         m_undoStack.clear();
         m_params = cf::EditParams{};
         m_lastCommittedParams = m_params;
-        m_sessions.remove(abs);
+        const QString editKey = sessionKeyForPath(abs);
+        m_sessions.remove(editKey);
+        m_sessionEdits.remove(editKey);
         ++m_thumbTokenCounter;
         m_thumbTokens.insert(abs, m_thumbTokenCounter);
         if (m_filmstrip)
@@ -5754,8 +6026,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         || type == QEvent::MouseButtonDblClick) {
         if (handleWindowDragEvent(watched, event))
             return true;
-        if (type == QEvent::MouseButtonPress && handleWindowResizePress(event))
-            return true;
+        if (type == QEvent::MouseButtonPress) {
+            // Canvas gestures (Crop handles, TrackPoint drags) must never be
+            // stolen by the frameless window edge resize zone.
+            QWidget* w = qobject_cast<QWidget*>(watched);
+            const bool canvasEvent = m_canvas && w
+                && (w == m_canvas || m_canvas->isAncestorOf(w));
+            if (!canvasEvent && handleWindowResizePress(event))
+                return true;
+        }
         return false;
     }
 
@@ -5821,6 +6100,14 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             }
             return true;
         }
+        if (shift && isCopySettingsKeyEvent(ke)) {
+            copyCurrentSettings();
+            return true;
+        }
+        if (shift && isPasteSettingsKeyEvent(ke)) {
+            pasteSettingsToCurrent();
+            return true;
+        }
         if (key == Qt::Key_S) {
             if (shift)
                 requestOverwrite();
@@ -5835,6 +6122,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         if (key == Qt::Key_Z && !shift) {
             if (m_mode == AppMode::Develop)
                 undo();
+            else if (m_mode == AppMode::Table)
+                undoTableCurrent();
             return true;
         }
         return QMainWindow::eventFilter(watched, event);

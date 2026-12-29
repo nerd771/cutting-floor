@@ -52,7 +52,7 @@ struct SaveResult {
 // ignored for lossless formats.
 struct ExportOptions {
     QString format = QStringLiteral("jpg");
-    int quality = 92;        // JPEG/WebP quality 1..100
+    int quality = 100;       // JPEG/WebP quality 1..100 (default 100)
     int compression = -1;    // PNG compression level 0..9 (-1 = default 6)
     int maxLongEdge = 0;     // 0 = original; otherwise fit the long edge to this size
     int targetSizeKb = 0;    // 0 = best chosen quality; >0 = fit under this size when possible
@@ -65,7 +65,9 @@ inline constexpr int kProxyMaxDim = 1920;
 quint64 physicalMemoryBytes();
 
 // Fast, thread-safe image loading. libjpeg(-turbo) DCT scaling is used for
-// JPEGs and EXIF orientation is baked into the returned pixels.
+// JPEGs; DNG files are decoded through thread-safe libraw_r (embedded preview
+// for thumbnails, half-size demosaic for proxies, full demosaic for 1:1/export).
+// EXIF orientation is baked into the returned pixels.
 LoadedFrame loadProxy(const QString& path, int maxDim = kProxyMaxDim);
 QImage decodeScaled(const QString& path, int maxDim, QString* error = nullptr);
 QImage decodeFull(const QString& path, QString* error = nullptr, int* orientationOut = nullptr);
@@ -79,8 +81,10 @@ int readOrientation(const QString& path);
 // temporary file + rename, and works when outputPath == sourcePath.
 SaveResult saveJpeg(const QImage& image, const QString& sourcePath, const QString& outputPath, int quality);
 
-// Full-resolution export: decodes the original, renders geometry + colour /
-// Moriyama pipeline at full resolution and encodes the JPEG with metadata.
+// Full-resolution export: decodes the original (including DNG via libraw_r),
+// renders geometry + colour / Moriyama pipeline at full resolution and encodes
+// the JPEG with metadata. DNG sources are read-only: Save Copy / Export As write
+// a new _edited.jpg; overwriting the .dng is rejected.
 SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath);
 
 // Full-resolution export with detailed format / quality / resize / target-size
@@ -101,6 +105,7 @@ QString formatDisplayName(const QString& format);          // "JPEG", "PNG", "We
 
 QString editedCopyPath(const QString& sourcePath);
 bool isJpegPath(const QString& path);
+bool isDngPath(const QString& path);
 QStringList supportedSuffixes();
 } // namespace ImageIO
 
