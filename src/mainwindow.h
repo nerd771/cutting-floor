@@ -114,6 +114,7 @@ private:
     QWidget* buildTableSidePanel();
     void ensureTablePage();
     void ensureDevelopPage();
+    void syncBottomBarHeights();
     void applyTablePreferences();
     void initFolderTreeModel();
     void connectTableSignals();
@@ -332,6 +333,7 @@ private:
 
     // --- widgets: DEVELOP left panel ---
     QWidget* m_leftPanel = nullptr;
+    QWidget* m_saveFooter = nullptr;
     QSplitter* m_mainSplitter = nullptr;
     QScrollArea* m_controlsScroll = nullptr;
     QWidget* m_controlsContent = nullptr;

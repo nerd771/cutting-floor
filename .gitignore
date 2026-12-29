@@ -1,5 +1,6 @@
 # Build trees and CMake output
 build/
+rpmbuild/
 build-*/
 cmake-build-*/
 CMakeFiles/

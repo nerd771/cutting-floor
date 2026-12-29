@@ -306,6 +306,17 @@ inline bool isTextInput(QWidget* w)
     return qobject_cast<QLineEdit*>(w) || qobject_cast<QAbstractSpinBox*>(w);
 }
 
+// The DEVELOP controls live in a scroll area: its own minimumSizeHint must
+// stay small so expanding all accordion sections never inflates the
+// MainWindow minimumSizeHint (critical on 1080p / Wayland with panels).
+class CompactScrollArea : public QScrollArea {
+public:
+    using QScrollArea::QScrollArea;
+
+    QSize minimumSizeHint() const override { return QSize(160, 60); }
+    QSize sizeHint() const override { return QSize(320, 420); }
+};
+
 } // namespace
 
 // ===========================================================================
@@ -519,7 +530,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.7.1"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.7.2"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -721,13 +732,33 @@ QWidget* MainWindow::buildHeaderTable()
     return w;
 }
 
+void MainWindow::syncBottomBarHeights()
+{
+    if (!m_saveFooter || !m_filmstrip)
+        return;
+    if (QLayout* fl = m_saveFooter->layout())
+        fl->activate();
+    const int footerNatural = m_saveFooter->sizeHint().height();
+    const int stripHeight = m_filmstrip->preferredHeight();
+    const int target = std::max(footerNatural, stripHeight);
+    if (auto* ft = qobject_cast<QVBoxLayout*>(m_saveFooter->layout())) {
+        const int extra = std::max(0, target - footerNatural);
+        ft->setContentsMargins(0, 7 + extra / 2, 0, 6 + (extra - extra / 2));
+    }
+    m_saveFooter->setFixedHeight(target);
+    m_filmstrip->setFixedHeight(target);
+}
+
 QWidget* MainWindow::buildRightPanel()
 {
     auto* right = new QWidget;
     right->setObjectName(QStringLiteral("rightPanel"));
     right->setMinimumWidth(480);
     auto* l = new QVBoxLayout(right);
-    l->setContentsMargins(0, 0, 0, 0);
+    // Match the 10 px bottom margin of the left panel root so the save
+    // footer and filmstrip form one aligned strip instead of the filmstrip
+    // touching the window edge.
+    l->setContentsMargins(0, 0, 0, 10);
     l->setSpacing(0);
     m_canvas = new ImageCanvas(right);
     m_canvas->setToolTip(QStringLiteral("Wheel: zoom to cursor · Drag: pan · Double-click: Fit / 100%\nHold Space or press \\: before / after\nG / Esc: contact sheet · P: pick"));
@@ -855,6 +886,7 @@ void MainWindow::ensureDevelopPage()
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
     dl->addWidget(m_mainSplitter, 1);
+    syncBottomBarHeights();
 
     connectDevelopSignals();
     if (m_qualitySpin) {
@@ -1004,7 +1036,7 @@ QWidget* MainWindow::buildLeftPanel()
     root->addWidget(histBlock, 0);
 
     // ---- scrollable accordion (all 7 groups) ----
-    m_controlsScroll = new QScrollArea(panel);
+    m_controlsScroll = new CompactScrollArea(panel);
     m_controlsScroll->setObjectName(QStringLiteral("controlsScroll"));
     m_controlsScroll->setWidgetResizable(true);
     m_controlsScroll->setFrameShape(QFrame::NoFrame);
@@ -1296,8 +1328,9 @@ QWidget* MainWindow::buildLeftPanel()
     // ---- pinned save footer (never collapses) ----
     auto* footer = new QWidget(panel);
     footer->setObjectName(QStringLiteral("saveFooter"));
+    m_saveFooter = footer;
     auto* ft = new QVBoxLayout(footer);
-    ft->setContentsMargins(0, 7, 0, 0);
+    ft->setContentsMargins(0, 7, 0, 6);
     ft->setSpacing(5);
 
     auto* qualityRow = new QHBoxLayout;

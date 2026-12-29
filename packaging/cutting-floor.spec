@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.7.1
+Version:        1.7.2
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, collapsible sections and a DAIDO preset
 
@@ -83,6 +83,15 @@ threshold so returning to Fit/another frame/TABLE frees RSS immediately.
 Proxy JPEG decoding now chooses a DCT source >= 1.5x target (>= 2048 px for
 image proxies) before smooth downsampling; non-JPEG proxies decode full then
 smooth-scale. Hold-Space Quick Look is verified at 1920 px DCT + smooth.
+Cutting Floor 1.7.2 fixes the DEVELOP bottom strip layout: the filmstrip
+height is derived dynamically from label font metrics, thumbnail frame, a
+5 px horizontal QScrollBar (ScrollBarAsNeeded, dark track/handle) and 6 px
+bottom padding; the pinned QUICK SAVE footer is matched to the exact same
+height and the right panel reserves the same 10 px bottom margin, so both
+halves align and the active frame/labels/scrollbar/buttons never touch the
+window edge. The DEVELOP controls scroll area now reports a compact
+minimumSizeHint so expanding all sections cannot inflate the window beyond
+1080p, and frameless maximize was verified against a left+bottom panel strut.
 
 %prep
 %autosetup
@@ -108,6 +117,20 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.2-1
+- Fix clipped DEVELOP bottom panel: compute Filmstrip height dynamically from
+  thumbnail+label metrics (95 px item), 5 px horizontal scrollbar and 6 px
+  bottom padding; sync QUICK SAVE footer to the exact same 107 px height and
+  align both at y=window-10 on 1080p (no flush-to-edge strip)
+- Replace the separate quick QSlider with the real QListView horizontal
+  scrollbar (Qt::ScrollBarAsNeeded, 5 px, track #0A0A0A, handle #484848,
+  hover #6A6A6A); labels, white active frame and scrollbar stay fully visible
+- Keep MainWindow scaled by giving the left controls QScrollArea a compact
+  minimumSizeHint (all 7 sections expanded: window minimumSizeHint 1251x403,
+  never >1080); verify maximize uses availableGeometry with left/bottom struts
+- Preserve 1.7.1 honest zoom/full-res ROI, IFUNC clones, idle 0% CPU and
+  malloc_trim; bump version to 1.7.2
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.1-1
 - Honest DEVELOP zoom: percentages and 1:1 are relative to real oriented,
   cropped/rotated original dimensions (physical screen pixels via

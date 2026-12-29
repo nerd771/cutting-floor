@@ -17,11 +17,12 @@ class FilmstripDelegate;
 class ThumbTask;
 class QImage;
 class QListView;
-class QSlider;
 class QThreadPool;
 class QWidget;
 
-// Thin horizontal filmstrip (96px) for the bottom of the main window.
+// Thin horizontal filmstrip for the bottom of the main window. Its height is
+// derived from thumbnail + label font metrics, the horizontal scrollbar and
+// symmetric bottom breathing room; MainWindow matches the save footer to it.
 //
 //  * QListView + FilmstripModel + custom-painted FilmstripDelegate.
 //  * Own QThreadPool (max 3 threads) decodes thumbnails through
@@ -68,6 +69,10 @@ public:
     // Global top-centre point of a thumbnail (for anchoring menus).
     QPoint thumbnailTopCenterGlobal(int row) const;
 
+    // Height needed by the strip (hairline + item + scrollbar + bottom margin).
+    int preferredHeight() const { return m_preferredHeight; }
+    QSize sizeHint() const override;
+
 signals:
     void rowActivated(int row);
     void contextMenuRequested(int row, const QPoint& globalPos);
@@ -85,7 +90,6 @@ private:
     void pumpThumbnails();
     void centerOnRow(int row);
     void scheduleCenter();
-    void syncScrollSlider();
     void setHoverRow(int row);
     int visiblePageStep() const;
 
@@ -100,7 +104,6 @@ private:
     FilmstripModel* m_model = nullptr;
     FilmstripDelegate* m_delegate = nullptr;
     QListView* m_view = nullptr;
-    QSlider* m_scrollSlider = nullptr;
     QThreadPool* m_pool = nullptr;
     QPointer<QWidget> m_watchedWindow;
     int m_cacheLimitKb = 64 * 1024;
@@ -115,5 +118,7 @@ private:
     quint64 m_generation = 0;
     int m_inFlight = 0;
     int m_wheelRemainder = 0;
+    int m_itemHeight = 96;
+    int m_preferredHeight = 108;
     bool m_centerOnResize = false;
 };
