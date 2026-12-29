@@ -113,24 +113,6 @@ QPushButton#tabButton:checked:pressed {
     font-weight: bold;
 }
 
-QPushButton#folderChip {
-    background-color: #262626;
-    border: 1px solid #424242;
-    border-radius: 11px;
-    color: #D8D8D8;
-    font-size: 8.4pt;
-    font-weight: normal;
-    letter-spacing: 0px;
-    padding: 2px 10px 2px 8px;
-    text-align: left;
-}
-
-QPushButton#folderChip:hover {
-    background-color: #303030;
-    border-color: #6A6A6A;
-    color: #FFFFFF;
-}
-
 QLabel#pickBadge {
     background-color: #C92820;
     color: #FFFFFF;

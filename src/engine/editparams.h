@@ -29,6 +29,7 @@ struct EditParams {
 
     int defringe = 0;      // 0..100 local purple/green edge fringe suppression
     int chromaDenoise = 0; // 0..100 soft Cb/Cr blur in YCbCr, luma untouched
+    int sharpness = 0;     // 0..100 luminance unsharp mask (0 = off)
 
     int quarterTurns = 0;     // 0..3, clockwise, applied to EXIF-oriented base
     double straighten = 0.0;  // -45..45 degrees, positive = clockwise
@@ -49,7 +50,7 @@ struct EditParams {
             && temp == o.temp && tint == o.tint
             && saturation == o.saturation && vibrance == o.vibrance
             && colorCyan == o.colorCyan && colorGreen == o.colorGreen && colorRed == o.colorRed
-            && defringe == o.defringe && chromaDenoise == o.chromaDenoise
+            && defringe == o.defringe && chromaDenoise == o.chromaDenoise && sharpness == o.sharpness
             && quarterTurns == o.quarterTurns
             && qFuzzyCompare(straighten + 1.0, o.straighten + 1.0)
             && qFuzzyCompare(crop.x() + 1.0, o.crop.x() + 1.0)

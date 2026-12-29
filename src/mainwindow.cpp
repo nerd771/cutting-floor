@@ -530,7 +530,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.7.2"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.7.3"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -594,17 +594,6 @@ QWidget* MainWindow::buildHeaderDev()
     auto* l = new QHBoxLayout(w);
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(8);
-
-    m_devFolderBtn = new QPushButton(w);
-    m_devFolderBtn->setObjectName(QStringLiteral("folderChip"));
-    m_devFolderBtn->setIcon(QIcon(QStringLiteral(":/icons/folder.svg")));
-    m_devFolderBtn->setIconSize(QSize(13, 13));
-    m_devFolderBtn->setFixedHeight(26);
-    m_devFolderBtn->setMaximumWidth(180);
-    m_devFolderBtn->setCursor(Qt::PointingHandCursor);
-    m_devFolderBtn->setToolTip(QStringLiteral("Open TABLE for the current folder"));
-    l->addWidget(m_devFolderBtn, 0);
-    connect(m_devFolderBtn, &QPushButton::clicked, this, [this]() { setMode(AppMode::Table); });
 
     auto* title = new ElidedLabel(Qt::ElideRight, w);
     title->setObjectName(QStringLiteral("infoTitle"));
@@ -1249,8 +1238,13 @@ QWidget* MainWindow::buildLeftPanel()
     m_chromaDenoise->setFixedHeight(kRow);
     m_chromaDenoise->setToolTip(QStringLiteral("Soften colour noise in Cb/Cr only (YCbCr) — keeps luma sharp and luminance grain alive"));
     lensLay->addWidget(m_chromaDenoise);
+    m_sharpness = new ParamSlider(QStringLiteral("Sharpness"), 0, 100, 0, lensParent);
+    m_sharpness->setFixedHeight(kRow);
+    m_sharpness->setToolTip(QStringLiteral("Luminance unsharp mask: crispens edges, text and fine detail without colour fringing (0 = off)"));
+    lensLay->addWidget(m_sharpness);
     bindSlider(m_defringe, [](cf::EditParams& p, int v) { p.defringe = v; }, false, fmtPlain);
     bindSlider(m_chromaDenoise, [](cf::EditParams& p, int v) { p.chromaDenoise = v; }, false, fmtPlain);
+    bindSlider(m_sharpness, [](cf::EditParams& p, int v) { p.sharpness = v; }, false, fmtPlain);
 
     // 7. PRESETS — collapsed by default; extensible container of preset cards.
     // Currently holds one compact collapsible card: DAIDO (formerly the
@@ -1549,6 +1543,7 @@ void MainWindow::resetSection(CollapsibleSection* section)
     } else if (section == m_lensSection) {
         next.defringe = def.defringe;
         next.chromaDenoise = def.chromaDenoise;
+        next.sharpness = def.sharpness;
     } else if (section == m_presetsSection) {
         next.bw = def.bw;
         next.bwFilter = def.bwFilter;
@@ -1616,7 +1611,8 @@ void MainWindow::updateSectionIndicators()
                             || std::abs(m_params.straighten - def.straighten) > 1e-9
                             || !cropIsFull(m_params.crop));
     m_lensSection->setDirty(m_params.defringe != def.defringe
-                            || m_params.chromaDenoise != def.chromaDenoise);
+                            || m_params.chromaDenoise != def.chromaDenoise
+                            || m_params.sharpness != def.sharpness);
     const bool presetDirty = m_params.bw != def.bw || m_params.bwFilter != def.bwFilter
                              || m_params.bwPunch != def.bwPunch || m_params.bwCrush != def.bwCrush
                              || m_params.bwGrain != def.bwGrain || m_params.bwGrainSize != def.bwGrainSize;
@@ -2157,7 +2153,7 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe and denoise — keep each photo's own crop and rotation"));
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -2441,10 +2437,6 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     const QString folderName = QFileInfo(absFolder).fileName().isEmpty() ? absFolder : QFileInfo(absFolder).fileName();
     m_infoTitle->setText(folderName);
     m_infoDetails->setText(QStringLiteral("Reading folder…"));
-    if (m_devFolderBtn) {
-        m_devFolderBtn->setText(fontMetrics().elidedText(folderName, Qt::ElideMiddle, 128));
-        m_devFolderBtn->setToolTip(QStringLiteral("Open TABLE — folder: %1").arg(absFolder));
-    }
     if (m_tablePathLabel) {
         m_tablePathLabel->setText(prettyPath(absFolder));
         m_tablePathLabel->setToolTip(absFolder);
@@ -2646,12 +2638,6 @@ void MainWindow::clearFrame(const QString& placeholder)
     updateClipLabel(cf::HistogramData{});
     m_infoTitle->setText(m_currentFolder.isEmpty() ? QStringLiteral("Cutting Floor") : QFileInfo(m_currentFolder).fileName());
     m_infoDetails->setText(QStringLiteral("No photo"));
-    if (m_devFolderBtn) {
-        const QString folderName = m_currentFolder.isEmpty() ? QStringLiteral("TABLE") : QFileInfo(m_currentFolder).fileName();
-        m_devFolderBtn->setText(fontMetrics().elidedText(folderName, Qt::ElideMiddle, 128));
-        m_devFolderBtn->setToolTip(m_currentFolder.isEmpty() ? QStringLiteral("Open the TABLE contact sheet")
-                                                            : QStringLiteral("Open TABLE — folder: %1").arg(m_currentFolder));
-    }
     setWindowTitle(QStringLiteral("Cutting Floor"));
     updateActionStates();
 }
@@ -3277,7 +3263,7 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (No Crop)"));
     copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
-    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe and denoise — keep each photo's own crop and rotation"));
+    copyNoCropAct->setToolTip(QStringLiteral("Copy tone, colour, BW, defringe, denoise and sharpness — keep each photo's own crop and rotation"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setEnabled(m_hasClipboard);
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -4016,13 +4002,6 @@ void MainWindow::updateClipLabel(const cf::HistogramData& data)
 
 void MainWindow::updateInfoBar()
 {
-    if (m_devFolderBtn) {
-        const QString folderName = m_currentFolder.isEmpty() ? QStringLiteral("TABLE") : QFileInfo(m_currentFolder).fileName();
-        m_devFolderBtn->setText(fontMetrics().elidedText(folderName.isEmpty() ? m_currentFolder : folderName, Qt::ElideMiddle, 128));
-        m_devFolderBtn->setToolTip(m_currentFolder.isEmpty()
-                                       ? QStringLiteral("Open the TABLE contact sheet")
-                                       : QStringLiteral("Open TABLE — folder: %1").arg(m_currentFolder));
-    }
     if (!m_frame.ok) {
         m_infoDetails->setText(QStringLiteral("No photo"));
         return;
@@ -4088,7 +4067,7 @@ void MainWindow::updateActionStates()
     const bool editable = loaded && !m_cropMode;
     for (ParamSlider* s : {m_brightness, m_contrast, m_highlights, m_shadows, m_blackPoint, m_whitePoint,
                            m_temp, m_tint, m_saturation, m_vibrance, m_colorCyan, m_colorGreen, m_colorRed,
-                           m_defringe, m_chromaDenoise}) {
+                           m_defringe, m_chromaDenoise, m_sharpness}) {
         if (s)
             s->setEnabled(loaded);
     }
@@ -4310,6 +4289,7 @@ void MainWindow::syncControlsFromParams()
     setSlider(m_colorRed, m_params.colorRed);
     setSlider(m_defringe, m_params.defringe);
     setSlider(m_chromaDenoise, m_params.chromaDenoise);
+    setSlider(m_sharpness, m_params.sharpness);
     setSlider(m_bwPunch, m_params.bwPunch);
     setSlider(m_bwCrush, m_params.bwCrush);
     setSlider(m_bwGrain, m_params.bwGrain);

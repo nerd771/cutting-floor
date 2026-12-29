@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.7.2
+Version:        1.7.3
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, collapsible sections and a DAIDO preset
 
@@ -92,6 +92,12 @@ halves align and the active frame/labels/scrollbar/buttons never touch the
 window edge. The DEVELOP controls scroll area now reports a compact
 minimumSizeHint so expanding all sections cannot inflate the window beyond
 1080p, and frameless maximize was verified against a left+bottom panel strut.
+Cutting Floor 1.7.3 adds a Sharpness slider (0..100) to LENS / SENSOR: a
+luminance unsharp mask (3x3 Gaussian luma high-pass, equal RGB delta, no
+colour fringe) applied after the colour or DAIDO pipeline and exported/ROI
+rendered identically. Removes the redundant folder-name chip right of the
+DEVELOP tab (TABLE tab already opens the contact sheet) and ensures the
+section label reads LENS / SENSOR.
 
 %prep
 %autosetup
@@ -117,6 +123,17 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.3-1
+- Add Sharpness (0..100) slider in DEVELOP -> LENS / SENSOR with luminance
+  unsharp mask (3x3 Gaussian luma blur, equal RGB delta preserves hue,
+  strength 0..1.75) as CF_HOT_SIMD row kernel; works in colour and DAIDO,
+  export, live previews, copy/paste and ROI path with exact halo parity
+- Remove redundant folder-name chip right of the DEVELOP tab (TABLE tab
+  already provides folder navigation); keep filename/EXIF/zoom in header
+- Ensure section title reads LENS / SENSOR (single word SENSOR)
+- Tests: 1902 engine checks (+29: sharpness edge/flat/color/monochrome/ROI
+  parity/perf); preserve 1.7.2 layout and 1.7.1 full-res zoom; bump 1.7.3
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.2-1
 - Fix clipped DEVELOP bottom panel: compute Filmstrip height dynamically from
   thumbnail+label metrics (95 px item), 5 px horizontal scrollbar and 6 px

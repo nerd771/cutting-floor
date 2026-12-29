@@ -795,6 +795,90 @@ void applyToneLutRows(const uchar* __restrict src, uchar* __restrict dst,
     }
 }
 
+// Luminance unsharp mask: a 3x3 Gaussian blur of luma is subtracted from the
+// original luma and the resulting signed detail is added equally to R/G/B.
+// That sharpens edges/letters without colour fringing and works identically
+// for colour and DAIDO monochrome output. Amount is 0..1.75 at 0..100.
+CF_HOT_SIMD
+void renderSharpnessRow(const uchar* __restrict src, uchar* __restrict dst, int w,
+                        const uchar* __restrict midLuma,
+                        const quint16* __restrict hTop, const quint16* __restrict hMid,
+                        const quint16* __restrict hBot, int amountQ8)
+{
+    if (w <= 0)
+        return;
+    auto one = [&](int x) {
+        const int blur = (int(hTop[x]) + 2 * int(hMid[x]) + int(hBot[x]) + 8) >> 4;
+        const int detail = int(midLuma[x]) - blur;
+        const int delta = (detail * amountQ8 + (detail >= 0 ? 128 : -128)) >> 8;
+        const uchar* s = src + x * 3;
+        uchar* d = dst + x * 3;
+        d[0] = clampByte(int(s[0]) + delta);
+        d[1] = clampByte(int(s[1]) + delta);
+        d[2] = clampByte(int(s[2]) + delta);
+    };
+    if (w == 1) {
+        one(0);
+        return;
+    }
+    one(0);
+    for (int x = 1; x < w - 1; ++x) {
+        const int blur = (int(hTop[x]) + 2 * int(hMid[x]) + int(hBot[x]) + 8) >> 4;
+        const int detail = int(midLuma[x]) - blur;
+        const int delta = (detail * amountQ8 + (detail >= 0 ? 128 : -128)) >> 8;
+        const uchar* s = src + x * 3;
+        uchar* d = dst + x * 3;
+        d[0] = clampByte(int(s[0]) + delta);
+        d[1] = clampByte(int(s[1]) + delta);
+        d[2] = clampByte(int(s[2]) + delta);
+    }
+    one(w - 1);
+}
+
+QImage applySharpness(const QImage& src, int strength)
+{
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0 || strength <= 0)
+        return src;
+    const int amountQ8 = (std::clamp(strength, 1, 100) * 448 + 50) / 100;
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    const size_t stride = static_cast<size_t>(w);
+    std::vector<uchar> lumaBuf(stride * 3);
+    std::vector<quint16> hBuf(stride * 3);
+    uchar* lumaRows[3] = {lumaBuf.data(), lumaBuf.data() + stride, lumaBuf.data() + 2 * stride};
+    quint16* hRows[3] = {hBuf.data(), hBuf.data() + stride, hBuf.data() + 2 * stride};
+    auto loadRow = [w, &src](int y, uchar* lumaRow, quint16* hRow) {
+        const uchar* s = src.constScanLine(y);
+        for (int x = 0; x < w; ++x, s += 3)
+            lumaRow[x] = static_cast<uchar>((54u * s[0] + 183u * s[1] + 19u * s[2]) >> 8);
+        if (w == 1) {
+            hRow[0] = static_cast<quint16>(4 * int(lumaRow[0]));
+            return;
+        }
+        hRow[0] = static_cast<quint16>(3 * int(lumaRow[0]) + int(lumaRow[1]));
+        for (int x = 1; x < w - 1; ++x)
+            hRow[x] = static_cast<quint16>(int(lumaRow[x - 1]) + 2 * int(lumaRow[x]) + int(lumaRow[x + 1]));
+        hRow[w - 1] = static_cast<quint16>(int(lumaRow[w - 2]) + 3 * int(lumaRow[w - 1]));
+    };
+    int top = 0, midSlot = 1, bot = 2;
+    loadRow(0, lumaRows[top], hRows[top]);
+    loadRow(0, lumaRows[midSlot], hRows[midSlot]);
+    loadRow(h > 1 ? 1 : 0, lumaRows[bot], hRows[bot]);
+    for (int y = 0; y < h; ++y) {
+        renderSharpnessRow(src.constScanLine(y), out.scanLine(y), w,
+                           lumaRows[midSlot], hRows[top], hRows[midSlot], hRows[bot], amountQ8);
+        const int oldTop = top;
+        top = midSlot;
+        midSlot = bot;
+        bot = oldTop;
+        loadRow(std::min(y + 2, h - 1), lumaRows[bot], hRows[bot]);
+    }
+    return out;
+}
+
 QImage applyColorPath(const QImage& src, const EditParams& p)
 {
     const int w = src.width();
@@ -1201,16 +1285,22 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
     if (src.isNull())
         return QImage();
 
+    QImage rendered;
     if (!p.bw) {
         if (p.brightness == 0 && p.contrast == 0 && p.highlights == 0 && p.shadows == 0
             && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0
             && p.saturation == 0 && p.vibrance == 0 && p.colorCyan == 0 && p.colorGreen == 0
-            && p.colorRed == 0 && p.defringe == 0 && p.chromaDenoise == 0) {
+            && p.colorRed == 0 && p.defringe == 0 && p.chromaDenoise == 0
+            && p.sharpness == 0) {
             return src; // shallow copy, already RGB888
         }
-        return applyColorPath(src, p);
+        rendered = applyColorPath(src, p);
+    } else {
+        rendered = applyMoriyamaPath(src, p, grainScale);
     }
-    return applyMoriyamaPath(src, p, grainScale);
+    if (!rendered.isNull() && p.sharpness > 0)
+        rendered = applySharpness(rendered, p.sharpness);
+    return rendered;
 }
 
 QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
@@ -1227,10 +1317,11 @@ QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
     if (target == bounds)
         return applyColor(geometryImage, p, grainScale);
 
-    // Spatial passes need a halo: chroma NR radius 3 (7-tap box) and defringe
-    // radius 1 (3x3 luminance range). The halo is cropped away afterwards.
-    const int margin = p.bw ? 0
-                            : ((p.chromaDenoise > 0 ? 3 : 0) + (p.defringe > 0 ? 1 : 0));
+    // Spatial passes need a halo: chroma NR radius 3 (7-tap box), defringe
+    // radius 1 (3x3 luminance range) and sharpness radius 1 (3x3 blur).
+    const int pathMargin = p.bw ? 0
+        : ((p.chromaDenoise > 0 ? 3 : 0) + (p.defringe > 0 ? 1 : 0));
+    const int margin = pathMargin + (p.sharpness > 0 ? 1 : 0);
     const QRect srcRect = target.adjusted(-margin, -margin, margin, margin).intersected(bounds);
     const QImage patch = (srcRect == bounds) ? geometryImage : geometryImage.copy(srcRect);
     QImage rendered;
@@ -1238,6 +1329,8 @@ QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
         rendered = applyColorPath(patch, p);
     else
         rendered = applyMoriyamaPath(patch, p, grainScale, srcRect.x(), srcRect.y());
+    if (!rendered.isNull() && p.sharpness > 0)
+        rendered = applySharpness(rendered, p.sharpness);
     if (rendered.isNull())
         return QImage();
     if (srcRect == target)

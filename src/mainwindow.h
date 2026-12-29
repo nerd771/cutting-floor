@@ -292,7 +292,6 @@ private:
     QWidget* m_headerTable = nullptr;
     QPushButton* m_tableTabBtn = nullptr;
     QPushButton* m_developTabBtn = nullptr;
-    QPushButton* m_devFolderBtn = nullptr;
     QLabel* m_pickBadge = nullptr;
     QLabel* m_tablePathLabel = nullptr;
     QLabel* m_tableCountsLabel = nullptr;
@@ -365,6 +364,7 @@ private:
     ParamSlider* m_colorRed = nullptr;
     ParamSlider* m_defringe = nullptr;
     ParamSlider* m_chromaDenoise = nullptr;
+    ParamSlider* m_sharpness = nullptr;
     ParamSlider* m_straighten = nullptr;
     ParamSlider* m_bwPunch = nullptr;
     ParamSlider* m_bwCrush = nullptr;

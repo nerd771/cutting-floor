@@ -450,6 +450,7 @@ static void testNeutralAndIdentity()
         p = def; p.colorRed = 1; CHECK(!IP::isNeutral(p));
         p = def; p.defringe = 1; CHECK(!IP::isNeutral(p));
         p = def; p.chromaDenoise = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.sharpness = 1; CHECK(!IP::isNeutral(p));
         p = def; p.quarterTurns = 1; CHECK(!IP::isNeutral(p));
         p = def; p.straighten = 0.5; CHECK(!IP::isNeutral(p));
         p = def; p.crop = QRectF(0.1, 0.1, 0.8, 0.8); CHECK(!IP::isNeutral(p));
@@ -3228,6 +3229,68 @@ static void testColorControls()
     }
     CHECK(spreadHalf < cbSpreadBefore);
     CHECK(spreadHalf > cbSpreadAfter);
+
+    // Sharpness: luminance unsharp mask sharpens a dark/bright step without
+    // touching flat areas or introducing a colour cast.
+    QImage step(64, 16, QImage::Format_RGB888);
+    for (int y = 0; y < 16; ++y) {
+        uchar* row = step.scanLine(y);
+        for (int x = 0; x < 64; ++x) {
+            uchar* px = row + x * 3;
+            if (x < 32) {
+                px[0] = 70; px[1] = 92; px[2] = 120;
+            } else {
+                px[0] = 188; px[1] = 165; px[2] = 135;
+            }
+        }
+    }
+    EditParams neutralSharp;
+    CHECK(sameRgbBytes(IP::applyColor(step, neutralSharp), step));
+    EditParams sharpHi;
+    sharpHi.sharpness = 100;
+    const QImage stepSharp = IP::applyColor(step, sharpHi);
+    CHECK(stepSharp.format() == QImage::Format_RGB888);
+    CHECK(stepSharp.size() == step.size());
+    CHECK(at(stepSharp, 4, 8) == at(step, 4, 8));   // flat dark side untouched
+    CHECK(at(stepSharp, 58, 8) == at(step, 58, 8)); // flat bright side untouched
+    auto lumaInt = [](const QImage& img, int x, int y) {
+        const uchar* p = img.constScanLine(y) + x * 3;
+        return int(p[0]) + int(p[1]) + int(p[2]);
+    };
+    CHECK(lumaInt(stepSharp, 31, 8) < lumaInt(step, 31, 8)); // dark side darkens
+    CHECK(lumaInt(stepSharp, 32, 8) > lumaInt(step, 32, 8)); // bright side brightens
+    const auto shiftedDark = at(stepSharp, 31, 8);
+    const auto origDark = at(step, 31, 8);
+    CHECK(shiftedDark[0] - origDark[0] == shiftedDark[1] - origDark[1]);
+    CHECK(shiftedDark[1] - origDark[1] == shiftedDark[2] - origDark[2]);
+    EditParams sharpMid;
+    sharpMid.sharpness = 50;
+    const QImage stepSharpMid = IP::applyColor(step, sharpMid);
+    const int edgeHi = lumaInt(step, 31, 8) - lumaInt(stepSharp, 31, 8);
+    const int edgeMid = lumaInt(step, 31, 8) - lumaInt(stepSharpMid, 31, 8);
+    CHECK(edgeMid > 0);
+    CHECK(edgeHi > edgeMid);
+
+    // Sharpness also works after the DAIDO monochrome path and stays grayscale.
+    QImage stepGray = step.convertToFormat(QImage::Format_RGB888);
+    for (int y = 0; y < stepGray.height(); ++y) {
+        uchar* row = stepGray.scanLine(y);
+        for (int x = 0; x < stepGray.width(); ++x) {
+            const uchar v = x < 32 ? 70 : 188;
+            row[3 * x] = row[3 * x + 1] = row[3 * x + 2] = v;
+        }
+    }
+    EditParams bwSharp;
+    bwSharp.bw = true;
+    bwSharp.bwGrain = 0;
+    bwSharp.sharpness = 70;
+    const QImage bwSharpOut = IP::applyColor(stepGray, bwSharp);
+    CHECK(bwSharpOut.format() == QImage::Format_RGB888);
+    CHECK(isGrayscaleImage(bwSharpOut, 0));
+    // Flat 1x1 images are unchanged by sharpness.
+    const QImage one = makeFlat(1, 1, 120, 140, 160);
+    sharpHi.sharpness = 100;
+    CHECK(sameRgbBytes(IP::applyColor(one, sharpHi), one));
 }
 
 // ---------------------------------------------------------------------------
@@ -3256,6 +3319,7 @@ static void testOptimizedEdges()
     full.colorRed = 18;
     full.defringe = 40;
     full.chromaDenoise = 35;
+    full.sharpness = 35;
 
     EditParams bw;
     bw.bw = true;
@@ -3485,6 +3549,17 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(fringeMs < 250.0);
 
+    EditParams sharp;
+    sharp.sharpness = 60;
+    warm = IP::applyColor(perf, sharp, 1.0);
+    timer.restart();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, sharp, 1.0);
+    const double sharpMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor sharpness 60 1920x1280: %.2f ms/frame\n", sharpMs);
+    CHECK(last.size() == perf.size());
+    CHECK(sharpMs < 250.0);
+
     // Full new colour chain: grade + defringe 25 + chroma NR 25.
     EditParams fullNew = grade;
     fullNew.defringe = 25;
@@ -3555,6 +3630,7 @@ static void testColorRegion()
     color.colorRed = -9;
     color.chromaDenoise = 45;
     color.defringe = 35;
+    color.sharpness = 55;
     const QImage fullColor = IP::applyColor(geom, color, 1.0);
 
     const QRect colorRois[] = {
@@ -3589,6 +3665,21 @@ static void testColorRegion()
     const QImage defringeRoi = IP::applyColorRegion(geom, onlyDefringe, QRect(37, 29, 53, 41), 1.0);
     CHECK(sameRgbBytes(defringeRoi, fullDefringe.copy(QRect(37, 29, 53, 41))));
 
+    EditParams onlySharp;
+    onlySharp.sharpness = 70;
+    const QImage fullSharp = IP::applyColor(geom, onlySharp, 1.0);
+    const QRect sharpRois[] = {
+        QRect(0, 0, 167, 113), QRect(37, 29, 53, 41), QRect(0, 0, 41, 29),
+        QRect(126, 84, 41, 29), QRect(160, 107, 30, 20), QRect(-20, -15, 40, 35),
+    };
+    for (const QRect& r : sharpRois) {
+        const QRect clamped = r.intersected(geom.rect());
+        const QImage roi = IP::applyColorRegion(geom, onlySharp, r, 1.0);
+        CHECK(roi.size() == clamped.size());
+        if (!roi.isNull() && !clamped.isEmpty())
+            CHECK(sameRgbBytes(roi, fullSharp.copy(clamped)));
+    }
+
     // Moriyama/DAIDO grain lattice must stay anchored at the full image
     // origin, otherwise panning the ROI visibly shifts the film grain.
     EditParams bw;
@@ -3601,6 +3692,7 @@ static void testColorRegion()
     bw.bwGrain = 42;
     bw.bwGrainSize = 55;
     bw.bwFilter = 1;
+    bw.sharpness = 40;
     for (double grainScale : {1.0, 1.9, 3.0}) {
         const QImage fullBw = IP::applyColor(geom, bw, grainScale);
         const QRect bwRois[] = {
