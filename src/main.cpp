@@ -28,7 +28,7 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.6.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.7.0"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
 
     // Bound global decode/pixmap caches to keep memory predictable on 16 GB

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.6.0 LANGUAGES CXX)
+project(cutting-floor VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,8 @@ qt_add_executable(cutting-floor
     src/engine/imagepipeline.h
     src/engine/framecache.h
     src/engine/picksstore.h
+    src/ui/collapsiblesection.cpp
+    src/ui/collapsiblesection.h
     src/ui/contactsheetwidget.cpp
     src/ui/contactsheetwidget.h
     src/ui/imagecanvas.cpp

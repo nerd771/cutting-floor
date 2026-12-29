@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.6.0
+Version:        1.7.0
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor with a Daido Moriyama black-and-white look
+Summary:        Fast frameless darkroom photo editor with collapsible sections and a DAIDO preset
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -31,9 +31,9 @@ Cutting Floor is a fast, minimalist darkroom for JPEG photos from old digital
 cameras. Everything lives in one frameless graphite-dark window with custom
 window controls: a live RGB and luma histogram with clipping readouts,
 brightness, contrast, highlights, shadows, levels with Pick Black / Pick White
-eyedroppers, white balance, interactive crop and straighten, a Level horizon
-tool, and a Daido Moriyama-inspired black-and-white mode with hard contrast
-and deterministic film grain.
+eyedroppers, white balance, interactive crop and rotate controls with a Level
+horizon tool, colour tools and a DAIDO preset with hard contrast and
+deterministic film grain.
 
 Proxies are decoded at DCT scale with libjpeg-turbo and kept in an LRU cache,
 while full-resolution export runs on a background thread. Save Copy produces a
@@ -63,6 +63,15 @@ with RAM-adaptive budgets, lazy TABLE/DEVELOP construction, deferred folder
 tree scan, single-open DCT JPEG decode with embedded EXIF orientation parse,
 bounded active+neighbours proxy cache, automatic memory trimming after idle/
 mode/folder/export, and 16 ms coalesced slider rendering.
+Cutting Floor 1.7 lightens the DEVELOP left panel with seven collapsible
+sections (LIGHT, LEVELS, WHITE BALANCE, COLOR, CROP & ROTATE, LENS / SENSOR,
+PRESETS) with instant show/hide, per-section dirty dots and reset, header
+quick actions, QSettings layout persistence and a right-click Solo Mode /
+Expand All / Collapse All / Reset Layout menu. The former BW block now lives
+inside PRESETS as the compact DAIDO card with its own toggle and parameters.
+Preset activation, section resets, per-section dirty indicators and C/B
+hotkey auto-expansion/scroll are all event-driven with no timers, keeping
+the idle profile at zero periodic wakeups.
 
 %prep
 %autosetup
@@ -88,6 +97,31 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.0-1
+- Add lightweight event-driven CollapsibleSection widget (no animations, no
+  timers): 29 px header, ▾/▸ indicator, #1C1C1C divider, right-side quick
+  actions, dirty dot, subtle per-section reset, opaque pure-black painting
+- Reorganise DEVELOP left panel into seven sections: LIGHT, LEVELS (Auto in
+  header; Pick Black/Pick White inside), WHITE BALANCE (Auto WB; Pick Gray),
+  COLOR, CROP & ROTATE (header -90°/+90°, ratio/Crop/Level/Angle, contextual
+  Apply/Cancel/Reset row), LENS / SENSOR and PRESETS; HISTOGRAM and QUICK
+  SAVE remain pinned; fixed 356 px panel width prevents canvas jumps
+- Add PRESETS container with DAIDO card: collapsible header with separate
+  pill toggle, automatic expand/collapse on enable/disable, active DAIDO
+  badge + dot on collapsed PRESETS, preset-level reset, editable parameters
+  for pre-tuning, existing EditParams keys kept compatible
+- Persist section expansion and Solo Mode in QSettings; add header context
+  menu with Solo Mode, Expand All, Collapse All and Reset Layout
+- Hotkeys: C expands CROP & ROTATE and scrolls to it; B expands PRESETS,
+  DAIDO controls and scrolls them fully into view; frame switches preserve
+  section state. Section headers/buttons/toggle use Qt::NoFocus so Space
+  (before/after) always keeps working after clicking the accordion
+- Fix Pick Gray label/case, add 10 px pure-black Fit padding on the canvas,
+  rename TABLE ROWS to COLS, update README/screenshots
+- Preserve 1.6 optimisations: LTO, IFUNC default+x86-64-v3 clones, adaptive
+  caches, lazy pages, malloc_trim and zero periodic idle timers; bump version
+  to 1.7.0
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.6.0-1
 - Compiler/runtime: Release LTO, -fno-semantic-interposition, function/data
   sections + gc-sections, --as-needed, -O3; portable IFUNC target_clones

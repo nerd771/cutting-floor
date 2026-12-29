@@ -15,6 +15,7 @@
 #include <QMainWindow>
 #include <QHash>
 #include <QMutex>
+#include <QPoint>
 #include <QPointF>
 #include <QSet>
 #include <QStringList>
@@ -22,6 +23,7 @@
 #include <atomic>
 #include <functional>
 
+class QAbstractButton;
 class QButtonGroup;
 class QComboBox;
 class QFileSystemModel;
@@ -38,6 +40,7 @@ class QTimer;
 class QTreeView;
 class QWidget;
 
+class CollapsibleSection;
 class HistogramWidget;
 class ParamSlider;
 class FilmstripWidget;
@@ -110,6 +113,16 @@ private:
     void bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
                     bool geometry, const std::function<QString(int)>& formatter = {},
                     bool isStraighten = false);
+
+    // --- DEVELOP accordion sections / presets ---
+    void wireTopLevelSection(CollapsibleSection* section);
+    void resetSection(CollapsibleSection* section);
+    void updateSectionIndicators();
+    void handleSectionExpanded(CollapsibleSection* section, bool expanded);
+    void ensureSectionVisible(CollapsibleSection* section);
+    void showSectionContextMenu(const QPoint& globalPos);
+    void setSoloMode(bool enabled);
+    void resetSectionLayout();
 
     // --- frame pacing / idle memory trimming / preload gating ---
     void scheduleRender(bool geometryDirty);
@@ -214,7 +227,7 @@ private:
     void rotateQuarter(int direction);
     void onLevelPicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees);
     void onBwToggled(bool checked);
-    void resetMoriyamaPreset();
+    void resetDaidoPreset();
 
     // --- frameless window chrome ---
     void toggleMaximized();
@@ -296,8 +309,19 @@ private:
     QWidget* m_leftPanel = nullptr;
     QSplitter* m_mainSplitter = nullptr;
     QScrollArea* m_controlsScroll = nullptr;
+    QWidget* m_controlsContent = nullptr;
     HistogramWidget* m_histogram = nullptr;
     QLabel* m_clipLabel = nullptr;
+    CollapsibleSection* m_lightSection = nullptr;
+    CollapsibleSection* m_levelsSection = nullptr;
+    CollapsibleSection* m_whiteBalanceSection = nullptr;
+    CollapsibleSection* m_colorSection = nullptr;
+    CollapsibleSection* m_cropSection = nullptr;
+    CollapsibleSection* m_lensSection = nullptr;
+    CollapsibleSection* m_presetsSection = nullptr;
+    CollapsibleSection* m_daidoSection = nullptr;
+    QWidget* m_cropActionRow = nullptr;
+    bool m_soloMode = false;
 
     ParamSlider* m_brightness = nullptr;
     ParamSlider* m_contrast = nullptr;
@@ -336,8 +360,7 @@ private:
     QPushButton* m_rotRightBtn = nullptr;
     QPushButton* m_levelBtn = nullptr;
 
-    QPushButton* m_bwToggleBtn = nullptr;
-    QWidget* m_bwPanel = nullptr;
+    QAbstractButton* m_bwToggleBtn = nullptr;
     QComboBox* m_filterCombo = nullptr;
     QPushButton* m_bwResetBtn = nullptr;
 

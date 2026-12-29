@@ -14,7 +14,7 @@
 
 namespace {
 constexpr double kRadToDeg = 57.2957795130823208768;
-const QColor kCanvasBg(0x12, 0x12, 0x12);
+const QColor kCanvasBg(0x00, 0x00, 0x00);
 inline double clamp01(double v) { return std::clamp(v, 0.0, 1.0); }
 
 QRectF sanitizeCrop(const QRectF& r)
@@ -82,8 +82,9 @@ double ImageCanvas::fitScale() const
 {
     if (m_image.isNull())
         return 1.0;
-    const double hPad = 16.0;
-    const double vPad = 12.0;
+    // 10 px of pure black breathing room on every side in Fit mode.
+    const double hPad = 10.0;
+    const double vPad = 10.0;
     const double aw = std::max(1.0, width() - 2.0 * hPad);
     const double ah = std::max(1.0, height() - 2.0 * vPad);
     const double sx = aw / m_image.width();

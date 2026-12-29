@@ -52,12 +52,17 @@ QWidget#folderPanel {
     background-color: #181818;
 }
 
+QWidget#leftPanel {
+    background-color: #000000;
+}
+
 QWidget[surface="raised"],
 QWidget[card="true"] {
     background-color: #222222;
 }
 
 QWidget#controlsContent,
+QWidget#sectionContent,
 QWidget#bwPanel {
     background-color: transparent;
 }
@@ -484,6 +489,50 @@ QPushButton#ghostButton:focus {
 QPushButton#ghostButton:disabled {
     background-color: transparent;
     color: #707070;
+}
+
+QPushButton#sectionActionButton {
+    background-color: #1C1C1C;
+    border: 1px solid #383838;
+    border-radius: 3px;
+    color: #D8D8D8;
+    font-size: 8.2pt;
+    font-weight: normal;
+    letter-spacing: 0.2px;
+    padding: 0px 6px;
+    min-height: 0px;
+    min-width: 0px;
+}
+
+QPushButton#sectionActionButton:hover {
+    background-color: #2C2C2C;
+    border-color: #5A5A5A;
+    color: #FFFFFF;
+}
+
+QPushButton#sectionActionButton:pressed {
+    background-color: #3A3A3A;
+    border-color: #666666;
+    color: #FFFFFF;
+}
+
+QPushButton#sectionActionButton:checked {
+    background-color: #F0F0F0;
+    border-color: #F0F0F0;
+    color: #111111;
+    font-weight: bold;
+}
+
+QPushButton#sectionActionButton:checked:hover {
+    background-color: #FFFFFF;
+    border-color: #FFFFFF;
+    color: #111111;
+}
+
+QPushButton#sectionActionButton:disabled {
+    background-color: #151515;
+    border-color: #282828;
+    color: #666666;
 }
 
 QPushButton#bwToggleButton {

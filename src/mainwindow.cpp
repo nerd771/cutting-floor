@@ -3,6 +3,7 @@
 
 #include "engine/histogramdata.h"
 #include "engine/imagepipeline.h"
+#include "ui/collapsiblesection.h"
 #include "ui/exportdialog.h"
 #include "ui/filmstrip.h"
 #include "ui/histogramwidget.h"
@@ -40,6 +41,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -112,6 +114,19 @@ QPushButton* makeMiniButton(const QString& text, const QString& tip, bool checka
     b->setToolTip(tip);
     b->setCheckable(checkable);
     b->setFixedHeight(25);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    return b;
+}
+
+QPushButton* makeSectionActionButton(const QString& text, const QString& tip, bool checkable = false)
+{
+    auto* b = new QPushButton(text);
+    b->setObjectName(QStringLiteral("sectionActionButton"));
+    b->setToolTip(tip);
+    b->setCheckable(checkable);
+    b->setFixedHeight(21);
+    b->setFocusPolicy(Qt::NoFocus);
     b->setCursor(Qt::PointingHandCursor);
     return b;
 }
@@ -486,7 +501,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.6"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.7"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -645,7 +660,7 @@ QWidget* MainWindow::buildHeaderTable()
     l->addWidget(m_tableCountsLabel, 0);
     l->addSpacing(4);
 
-    auto* rowsLabel = new QLabel(QStringLiteral("ROWS"), w);
+    auto* rowsLabel = new QLabel(QStringLiteral("COLS"), w);
     rowsLabel->setObjectName(QStringLiteral("tableControlLabel"));
     l->addWidget(rowsLabel, 0);
     m_densityGroup = new QButtonGroup(w);
@@ -680,7 +695,7 @@ QWidget* MainWindow::buildHeaderTable()
     sheetLabel->setObjectName(QStringLiteral("tableControlLabel"));
     l->addWidget(sheetLabel, 0);
     m_sheetColorBtn = makeTableToggle(QStringLiteral("Color"), QStringLiteral("Colour contact sheet"), w);
-    m_sheetBwBtn = makeTableToggle(QStringLiteral("BW Sheet"), QStringLiteral("High-contrast Tri-X / Moriyama look for the whole sheet (visual only)"), w);
+    m_sheetBwBtn = makeTableToggle(QStringLiteral("BW Sheet"), QStringLiteral("High-contrast DAIDO-style monochrome look for the whole sheet (visual only)"), w);
     l->addWidget(m_sheetColorBtn, 0);
     l->addWidget(m_sheetBwBtn, 0);
     connect(m_sheetColorBtn, &QPushButton::clicked, this, [this]() { setTableSheetMode(ContactSheetWidget::SheetMode::Color); });
@@ -814,8 +829,9 @@ void MainWindow::ensureDevelopPage()
     m_mainSplitter->setHandleWidth(1);
     m_mainSplitter->setChildrenCollapsible(false);
     m_leftPanel = buildLeftPanel();
-    m_leftPanel->setMinimumWidth(346);
-    m_leftPanel->setMaximumWidth(470);
+    // Fixed width: expanding sections / showing the thin scrollbar must never
+    // push or rescale the photo canvas on the right.
+    m_leftPanel->setFixedWidth(356);
     m_mainSplitter->addWidget(m_leftPanel);
     m_mainSplitter->addWidget(buildRightPanel());
     m_mainSplitter->setStretchFactor(0, 0);
@@ -860,7 +876,7 @@ void MainWindow::ensureDevelopPage()
     QTimer::singleShot(0, this, [this]() {
         if (m_mainSplitter && m_mainSplitter->width() > 0) {
             const int total = m_mainSplitter->width();
-            const int left = std::clamp(356, 344, std::max(344, total - 480));
+            const int left = 356;
             m_mainSplitter->setSizes({left, std::max(400, total - left)});
         }
     });
@@ -948,7 +964,7 @@ QWidget* MainWindow::buildLeftPanel()
     root->setContentsMargins(14, 10, 14, 10);
     root->setSpacing(8);
 
-    // ---- live histogram ----
+    // ---- live histogram (pinned, never collapses) ----
     auto* histBlock = new QWidget(panel);
     auto* histLayout = new QVBoxLayout(histBlock);
     histLayout->setContentsMargins(0, 0, 0, 0);
@@ -969,7 +985,7 @@ QWidget* MainWindow::buildLeftPanel()
     histLayout->addWidget(m_histogram);
     root->addWidget(histBlock, 0);
 
-    // ---- controls (full remaining height, no folder tree here) ----
+    // ---- scrollable accordion (all 7 groups) ----
     m_controlsScroll = new QScrollArea(panel);
     m_controlsScroll->setObjectName(QStringLiteral("controlsScroll"));
     m_controlsScroll->setWidgetResizable(true);
@@ -979,249 +995,276 @@ QWidget* MainWindow::buildLeftPanel()
 
     auto* content = new QWidget;
     content->setObjectName(QStringLiteral("controlsContent"));
+    m_controlsContent = content;
     auto* cl = new QVBoxLayout(content);
-    cl->setContentsMargins(0, 0, 3, 0);
-    cl->setSpacing(4);
+    cl->setContentsMargins(0, 0, 0, 0);
+    cl->setSpacing(0);
 
     const auto fmtSigned = [](int v) { return signedInt(v); };
     const auto fmtPlain = [](int v) { return QString::number(v); };
     const auto fmtDeg = [](int v) { return formatDeg(v); };
     const int kRow = 27;
 
-    // LIGHT
-    cl->addWidget(makeSectionLabel(QStringLiteral("LIGHT")));
-    m_brightness = new ParamSlider(QStringLiteral("Brightness"), -100, 100, 0, content);
+    QSettings settings;
+    m_soloMode = settings.value(QStringLiteral("develop/soloMode"), false).toBool();
+
+    const auto addSection = [&](const QString& title, const QString& key, bool expanded,
+                                const QString& objectName) {
+        auto* sec = new CollapsibleSection(title, expanded, key, 29, content);
+        sec->setObjectName(objectName);
+        cl->addWidget(sec);
+        return sec;
+    };
+
+    // 1. LIGHT — open by default
+    m_lightSection = addSection(QStringLiteral("LIGHT"), QStringLiteral("develop/section/light"),
+                                true, QStringLiteral("sectionLight"));
+    auto* lightLay = m_lightSection->contentLayout();
+    QWidget* lightParent = m_lightSection->contentWidget();
+    m_brightness = new ParamSlider(QStringLiteral("Brightness"), -100, 100, 0, lightParent);
     m_brightness->setFixedHeight(kRow);
     m_brightness->setToolTip(QStringLiteral("Exposure / brightness (double-click to reset)"));
-    cl->addWidget(m_brightness);
-    m_contrast = new ParamSlider(QStringLiteral("Contrast"), -100, 100, 0, content);
+    lightLay->addWidget(m_brightness);
+    m_contrast = new ParamSlider(QStringLiteral("Contrast"), -100, 100, 0, lightParent);
     m_contrast->setFixedHeight(kRow);
     m_contrast->setToolTip(QStringLiteral("Smooth S-curve contrast (double-click to reset)"));
-    cl->addWidget(m_contrast);
-    m_highlights = new ParamSlider(QStringLiteral("Highlights"), -100, 100, 0, content);
+    lightLay->addWidget(m_contrast);
+    m_highlights = new ParamSlider(QStringLiteral("Highlights"), -100, 100, 0, lightParent);
     m_highlights->setFixedHeight(kRow);
     m_highlights->setToolTip(QStringLiteral("Highlights: negative recovers/darkens bright areas, positive brightens them"));
-    cl->addWidget(m_highlights);
-    m_shadows = new ParamSlider(QStringLiteral("Shadows"), -100, 100, 0, content);
+    lightLay->addWidget(m_highlights);
+    m_shadows = new ParamSlider(QStringLiteral("Shadows"), -100, 100, 0, lightParent);
     m_shadows->setFixedHeight(kRow);
     m_shadows->setToolTip(QStringLiteral("Shadows: positive lifts dark areas, negative deepens them"));
-    cl->addWidget(m_shadows);
+    lightLay->addWidget(m_shadows);
     bindSlider(m_brightness, [](cf::EditParams& p, int v) { p.brightness = v; }, false, fmtSigned);
     bindSlider(m_contrast, [](cf::EditParams& p, int v) { p.contrast = v; }, false, fmtSigned);
     bindSlider(m_highlights, [](cf::EditParams& p, int v) { p.highlights = v; }, false, fmtSigned);
     bindSlider(m_shadows, [](cf::EditParams& p, int v) { p.shadows = v; }, false, fmtSigned);
 
-    cl->addSpacing(4);
-
-    // LEVELS
-    auto* levelsHead = new QHBoxLayout;
-    levelsHead->setSpacing(5);
-    levelsHead->addWidget(makeSectionLabel(QStringLiteral("LEVELS")));
-    levelsHead->addStretch(1);
-    m_autoLevelsBtn = makeMiniButton(QStringLiteral("Auto"), QStringLiteral("Auto levels — 0.5% / 99.5% luma percentiles (A)"));
-    m_pickBlackBtn = makeMiniButton(QStringLiteral("Pick Black"), QStringLiteral("Pick black point: click the darkest area on the photo"), true);
-    m_pickWhiteBtn = makeMiniButton(QStringLiteral("Pick White"), QStringLiteral("Pick white point: click the brightest area on the photo"), true);
-    levelsHead->addWidget(m_autoLevelsBtn);
-    levelsHead->addWidget(m_pickBlackBtn);
-    levelsHead->addWidget(m_pickWhiteBtn);
-    cl->addLayout(levelsHead);
-    m_blackPoint = new ParamSlider(QStringLiteral("Black point"), 0, 100, 0, content);
+    // 2. LEVELS — open by default, Auto lives in the header
+    m_levelsSection = addSection(QStringLiteral("LEVELS"), QStringLiteral("develop/section/levels"),
+                                 true, QStringLiteral("sectionLevels"));
+    auto* levelsLay = m_levelsSection->contentLayout();
+    QWidget* levelsParent = m_levelsSection->contentWidget();
+    auto* levelsPickRow = new QHBoxLayout;
+    levelsPickRow->setSpacing(6);
+    m_pickBlackBtn = makeMiniButton(QStringLiteral("Pick Black"), QStringLiteral("Pick Black point: click the darkest area on the photo"), true);
+    m_pickWhiteBtn = makeMiniButton(QStringLiteral("Pick White"), QStringLiteral("Pick White point: click the brightest area on the photo"), true);
+    levelsPickRow->addWidget(m_pickBlackBtn, 1);
+    levelsPickRow->addWidget(m_pickWhiteBtn, 1);
+    levelsLay->addLayout(levelsPickRow);
+    m_blackPoint = new ParamSlider(QStringLiteral("Black point"), 0, 100, 0, levelsParent);
     m_blackPoint->setFixedHeight(kRow);
-    cl->addWidget(m_blackPoint);
-    m_whitePoint = new ParamSlider(QStringLiteral("White point"), 0, 100, 100, content);
+    levelsLay->addWidget(m_blackPoint);
+    m_whitePoint = new ParamSlider(QStringLiteral("White point"), 0, 100, 100, levelsParent);
     m_whitePoint->setFixedHeight(kRow);
-    cl->addWidget(m_whitePoint);
+    levelsLay->addWidget(m_whitePoint);
     bindSlider(m_blackPoint, [](cf::EditParams& p, int v) { p.blackPoint = v; }, false, fmtPlain);
     bindSlider(m_whitePoint, [](cf::EditParams& p, int v) { p.whitePoint = v; }, false, fmtPlain);
+    m_autoLevelsBtn = makeSectionActionButton(QStringLiteral("Auto"), QStringLiteral("Auto levels — 0.5% / 99.5% luma percentiles (A)"));
+    m_levelsSection->addHeaderWidget(m_autoLevelsBtn);
 
-    cl->addSpacing(4);
-
-    // WHITE BALANCE
-    auto* wbHead = new QHBoxLayout;
-    wbHead->setSpacing(5);
-    wbHead->addWidget(makeSectionLabel(QStringLiteral("WHITE BALANCE")));
-    wbHead->addStretch(1);
-    m_autoWbBtn = makeMiniButton(QStringLiteral("Auto WB"), QStringLiteral("Grey-world auto white balance"));
-    m_pickWbBtn = makeMiniButton(QStringLiteral("Pick grey"), QStringLiteral("Pick grey point: click a neutral grey area on the photo"), true);
-    wbHead->addWidget(m_autoWbBtn);
-    wbHead->addWidget(m_pickWbBtn);
-    cl->addLayout(wbHead);
-    m_temp = new ParamSlider(QStringLiteral("Temp"), -100, 100, 0, content);
+    // 3. WHITE BALANCE — open by default, Auto WB in header, Pick Gray inside
+    m_whiteBalanceSection = addSection(QStringLiteral("WHITE BALANCE"), QStringLiteral("develop/section/white_balance"),
+                                       true, QStringLiteral("sectionWhiteBalance"));
+    auto* wbLay = m_whiteBalanceSection->contentLayout();
+    QWidget* wbParent = m_whiteBalanceSection->contentWidget();
+    m_pickWbBtn = makeMiniButton(QStringLiteral("Pick Gray"), QStringLiteral("Pick Gray point: click a neutral gray area on the photo"), true);
+    wbLay->addWidget(m_pickWbBtn);
+    m_temp = new ParamSlider(QStringLiteral("Temp"), -100, 100, 0, wbParent);
     m_temp->setFixedHeight(kRow);
     m_temp->setToolTip(QStringLiteral("Temperature: blue (cool) ↔ yellow (warm)"));
-    cl->addWidget(m_temp);
-    m_tint = new ParamSlider(QStringLiteral("Tint"), -100, 100, 0, content);
+    wbLay->addWidget(m_temp);
+    m_tint = new ParamSlider(QStringLiteral("Tint"), -100, 100, 0, wbParent);
     m_tint->setFixedHeight(kRow);
     m_tint->setToolTip(QStringLiteral("Tint: green ↔ magenta"));
-    cl->addWidget(m_tint);
+    wbLay->addWidget(m_tint);
     bindSlider(m_temp, [](cf::EditParams& p, int v) { p.temp = v; }, false, fmtSigned);
     bindSlider(m_tint, [](cf::EditParams& p, int v) { p.tint = v; }, false, fmtSigned);
+    m_autoWbBtn = makeSectionActionButton(QStringLiteral("Auto WB"), QStringLiteral("Gray-world auto white balance"));
+    m_whiteBalanceSection->addHeaderWidget(m_autoWbBtn);
 
-    cl->addSpacing(4);
-
-    // COLOR — saturation, vibrance and compact RGBE/CCD colour balance
-    cl->addWidget(makeSectionLabel(QStringLiteral("COLOR")));
-    m_saturation = new ParamSlider(QStringLiteral("Saturation"), -100, 100, 0, content);
+    // 4. COLOR — collapsed by default
+    m_colorSection = addSection(QStringLiteral("COLOR"), QStringLiteral("develop/section/color"),
+                                false, QStringLiteral("sectionColor"));
+    auto* colorLay = m_colorSection->contentLayout();
+    QWidget* colorParent = m_colorSection->contentWidget();
+    m_saturation = new ParamSlider(QStringLiteral("Saturation"), -100, 100, 0, colorParent);
     m_saturation->setFixedHeight(kRow);
     m_saturation->setToolTip(QStringLiteral("Global colour saturation (−100 = monochrome, +100 = vivid)"));
-    cl->addWidget(m_saturation);
-    m_vibrance = new ParamSlider(QStringLiteral("Vibrance"), -100, 100, 0, content);
+    colorLay->addWidget(m_saturation);
+    m_vibrance = new ParamSlider(QStringLiteral("Vibrance"), -100, 100, 0, colorParent);
     m_vibrance->setFixedHeight(kRow);
     m_vibrance->setToolTip(QStringLiteral("Saturation weighted toward muted colours — protects already saturated areas"));
-    cl->addWidget(m_vibrance);
-    m_colorCyan = new ParamSlider(QStringLiteral("Cyan"), -100, 100, 0, content);
+    colorLay->addWidget(m_vibrance);
+    m_colorCyan = new ParamSlider(QStringLiteral("Cyan"), -100, 100, 0, colorParent);
     m_colorCyan->setFixedHeight(kRow);
     m_colorCyan->setToolTip(QStringLiteral("Cyan ↔ warm balance: positive cools yellow casts, negative warms cyan shadows"));
-    cl->addWidget(m_colorCyan);
-    m_colorGreen = new ParamSlider(QStringLiteral("Green"), -100, 100, 0, content);
+    colorLay->addWidget(m_colorCyan);
+    m_colorGreen = new ParamSlider(QStringLiteral("Green"), -100, 100, 0, colorParent);
     m_colorGreen->setFixedHeight(kRow);
     m_colorGreen->setToolTip(QStringLiteral("Green ↔ magenta balance: negative removes green RGBE casts, positive adds green"));
-    cl->addWidget(m_colorGreen);
-    m_colorRed = new ParamSlider(QStringLiteral("Red"), -100, 100, 0, content);
+    colorLay->addWidget(m_colorGreen);
+    m_colorRed = new ParamSlider(QStringLiteral("Red"), -100, 100, 0, colorParent);
     m_colorRed->setFixedHeight(kRow);
     m_colorRed->setToolTip(QStringLiteral("Red / skin-tone warmth balance: positive enriches reds, negative cools"));
-    cl->addWidget(m_colorRed);
+    colorLay->addWidget(m_colorRed);
     bindSlider(m_saturation, [](cf::EditParams& p, int v) { p.saturation = v; }, false, fmtSigned);
     bindSlider(m_vibrance, [](cf::EditParams& p, int v) { p.vibrance = v; }, false, fmtSigned);
     bindSlider(m_colorCyan, [](cf::EditParams& p, int v) { p.colorCyan = v; }, false, fmtSigned);
     bindSlider(m_colorGreen, [](cf::EditParams& p, int v) { p.colorGreen = v; }, false, fmtSigned);
     bindSlider(m_colorRed, [](cf::EditParams& p, int v) { p.colorRed = v; }, false, fmtSigned);
 
-    cl->addSpacing(4);
+    // 5. CROP & ROTATE — collapsed by default, ±90° always one click away in header
+    m_cropSection = addSection(QStringLiteral("CROP & ROTATE"), QStringLiteral("develop/section/crop_rotate"),
+                               false, QStringLiteral("sectionCropRotate"));
+    auto* cropLay = m_cropSection->contentLayout();
+    QWidget* cropParent = m_cropSection->contentWidget();
+    m_rotLeftBtn = makeSectionActionButton(QStringLiteral("-90°"), QStringLiteral("Rotate 90° counter-clockwise (Shift+R)"));
+    m_rotRightBtn = makeSectionActionButton(QStringLiteral("+90°"), QStringLiteral("Rotate 90° clockwise (R)"));
+    m_cropSection->addHeaderWidget(m_rotLeftBtn);
+    m_cropSection->addHeaderWidget(m_rotRightBtn);
 
-    // CROP
-    auto* cropHead = new QHBoxLayout;
-    cropHead->setSpacing(6);
-    cropHead->addWidget(makeSectionLabel(QStringLiteral("CROP")));
-    m_cropRatioCombo = new QComboBox(content);
+    auto* cropRow = new QHBoxLayout;
+    cropRow->setSpacing(6);
+    m_cropRatioCombo = new QComboBox(cropParent);
     m_cropRatioCombo->addItems({QStringLiteral("Free"), QStringLiteral("Original"), QStringLiteral("4:3"),
                                 QStringLiteral("3:2"), QStringLiteral("16:9"), QStringLiteral("1:1"),
                                 QStringLiteral("4:5")});
     m_cropRatioCombo->setFixedHeight(27);
-    m_cropRatioCombo->setMinimumWidth(108);
+    m_cropRatioCombo->setMinimumWidth(96);
+    m_cropRatioCombo->setFocusPolicy(Qt::NoFocus);
     m_cropRatioCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_cropRatioCombo->setToolTip(QStringLiteral("Crop aspect ratio"));
-    cropHead->addWidget(m_cropRatioCombo, 0);
-    cropHead->addStretch(1);
-    m_cropBtn = new QPushButton(QStringLiteral("Crop"), content);
+    cropRow->addWidget(m_cropRatioCombo, 1);
+    m_cropBtn = new QPushButton(QStringLiteral("Crop"), cropParent);
     m_cropBtn->setCheckable(true);
-    m_cropBtn->setFixedSize(72, 27);
+    m_cropBtn->setFixedSize(64, 27);
+    m_cropBtn->setFocusPolicy(Qt::NoFocus);
     m_cropBtn->setCursor(Qt::PointingHandCursor);
     m_cropBtn->setToolTip(QStringLiteral("Crop on the photo · C enters, C / Enter applies, Esc cancels"));
-    cropHead->addWidget(m_cropBtn, 0);
-    cl->addLayout(cropHead);
+    cropRow->addWidget(m_cropBtn, 0);
+    cropLay->addLayout(cropRow);
 
-    auto* cropBtns = new QHBoxLayout;
-    cropBtns->setSpacing(6);
-    m_cropApplyBtn = new QPushButton(QStringLiteral("Apply"), content);
-    m_cropApplyBtn->setFixedHeight(27);
-    m_cropApplyBtn->setToolTip(QStringLiteral("Apply crop (Enter or double-click inside crop frame)"));
-    m_cropCancelBtn = new QPushButton(QStringLiteral("Cancel"), content);
-    m_cropCancelBtn->setFixedHeight(27);
-    m_cropCancelBtn->setToolTip(QStringLiteral("Discard the crop frame (Esc)"));
-    m_cropResetBtn = new QPushButton(QStringLiteral("Reset"), content);
-    m_cropResetBtn->setFixedHeight(27);
-    m_cropResetBtn->setToolTip(QStringLiteral("Reset crop to the whole frame"));
-    cropBtns->addWidget(m_cropApplyBtn);
-    cropBtns->addWidget(m_cropCancelBtn);
-    cropBtns->addWidget(m_cropResetBtn);
-    cl->addLayout(cropBtns);
-
-    cl->addSpacing(4);
-
-    // ROTATE / STRAIGHTEN
-    auto* rotTitleRow = new QHBoxLayout;
-    rotTitleRow->setSpacing(6);
-    rotTitleRow->addWidget(makeSectionLabel(QStringLiteral("ROTATE & STRAIGHTEN")));
-    rotTitleRow->addStretch(1);
+    auto* angleRow = new QHBoxLayout;
+    angleRow->setSpacing(6);
     m_levelBtn = makeMiniButton(QStringLiteral("Level"), QStringLiteral("Level horizon (L): drag a line along the horizon or any edge that should be level"), true);
-    rotTitleRow->addWidget(m_levelBtn, 0);
-    cl->addLayout(rotTitleRow);
-    auto* rotRow = new QHBoxLayout;
-    rotRow->setSpacing(6);
-    m_rotLeftBtn = new QPushButton(QStringLiteral("-90°"), content);
-    m_rotLeftBtn->setFixedSize(54, 27);
-    m_rotLeftBtn->setToolTip(QStringLiteral("Rotate 90° counter-clockwise (Shift+R)"));
-    m_rotRightBtn = new QPushButton(QStringLiteral("+90°"), content);
-    m_rotRightBtn->setFixedSize(54, 27);
-    m_rotRightBtn->setToolTip(QStringLiteral("Rotate 90° clockwise (R)"));
-    m_straighten = new ParamSlider(QString(), -450, 450, 0, content);
-    m_straighten->setLabelWidth(0);
+    m_levelBtn->setFixedWidth(64);
+    m_straighten = new ParamSlider(QStringLiteral("Angle"), -450, 450, 0, cropParent);
+    m_straighten->setLabelWidth(46);
     m_straighten->setFixedHeight(27);
     m_straighten->setToolTip(QStringLiteral("Straighten −45°…+45° · grid appears while adjusting · double-click to reset"));
-    rotRow->addWidget(m_rotLeftBtn, 0);
-    rotRow->addWidget(m_rotRightBtn, 0);
-    rotRow->addWidget(m_straighten, 1);
-    cl->addLayout(rotRow);
+    angleRow->addWidget(m_levelBtn, 0);
+    angleRow->addWidget(m_straighten, 1);
+    cropLay->addLayout(angleRow);
     bindSlider(m_straighten, [](cf::EditParams& p, int v) { p.straighten = v / 10.0; }, true, fmtDeg, true);
 
-    cl->addSpacing(4);
+    // Apply / Cancel / Reset exist only while a crop frame is active.
+    m_cropActionRow = new QWidget(cropParent);
+    auto* cropBtns = new QHBoxLayout(m_cropActionRow);
+    cropBtns->setContentsMargins(0, 0, 0, 0);
+    cropBtns->setSpacing(6);
+    m_cropApplyBtn = new QPushButton(QStringLiteral("Apply"), m_cropActionRow);
+    m_cropApplyBtn->setFixedHeight(27);
+    m_cropApplyBtn->setFocusPolicy(Qt::NoFocus);
+    m_cropApplyBtn->setCursor(Qt::PointingHandCursor);
+    m_cropApplyBtn->setToolTip(QStringLiteral("Apply crop (Enter or double-click inside crop frame)"));
+    m_cropCancelBtn = new QPushButton(QStringLiteral("Cancel"), m_cropActionRow);
+    m_cropCancelBtn->setFixedHeight(27);
+    m_cropCancelBtn->setFocusPolicy(Qt::NoFocus);
+    m_cropCancelBtn->setCursor(Qt::PointingHandCursor);
+    m_cropCancelBtn->setToolTip(QStringLiteral("Discard the crop frame (Esc)"));
+    m_cropResetBtn = new QPushButton(QStringLiteral("Reset"), m_cropActionRow);
+    m_cropResetBtn->setFixedHeight(27);
+    m_cropResetBtn->setFocusPolicy(Qt::NoFocus);
+    m_cropResetBtn->setCursor(Qt::PointingHandCursor);
+    m_cropResetBtn->setToolTip(QStringLiteral("Reset crop to the whole frame"));
+    cropBtns->addWidget(m_cropApplyBtn, 1);
+    cropBtns->addWidget(m_cropCancelBtn, 1);
+    cropBtns->addWidget(m_cropResetBtn, 1);
+    m_cropActionRow->setVisible(false);
+    cropLay->addWidget(m_cropActionRow);
 
-    // LENS & SENSOR — defringe and chroma-only noise reduction
-    cl->addWidget(makeSectionLabel(QStringLiteral("LENS / SENSOR")));
-    m_defringe = new ParamSlider(QStringLiteral("Defringe"), 0, 100, 0, content);
+    // 6. LENS / SENSOR — collapsed by default
+    m_lensSection = addSection(QStringLiteral("LENS / SENSOR"), QStringLiteral("develop/section/lens_sensor"),
+                               false, QStringLiteral("sectionLensSensor"));
+    auto* lensLay = m_lensSection->contentLayout();
+    QWidget* lensParent = m_lensSection->contentWidget();
+    m_defringe = new ParamSlider(QStringLiteral("Defringe"), 0, 100, 0, lensParent);
     m_defringe->setFixedHeight(kRow);
     m_defringe->setToolTip(QStringLiteral("Suppress purple/violet and green halos only along high-contrast luminance edges (F828 chromatic aberration)"));
-    cl->addWidget(m_defringe);
-    m_chromaDenoise = new ParamSlider(QStringLiteral("Chroma NR"), 0, 100, 0, content);
+    lensLay->addWidget(m_defringe);
+    m_chromaDenoise = new ParamSlider(QStringLiteral("Chroma NR"), 0, 100, 0, lensParent);
     m_chromaDenoise->setFixedHeight(kRow);
     m_chromaDenoise->setToolTip(QStringLiteral("Soften colour noise in Cb/Cr only (YCbCr) — keeps luma sharp and luminance grain alive"));
-    cl->addWidget(m_chromaDenoise);
+    lensLay->addWidget(m_chromaDenoise);
     bindSlider(m_defringe, [](cf::EditParams& p, int v) { p.defringe = v; }, false, fmtPlain);
     bindSlider(m_chromaDenoise, [](cf::EditParams& p, int v) { p.chromaDenoise = v; }, false, fmtPlain);
 
-    cl->addSpacing(4);
+    // 7. PRESETS — collapsed by default; extensible container of preset cards.
+    // Currently holds one compact collapsible card: DAIDO (formerly the
+    // former standalone BW preset block). New presets can be added to
+    // this same vertical layout in future versions.
+    m_presetsSection = addSection(QStringLiteral("PRESETS"), QStringLiteral("develop/section/presets"),
+                                  false, QStringLiteral("sectionPresets"));
+    auto* presetsLay = m_presetsSection->contentLayout();
+    presetsLay->setContentsMargins(4, 2, 4, 0);
+    presetsLay->setSpacing(2);
 
-    // BW · DAIDO MORIYAMA
-    m_bwToggleBtn = new QPushButton(QStringLiteral("BW  ·  DAIDO MORIYAMA"), content);
-    m_bwToggleBtn->setObjectName(QStringLiteral("bwToggleButton"));
-    m_bwToggleBtn->setCheckable(true);
-    m_bwToggleBtn->setFixedHeight(38);
-    m_bwToggleBtn->setCursor(Qt::PointingHandCursor);
-    m_bwToggleBtn->setToolTip(QStringLiteral("Daido Moriyama black & white — high contrast, crushed blacks, hard whites, film grain (B)"));
-    cl->addWidget(m_bwToggleBtn);
+    m_daidoSection = new CollapsibleSection(QStringLiteral("DAIDO"), false,
+                                            QStringLiteral("develop/section/presets_daido"), 28,
+                                            m_presetsSection->contentWidget());
+    m_daidoSection->setObjectName(QStringLiteral("sectionDaido"));
+    m_daidoSection->setShowResetIndicator(false);
+    m_daidoSection->setContextMenuEnabled(false);
+    presetsLay->addWidget(m_daidoSection);
 
-    m_bwPanel = new QWidget(content);
-    m_bwPanel->setObjectName(QStringLiteral("bwPanel"));
-    auto* bl = new QVBoxLayout(m_bwPanel);
-    bl->setContentsMargins(0, 0, 0, 0);
-    bl->setSpacing(4);
-    m_bwPunch = new ParamSlider(QStringLiteral("Punch"), 0, 100, 70, m_bwPanel);
+    m_bwToggleBtn = new ToggleSwitch(m_daidoSection);
+    m_bwToggleBtn->setToolTip(QStringLiteral("DAIDO preset on/off — high-contrast black & white with film grain (B)"));
+    m_bwToggleBtn->setAccessibleName(QStringLiteral("DAIDO preset"));
+    m_daidoSection->addHeaderWidget(m_bwToggleBtn);
+
+    auto* daidoLay = m_daidoSection->contentLayout();
+    daidoLay->setContentsMargins(4, 2, 4, 5);
+    daidoLay->setSpacing(2);
+    QWidget* daidoParent = m_daidoSection->contentWidget();
+    m_bwPunch = new ParamSlider(QStringLiteral("Punch"), 0, 100, 70, daidoParent);
     m_bwPunch->setFixedHeight(kRow);
-    m_bwPunch->setToolTip(QStringLiteral("Hard S-curve intensity"));
-    bl->addWidget(m_bwPunch);
-    m_bwCrush = new ParamSlider(QStringLiteral("Crush"), 0, 100, 55, m_bwPanel);
+    m_bwPunch->setToolTip(QStringLiteral("DAIDO hard S-curve intensity"));
+    daidoLay->addWidget(m_bwPunch);
+    m_bwCrush = new ParamSlider(QStringLiteral("Crush"), 0, 100, 55, daidoParent);
     m_bwCrush->setFixedHeight(kRow);
-    m_bwCrush->setToolTip(QStringLiteral("Crushed blacks and hard whites"));
-    bl->addWidget(m_bwCrush);
-    m_bwGrain = new ParamSlider(QStringLiteral("Grain"), 0, 100, 28, m_bwPanel);
+    m_bwCrush->setToolTip(QStringLiteral("DAIDO crushed blacks and hard whites"));
+    daidoLay->addWidget(m_bwCrush);
+    m_bwGrain = new ParamSlider(QStringLiteral("Grain"), 0, 100, 28, daidoParent);
     m_bwGrain->setFixedHeight(kRow);
-    m_bwGrain->setToolTip(QStringLiteral("Monochrome film grain strength"));
-    bl->addWidget(m_bwGrain);
-    m_bwGrainSize = new ParamSlider(QStringLiteral("Grain size"), 0, 100, 35, m_bwPanel);
+    m_bwGrain->setToolTip(QStringLiteral("DAIDO monochrome film grain strength"));
+    daidoLay->addWidget(m_bwGrain);
+    m_bwGrainSize = new ParamSlider(QStringLiteral("Grain size"), 0, 100, 35, daidoParent);
     m_bwGrainSize->setFixedHeight(kRow);
-    m_bwGrainSize->setToolTip(QStringLiteral("Film grain cell size"));
-    bl->addWidget(m_bwGrainSize);
+    m_bwGrainSize->setToolTip(QStringLiteral("DAIDO film grain cell size"));
+    daidoLay->addWidget(m_bwGrainSize);
 
     auto* filterRow = new QHBoxLayout;
     filterRow->setSpacing(6);
-    auto* filterLabel = new QLabel(QStringLiteral("Filter"), m_bwPanel);
+    auto* filterLabel = new QLabel(QStringLiteral("Filter"), daidoParent);
     filterLabel->setObjectName(QStringLiteral("sliderLabel"));
     filterLabel->setFixedWidth(90);
-    m_filterCombo = new QComboBox(m_bwPanel);
+    m_filterCombo = new QComboBox(daidoParent);
     m_filterCombo->addItems({QStringLiteral("Neutral"), QStringLiteral("Orange"), QStringLiteral("Red")});
     m_filterCombo->setFixedHeight(27);
-    m_filterCombo->setToolTip(QStringLiteral("Colour filter mix before monochrome conversion"));
-    m_bwResetBtn = new QPushButton(QStringLiteral("Reset"), m_bwPanel);
-    m_bwResetBtn->setFixedSize(64, 27);
+    m_filterCombo->setFocusPolicy(Qt::NoFocus);
+    m_filterCombo->setToolTip(QStringLiteral("DAIDO colour filter mix before monochrome conversion"));
+    m_bwResetBtn = new QPushButton(QStringLiteral("Reset"), daidoParent);
+    m_bwResetBtn->setFixedSize(60, 27);
+    m_bwResetBtn->setFocusPolicy(Qt::NoFocus);
     m_bwResetBtn->setCursor(Qt::PointingHandCursor);
-    m_bwResetBtn->setToolTip(QStringLiteral("Reset Moriyama preset to defaults"));
+    m_bwResetBtn->setToolTip(QStringLiteral("Reset DAIDO preset to defaults"));
     filterRow->addWidget(filterLabel, 0);
     filterRow->addWidget(m_filterCombo, 1);
     filterRow->addWidget(m_bwResetBtn, 0);
-    bl->addLayout(filterRow);
-    m_bwPanel->setVisible(false);
-    cl->addWidget(m_bwPanel);
+    daidoLay->addLayout(filterRow);
 
     bindSlider(m_bwPunch, [](cf::EditParams& p, int v) { p.bwPunch = v; }, false, fmtPlain);
     bindSlider(m_bwCrush, [](cf::EditParams& p, int v) { p.bwCrush = v; }, false, fmtPlain);
@@ -1232,7 +1275,7 @@ QWidget* MainWindow::buildLeftPanel()
     m_controlsScroll->setWidget(content);
     root->addWidget(m_controlsScroll, 1);
 
-    // ---- pinned save footer ----
+    // ---- pinned save footer (never collapses) ----
     auto* footer = new QWidget(panel);
     footer->setObjectName(QStringLiteral("saveFooter"));
     auto* ft = new QVBoxLayout(footer);
@@ -1246,6 +1289,7 @@ QWidget* MainWindow::buildLeftPanel()
     m_resetAllBtn = new QPushButton(QStringLiteral("Reset All"), footer);
     m_resetAllBtn->setObjectName(QStringLiteral("ghostButton"));
     m_resetAllBtn->setFixedHeight(25);
+    m_resetAllBtn->setFocusPolicy(Qt::NoFocus);
     m_resetAllBtn->setCursor(Qt::PointingHandCursor);
     m_resetAllBtn->setToolTip(QStringLiteral("Reset all edits on this photo (Ctrl+Z brings them back)"));
     qualityRow->addWidget(m_resetAllBtn, 0);
@@ -1264,16 +1308,19 @@ QWidget* MainWindow::buildLeftPanel()
     m_saveCopyBtn = new QPushButton(QStringLiteral("Save Copy"), footer);
     m_saveCopyBtn->setObjectName(QStringLiteral("primaryButton"));
     m_saveCopyBtn->setFixedHeight(33);
+    m_saveCopyBtn->setFocusPolicy(Qt::NoFocus);
     m_saveCopyBtn->setCursor(Qt::PointingHandCursor);
     m_saveCopyBtn->setToolTip(QStringLiteral("Quick JPEG copy at full resolution: <name>_edited.jpg (Ctrl+S)"));
     m_exportAsBtn = new QPushButton(QStringLiteral("Export As…"), footer);
     m_exportAsBtn->setObjectName(QStringLiteral("exportAsButton"));
     m_exportAsBtn->setFixedSize(98, 33);
+    m_exportAsBtn->setFocusPolicy(Qt::NoFocus);
     m_exportAsBtn->setCursor(Qt::PointingHandCursor);
     m_exportAsBtn->setToolTip(QStringLiteral("Export with detailed options: JPEG / PNG / WebP / TIFF, size, quality and target file size (Ctrl+Shift+E)"));
     m_overwriteBtn = new QPushButton(QStringLiteral("Overwrite"), footer);
     m_overwriteBtn->setFixedHeight(33);
     m_overwriteBtn->setFixedWidth(84);
+    m_overwriteBtn->setFocusPolicy(Qt::NoFocus);
     m_overwriteBtn->setCursor(Qt::PointingHandCursor);
     m_overwriteBtn->setToolTip(QStringLiteral("Replace the original JPEG — asks for confirmation (Ctrl+Shift+S)"));
     saveRow->addWidget(m_saveCopyBtn, 1);
@@ -1296,7 +1343,234 @@ QWidget* MainWindow::buildLeftPanel()
     ft->addWidget(m_toastLabel);
 
     root->addWidget(footer, 0);
+
+    for (CollapsibleSection* section : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                        m_colorSection, m_cropSection, m_lensSection, m_presetsSection})
+        wireTopLevelSection(section);
+
     return panel;
+}
+
+void MainWindow::wireTopLevelSection(CollapsibleSection* section)
+{
+    if (!section)
+        return;
+    connect(section, &CollapsibleSection::expandedChanged, this, [this, section](bool expanded) {
+        handleSectionExpanded(section, expanded);
+    });
+    connect(section, &CollapsibleSection::resetRequested, this, [this, section]() {
+        resetSection(section);
+    });
+    connect(section, &CollapsibleSection::headerContextMenuRequested, this, &MainWindow::showSectionContextMenu);
+}
+
+void MainWindow::handleSectionExpanded(CollapsibleSection* section, bool expanded)
+{
+    if (!expanded || !m_soloMode)
+        return;
+    for (CollapsibleSection* other : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                      m_colorSection, m_cropSection, m_lensSection, m_presetsSection}) {
+        if (other && other != section && other->isExpanded())
+            other->setExpanded(false);
+    }
+}
+
+void MainWindow::ensureSectionVisible(CollapsibleSection* section)
+{
+    if (!section || !m_controlsScroll || !m_controlsContent)
+        return;
+    if (QLayout* layout = m_controlsContent->layout())
+        layout->activate();
+    m_controlsScroll->ensureWidgetVisible(section, 0, 6);
+    // One zero-delay re-check after Qt settles the newly shown content layout.
+    QTimer::singleShot(0, this, [this, section]() {
+        if (!m_controlsScroll || !m_controlsContent || !section)
+            return;
+        if (QLayout* layout = m_controlsContent->layout())
+            layout->activate();
+        m_controlsScroll->ensureWidgetVisible(section, 0, 8);
+    });
+}
+
+void MainWindow::showSectionContextMenu(const QPoint& globalPos)
+{
+    QMenu menu(this);
+    QAction* solo = menu.addAction(QStringLiteral("Solo Mode (one group open at a time)"));
+    solo->setCheckable(true);
+    solo->setChecked(m_soloMode);
+    menu.addSeparator();
+    QAction* expandAll = menu.addAction(QStringLiteral("Expand All"));
+    QAction* collapseAll = menu.addAction(QStringLiteral("Collapse All"));
+    QAction* resetLayout = menu.addAction(QStringLiteral("Reset Layout"));
+
+    QAction* chosen = menu.exec(globalPos);
+    if (!chosen)
+        return;
+    if (chosen == solo) {
+        setSoloMode(!m_soloMode);
+    } else if (chosen == expandAll) {
+        if (m_soloMode)
+            setSoloMode(false);
+        for (CollapsibleSection* section : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                            m_colorSection, m_cropSection, m_lensSection, m_presetsSection}) {
+            if (section)
+                section->setExpanded(true);
+        }
+    } else if (chosen == collapseAll) {
+        for (CollapsibleSection* section : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                            m_colorSection, m_cropSection, m_lensSection, m_presetsSection}) {
+            if (section)
+                section->setExpanded(false);
+        }
+    } else if (chosen == resetLayout) {
+        resetSectionLayout();
+    }
+}
+
+void MainWindow::setSoloMode(bool enabled)
+{
+    if (m_soloMode == enabled)
+        return;
+    m_soloMode = enabled;
+    QSettings().setValue(QStringLiteral("develop/soloMode"), enabled);
+    if (!enabled)
+        return;
+    bool keptOne = false;
+    for (CollapsibleSection* section : {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                        m_colorSection, m_cropSection, m_lensSection, m_presetsSection}) {
+        if (!section || !section->isExpanded())
+            continue;
+        if (!keptOne)
+            keptOne = true;
+        else
+            section->setExpanded(false);
+    }
+}
+
+void MainWindow::resetSectionLayout()
+{
+    if (m_soloMode)
+        setSoloMode(false);
+    CollapsibleSection* sections[] = {m_lightSection, m_levelsSection, m_whiteBalanceSection,
+                                      m_colorSection, m_cropSection, m_lensSection, m_presetsSection};
+    const bool defaults[] = {true, true, true, false, false, false, false};
+    for (int i = 0; i < 7; ++i) {
+        if (sections[i])
+            sections[i]->setExpanded(defaults[i]);
+    }
+    if (m_daidoSection)
+        m_daidoSection->setExpanded(false);
+    if (m_controlsScroll)
+        m_controlsScroll->verticalScrollBar()->setValue(0);
+}
+
+void MainWindow::resetSection(CollapsibleSection* section)
+{
+    if (!section || !m_frame.ok)
+        return;
+    cf::EditParams def;
+    cf::EditParams next = m_params;
+    bool geometry = false;
+    bool presetsReset = false;
+
+    if (section == m_lightSection) {
+        next.brightness = def.brightness;
+        next.contrast = def.contrast;
+        next.highlights = def.highlights;
+        next.shadows = def.shadows;
+    } else if (section == m_levelsSection) {
+        next.blackPoint = def.blackPoint;
+        next.whitePoint = def.whitePoint;
+    } else if (section == m_whiteBalanceSection) {
+        next.temp = def.temp;
+        next.tint = def.tint;
+    } else if (section == m_colorSection) {
+        next.saturation = def.saturation;
+        next.vibrance = def.vibrance;
+        next.colorCyan = def.colorCyan;
+        next.colorGreen = def.colorGreen;
+        next.colorRed = def.colorRed;
+    } else if (section == m_cropSection) {
+        next.quarterTurns = def.quarterTurns;
+        next.straighten = def.straighten;
+        next.crop = def.crop;
+        geometry = true;
+    } else if (section == m_lensSection) {
+        next.defringe = def.defringe;
+        next.chromaDenoise = def.chromaDenoise;
+    } else if (section == m_presetsSection) {
+        next.bw = def.bw;
+        next.bwFilter = def.bwFilter;
+        next.bwPunch = def.bwPunch;
+        next.bwCrush = def.bwCrush;
+        next.bwGrain = def.bwGrain;
+        next.bwGrainSize = def.bwGrainSize;
+        presetsReset = true;
+    } else {
+        return;
+    }
+
+    if (next == m_params)
+        return;
+
+    if (geometry) {
+        if (m_cropMode) {
+            m_cropMode = false;
+            if (m_canvas) {
+                m_canvas->setCropMode(false);
+                m_canvas->setGridVisible(false);
+            }
+        }
+        m_straightenDragging = false;
+        if (m_gridTimer)
+            m_gridTimer->stop();
+    }
+
+    pushDiscreteUndo();
+    m_params = next;
+    m_lastCommittedParams = m_params;
+
+    if (presetsReset && m_daidoSection)
+        m_daidoSection->setExpanded(false);
+    if (geometry) {
+        if (m_canvas)
+            m_canvas->setGridVisible(false);
+        syncCropRatioFromParams();
+        if (m_canvas)
+            m_canvas->setCropAspect(0.0);
+    }
+    m_syncingUi = true;
+    syncControlsFromParams();
+    m_syncingUi = false;
+    rebuildImage(geometry);
+    if (geometry)
+        updateInfoBar();
+    updateActionStates();
+    showToast(QStringLiteral("%1 reset").arg(section->title()), 1800);
+}
+
+void MainWindow::updateSectionIndicators()
+{
+    if (!m_lightSection || !m_presetsSection)
+        return; // DEVELOP page not built yet
+    const cf::EditParams def;
+    m_lightSection->setDirty(m_params.brightness != def.brightness || m_params.contrast != def.contrast
+                             || m_params.highlights != def.highlights || m_params.shadows != def.shadows);
+    m_levelsSection->setDirty(m_params.blackPoint != def.blackPoint || m_params.whitePoint != def.whitePoint);
+    m_whiteBalanceSection->setDirty(m_params.temp != def.temp || m_params.tint != def.tint);
+    m_colorSection->setDirty(m_params.saturation != def.saturation || m_params.vibrance != def.vibrance
+                             || m_params.colorCyan != def.colorCyan || m_params.colorGreen != def.colorGreen
+                             || m_params.colorRed != def.colorRed);
+    m_cropSection->setDirty(m_params.quarterTurns != def.quarterTurns
+                            || std::abs(m_params.straighten - def.straighten) > 1e-9
+                            || !cropIsFull(m_params.crop));
+    m_lensSection->setDirty(m_params.defringe != def.defringe
+                            || m_params.chromaDenoise != def.chromaDenoise);
+    const bool presetDirty = m_params.bw != def.bw || m_params.bwFilter != def.bwFilter
+                             || m_params.bwPunch != def.bwPunch || m_params.bwCrush != def.bwCrush
+                             || m_params.bwGrain != def.bwGrain || m_params.bwGrainSize != def.bwGrainSize;
+    m_presetsSection->setDirty(presetDirty);
+    m_presetsSection->setActiveBadge(m_params.bw ? QStringLiteral("DAIDO") : QString());
 }
 
 void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
@@ -1938,8 +2212,8 @@ void MainWindow::connectDevelopSignals()
     connect(m_levelBtn, &QPushButton::clicked, this, [this]() { togglePick(ImageCanvas::PickMode::Level); });
 
     // BW
-    connect(m_bwToggleBtn, &QPushButton::clicked, this, &MainWindow::onBwToggled);
-    connect(m_bwResetBtn, &QPushButton::clicked, this, &MainWindow::resetMoriyamaPreset);
+    connect(m_bwToggleBtn, &QAbstractButton::clicked, this, &MainWindow::onBwToggled);
+    connect(m_bwResetBtn, &QPushButton::clicked, this, &MainWindow::resetDaidoPreset);
     connect(m_filterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         if (m_syncingUi || !m_frame.ok)
             return;
@@ -3414,16 +3688,18 @@ void MainWindow::updateActionStates()
     const bool bwEnabled = loaded;
     if (m_bwToggleBtn)
         m_bwToggleBtn->setEnabled(bwEnabled);
+    // DAIDO parameters stay editable when its card is opened manually while
+    // the preset is off, so values can be prepared before switching it on.
     for (ParamSlider* s : {m_bwPunch, m_bwCrush, m_bwGrain, m_bwGrainSize}) {
         if (s)
-            s->setEnabled(loaded && m_params.bw);
+            s->setEnabled(loaded);
     }
     if (m_filterCombo)
-        m_filterCombo->setEnabled(loaded && m_params.bw);
+        m_filterCombo->setEnabled(loaded);
     if (m_bwResetBtn)
-        m_bwResetBtn->setEnabled(loaded && m_params.bw);
-    if (m_bwPanel)
-        m_bwPanel->setVisible(loaded && m_params.bw);
+        m_bwResetBtn->setEnabled(loaded);
+    if (m_cropActionRow)
+        m_cropActionRow->setVisible(m_cropMode);
 
     const bool pickAvailable = loaded && !m_cropMode;
     if (m_autoLevelsBtn)
@@ -3488,6 +3764,7 @@ void MainWindow::updateActionStates()
         m_qualitySpin->setEnabled(loaded && !exporting);
     if (m_exportProgress)
         m_exportProgress->setVisible(exporting);
+    updateSectionIndicators();
 }
 
 // ===========================================================================
@@ -3895,6 +4172,9 @@ void MainWindow::enterCropMode()
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
+    if (m_cropSection)
+        m_cropSection->setExpanded(true);
+    ensureSectionVisible(m_cropSection);
 }
 
 void MainWindow::exitCropMode(bool apply)
@@ -4047,12 +4327,26 @@ void MainWindow::onBwToggled(bool checked)
     pushDiscreteUndo();
     m_params.bw = checked;
     m_lastCommittedParams = m_params;
+    // DAIDO lives inside PRESETS. Switching it on reveals both the preset
+    // group and its parameter card; switching it off tucks the sliders away
+    // while leaving the PRESETS group open (no visual jump).
+    if (m_presetsSection) {
+        if (checked) {
+            m_presetsSection->setExpanded(true);
+            if (m_daidoSection)
+                m_daidoSection->setExpanded(true);
+        } else if (m_daidoSection) {
+            m_daidoSection->setExpanded(false);
+        }
+    }
     rebuildImage(false);
     updateActionStates();
-    showToast(checked ? QStringLiteral("Daido Moriyama BW on") : QStringLiteral("BW off"), 1600);
+    if (checked)
+        ensureSectionVisible(m_presetsSection);
+    showToast(checked ? QStringLiteral("DAIDO preset on") : QStringLiteral("DAIDO preset off"), 1600);
 }
 
-void MainWindow::resetMoriyamaPreset()
+void MainWindow::resetDaidoPreset()
 {
     if (!m_frame.ok)
         return;
@@ -4060,7 +4354,7 @@ void MainWindow::resetMoriyamaPreset()
     if (m_params.bwPunch == def.bwPunch && m_params.bwCrush == def.bwCrush
         && m_params.bwGrain == def.bwGrain && m_params.bwGrainSize == def.bwGrainSize
         && m_params.bwFilter == def.bwFilter) {
-        showToast(QStringLiteral("Moriyama preset already at defaults"), 1800);
+        showToast(QStringLiteral("DAIDO preset already at defaults"), 1800);
         return;
     }
     pushDiscreteUndo();
@@ -4075,7 +4369,7 @@ void MainWindow::resetMoriyamaPreset()
     m_syncingUi = false;
     rebuildImage(false);
     updateActionStates();
-    showToast(QStringLiteral("Moriyama preset restored"), 1800);
+    showToast(QStringLiteral("DAIDO preset restored"), 1800);
 }
 
 // ===========================================================================
@@ -4872,10 +5166,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         return false;
     }
     if (key == Qt::Key_C && !shift) {
-        if (m_cropMode)
+        if (m_cropMode) {
             exitCropMode(true);
-        else
+        } else {
+            if (m_cropSection)
+                m_cropSection->setExpanded(true);
             enterCropMode();
+        }
         return true;
     }
     if (key == Qt::Key_R) {
