@@ -19,8 +19,20 @@
 
 #include <algorithm>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(__GLIBC__)
+    // Large transient image buffers (full-res geometry/ROI and 1920x1440
+    // proxy previews) should use mmap so freeing them returns pages to the OS
+    // immediately even when they were allocated in a worker thread. The
+    // threshold is fixed (glibc disables its dynamic threshold adjustment),
+    // preventing freed 30 MB buffers from lingering in per-thread arenas.
+    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+#endif
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QApplication app(argc, argv);
 
@@ -28,7 +40,7 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com"));
     QCoreApplication::setApplicationName(QStringLiteral("cutting-floor"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Cutting Floor"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("1.7.0"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.7.1"));
     QGuiApplication::setDesktopFileName(QStringLiteral("cutting-floor"));
 
     // Bound global decode/pixmap caches to keep memory predictable on 16 GB

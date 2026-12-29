@@ -40,21 +40,46 @@ ImageCanvas::ImageCanvas(QWidget* parent)
 
 void ImageCanvas::setImage(const QImage& image)
 {
+    setImage(image, image.size());
+}
+
+void ImageCanvas::setImage(const QImage& image, const QSize& documentSize)
+{
     m_image = image;
     if (m_image.isNull()) {
+        m_documentSize = QSize();
         m_scaledBackdrop = QPixmap();
         m_scaledBackdropValid = false;
-    }
-    if (!m_image.isNull()) {
-        if (m_fitMode) {
-            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
-        } else if (m_center.isNull()) {
-            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
-        }
+    } else {
+        m_documentSize = (documentSize.isValid() && !documentSize.isEmpty())
+            ? documentSize : m_image.size();
+        if (m_fitMode || m_center.isNull())
+            m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
         clampCenter();
     }
+    // A new base buffer always invalidates any previous full-res overlay;
+    // MainWindow re-attaches the matching ROI after updating the base image.
+    m_detailImage = QImage();
+    m_detailDocRect = QRect();
+    m_detailValid = false;
     updateHoverCursor(mapFromGlobal(QCursor::pos()));
     notifyZoom();
+    update();
+}
+
+void ImageCanvas::setDetailImage(const QImage& detail, const QRect& documentRect)
+{
+    if (detail.isNull() || documentRect.isEmpty()) {
+        if (!m_detailValid && m_detailImage.isNull())
+            return;
+        m_detailImage = QImage();
+        m_detailDocRect = QRect();
+        m_detailValid = false;
+    } else {
+        m_detailImage = detail;
+        m_detailDocRect = documentRect;
+        m_detailValid = true;
+    }
     update();
 }
 
@@ -68,53 +93,106 @@ void ImageCanvas::resetView()
 {
     m_fitMode = true;
     m_zoom = 1.0;
-    if (!m_image.isNull())
-        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    if (!m_image.isNull() && !m_documentSize.isEmpty())
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     else
         m_center = QPointF();
     m_panning = false;
     updateHoverCursor(mapFromGlobal(QCursor::pos()));
     notifyZoom();
+    emit viewChanged();
     update();
 }
 
-double ImageCanvas::fitScale() const
+double ImageCanvas::deviceScale() const
 {
-    if (m_image.isNull())
+    const double dpr = devicePixelRatioF();
+    return (dpr > 0.0 && std::isfinite(dpr)) ? dpr : 1.0;
+}
+
+double ImageCanvas::fitPhysicalScale() const
+{
+    if (m_image.isNull() || m_documentSize.isEmpty())
         return 1.0;
-    // 10 px of pure black breathing room on every side in Fit mode.
+    // 10 logical px of pure black breathing room on every side in Fit mode.
     const double hPad = 10.0;
     const double vPad = 10.0;
     const double aw = std::max(1.0, width() - 2.0 * hPad);
     const double ah = std::max(1.0, height() - 2.0 * vPad);
-    const double sx = aw / m_image.width();
-    const double sy = ah / m_image.height();
+    const double dpr = deviceScale();
+    // Physical screen pixels per original document pixel.
+    const double sx = (aw * dpr) / m_documentSize.width();
+    const double sy = (ah * dpr) / m_documentSize.height();
     // Fit shrinks large images, but does not blow up small ones past 100%.
     return std::clamp(std::min({sx, sy, 1.0}), 0.01, 1.0);
 }
 
-double ImageCanvas::currentScale() const
+double ImageCanvas::physicalScale() const
 {
-    return m_fitMode ? fitScale() : m_zoom;
+    return m_fitMode ? fitPhysicalScale() : m_zoom;
+}
+
+double ImageCanvas::logicalScale() const
+{
+    return physicalScale() / deviceScale();
 }
 
 QRectF ImageCanvas::imageRect() const
 {
-    if (m_image.isNull())
+    if (m_image.isNull() || m_documentSize.isEmpty())
         return QRectF();
-    const double s = currentScale();
-    const double sw = m_image.width() * s;
-    const double sh = m_image.height() * s;
+    const double s = logicalScale();
+    const double sw = m_documentSize.width() * s;
+    const double sh = m_documentSize.height() * s;
     QPointF c = m_center;
     if (m_fitMode || c.isNull())
-        c = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        c = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     return QRectF(width() / 2.0 - c.x() * s, height() / 2.0 - c.y() * s, sw, sh);
+}
+
+QRectF ImageCanvas::documentRectToWidget(const QRectF& documentRect) const
+{
+    if (m_image.isNull() || m_documentSize.isEmpty() || documentRect.isEmpty())
+        return QRectF();
+    const QRectF ir = imageRect();
+    const double s = logicalScale();
+    return QRectF(ir.left() + documentRect.left() * s,
+                  ir.top() + documentRect.top() * s,
+                  documentRect.width() * s, documentRect.height() * s);
+}
+
+QRect ImageCanvas::visibleDocumentRect() const
+{
+    if (m_image.isNull() || m_documentSize.isEmpty())
+        return QRect();
+    const QRectF ir = imageRect();
+    const QRectF vis = ir.intersected(QRectF(rect()));
+    if (vis.width() <= 0.0 || vis.height() <= 0.0)
+        return QRect();
+    const double s = logicalScale();
+    if (s <= 0.0)
+        return QRect();
+    const double x0 = (vis.left() - ir.left()) / s;
+    const double y0 = (vis.top() - ir.top()) / s;
+    const double x1 = (vis.right() - ir.left()) / s;
+    const double y1 = (vis.bottom() - ir.top()) / s;
+    const int W = m_documentSize.width();
+    const int H = m_documentSize.height();
+    int sx = static_cast<int>(std::floor(std::clamp(x0, 0.0, double(W))));
+    int sy = static_cast<int>(std::floor(std::clamp(y0, 0.0, double(H))));
+    int ex = static_cast<int>(std::ceil(std::clamp(x1, 0.0, double(W))));
+    int ey = static_cast<int>(std::ceil(std::clamp(y1, 0.0, double(H))));
+    sx = std::clamp(sx, 0, std::max(0, W - 1));
+    sy = std::clamp(sy, 0, std::max(0, H - 1));
+    ex = std::clamp(ex, sx + 1, W);
+    ey = std::clamp(ey, sy + 1, H);
+    return QRect(sx, sy, ex - sx, ey - sy);
 }
 
 QPointF ImageCanvas::widgetToImage(const QPointF& pos) const
 {
     const QRectF ir = imageRect();
-    const double s = currentScale();
+    const double s = logicalScale();
     if (s <= 0.0)
         return QPointF();
     return QPointF((pos.x() - ir.left()) / s, (pos.y() - ir.top()) / s);
@@ -122,17 +200,19 @@ QPointF ImageCanvas::widgetToImage(const QPointF& pos) const
 
 void ImageCanvas::clampCenter()
 {
-    if (m_image.isNull())
+    if (m_image.isNull() || m_documentSize.isEmpty())
         return;
     if (m_fitMode) {
-        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
         return;
     }
-    const double s = currentScale();
+    const double s = logicalScale();
+    if (s <= 0.0)
+        return;
     const double halfW = width() / (2.0 * s);
     const double halfH = height() / (2.0 * s);
-    const double iw = m_image.width();
-    const double ih = m_image.height();
+    const double iw = m_documentSize.width();
+    const double ih = m_documentSize.height();
     if (iw <= 2.0 * halfW)
         m_center.setX(iw / 2.0);
     else
@@ -151,25 +231,27 @@ void ImageCanvas::notifyZoom()
 void ImageCanvas::setFitMode()
 {
     m_fitMode = true;
-    if (!m_image.isNull())
-        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    if (!m_image.isNull() && !m_documentSize.isEmpty())
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     m_panning = false;
     updateHoverCursor(mapFromGlobal(QCursor::pos()));
     notifyZoom();
+    emit viewChanged();
     update();
 }
 
 void ImageCanvas::setActualSize()
 {
     if (m_fitMode || m_center.isNull()) {
-        if (!m_image.isNull())
-            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        if (!m_image.isNull() && !m_documentSize.isEmpty())
+            m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     }
     m_fitMode = false;
-    m_zoom = 1.0;
+    m_zoom = 1.0; // 100% == one original pixel per physical screen pixel
     clampCenter();
     updateHoverCursor(mapFromGlobal(QCursor::pos()));
     notifyZoom();
+    emit viewChanged();
     update();
 }
 
@@ -199,12 +281,12 @@ QRectF ImageCanvas::screenCropRect() const
 
 QRectF ImageCanvas::fitLargestCentered(double aspect, const QPointF& around) const
 {
-    if (m_image.isNull() || aspect <= 0.0)
+    if (m_image.isNull() || m_documentSize.isEmpty() || aspect <= 0.0)
         return QRectF(0.0, 0.0, 1.0, 1.0);
-    const double imgAspect = double(m_image.width()) / double(m_image.height());
+    const double imgAspect = double(m_documentSize.width()) / double(m_documentSize.height());
     if (std::abs(aspect - imgAspect) / imgAspect < 0.004)
         return QRectF(0.0, 0.0, 1.0, 1.0);
-    const double rN = aspect * double(m_image.height()) / double(m_image.width());
+    const double rN = aspect * double(m_documentSize.height()) / double(m_documentSize.width());
     double w, h;
     if (rN <= 1.0) {
         w = rN;
@@ -230,8 +312,8 @@ void ImageCanvas::setCropMode(bool enabled, const QRectF& currentCropNormalized)
         m_levelDragging = false;
         m_fitMode = true;
         m_zoom = 1.0;
-        if (!m_image.isNull())
-            m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        if (!m_image.isNull() && !m_documentSize.isEmpty())
+            m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
         notifyZoom();
         setCursor(Qt::ArrowCursor);
     } else {
@@ -243,8 +325,9 @@ void ImageCanvas::setCropMode(bool enabled, const QRectF& currentCropNormalized)
 void ImageCanvas::setCropAspect(double aspect)
 {
     m_cropAspect = std::max(0.0, aspect);
-    if (m_cropMode && !m_image.isNull() && m_cropAspect > 0.0) {
-        const double cur = (m_cropNorm.width() * m_image.width()) / (m_cropNorm.height() * m_image.height());
+    if (m_cropMode && !m_image.isNull() && !m_documentSize.isEmpty() && m_cropAspect > 0.0) {
+        const double cur = (m_cropNorm.width() * m_documentSize.width())
+                         / (m_cropNorm.height() * m_documentSize.height());
         if (std::abs(cur - m_cropAspect) / m_cropAspect > 0.01)
             m_cropNorm = fitLargestCentered(m_cropAspect, m_cropNorm.center());
         emit cropChanged();
@@ -256,8 +339,8 @@ void ImageCanvas::resetCropRect()
 {
     m_cropNorm = QRectF(0.0, 0.0, 1.0, 1.0);
     m_cropAspect = 0.0;
-    if (!m_image.isNull())
-        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+    if (!m_image.isNull() && !m_documentSize.isEmpty())
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     emit cropChanged();
     update();
 }
@@ -376,17 +459,18 @@ void ImageCanvas::updateHoverCursor(const QPointF& widgetPos)
         setCursor(Qt::ClosedHandCursor);
         return;
     }
-    const double s = currentScale();
+    const double s = logicalScale();
     const bool canPan = !m_fitMode
-        && (!m_image.isNull())
-        && (m_image.width() * s > width() + 0.5 || m_image.height() * s > height() + 0.5);
+        && (!m_image.isNull()) && !m_documentSize.isEmpty()
+        && (m_documentSize.width() * s > width() + 0.5
+            || m_documentSize.height() * s > height() + 0.5);
     setCursor(canPan ? Qt::OpenHandCursor : Qt::ArrowCursor);
 }
 
 QRectF ImageCanvas::rectFromAnchor(const QPointF& anchor, const QPointF& pos,
                                    double aspect, double minW, double minH) const
 {
-    if (m_image.isNull())
+    if (m_image.isNull() || m_documentSize.isEmpty())
         return m_dragStartRect;
     const double ax = clamp01(anchor.x());
     const double ay = clamp01(anchor.y());
@@ -402,7 +486,7 @@ QRectF ImageCanvas::rectFromAnchor(const QPointF& anchor, const QPointF& pos,
         w = std::clamp(std::abs(dx), std::min(minW, maxW), maxW);
         h = std::clamp(std::abs(dy), std::min(minH, maxH), maxH);
     } else {
-        const double rN = aspect * double(m_image.height()) / double(m_image.width());
+        const double rN = aspect * double(m_documentSize.height()) / double(m_documentSize.width());
         const double reqW = std::abs(dx);
         const double reqH = std::abs(dy);
         h = std::max(reqH, reqW / rN);
@@ -421,8 +505,8 @@ void ImageCanvas::applyCropResize(const QPointF& pn)
     if (m_image.isNull() || !m_draggingCrop)
         return;
 
-    const double imgW = m_image.width();
-    const double imgH = m_image.height();
+    const double imgW = m_documentSize.width();
+    const double imgH = m_documentSize.height();
     const double minW = std::max(0.025, 44.0 / imgW);
     const double minH = std::max(0.025, 44.0 / imgH);
     const QRectF s = m_dragStartRect;
@@ -551,34 +635,59 @@ void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
     }
 
     const QRectF ir = imageRect();
-    if (m_fitMode && ir.width() >= 1.0 && ir.height() >= 1.0) {
-        const qreal dpr = devicePixelRatioF() > 0.0 ? devicePixelRatioF() : 1.0;
-        const QSize physical(std::max(1, static_cast<int>(std::lround(ir.width() * dpr))),
-                             std::max(1, static_cast<int>(std::lround(ir.height() * dpr))));
-        const qint64 key = m_image.cacheKey();
-        if (!m_scaledBackdropValid || m_scaledBackdropKey != key || m_scaledBackdropSize != physical) {
-            QImage scaled = m_image.scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            if (!scaled.isNull()) {
-                scaled.setDevicePixelRatio(dpr);
-                m_scaledBackdrop = QPixmap::fromImage(scaled);
-                if (!m_scaledBackdrop.isNull()) {
-                    m_scaledBackdrop.setDevicePixelRatio(dpr);
-                    m_scaledBackdropKey = key;
-                    m_scaledBackdropSize = physical;
-                    m_scaledBackdropValid = true;
+    const double physScale = physicalScale();
+    const QRect visDoc = visibleDocumentRect();
+    const bool detailUsable = m_detailValid && !m_detailImage.isNull() && !m_detailDocRect.isEmpty();
+    const bool detailCoversView = detailUsable && !visDoc.isEmpty()
+        && m_detailDocRect.contains(visDoc);
+    const bool crisp1to1 = std::abs(physScale - 1.0) < 1e-4;
+    const bool nearestEnlarge = physScale >= 3.0;
+
+    if (!detailCoversView) {
+        if (m_fitMode && ir.width() >= 1.0 && ir.height() >= 1.0) {
+            const qreal dpr = deviceScale();
+            const QSize physical(std::max(1, static_cast<int>(std::lround(ir.width() * dpr))),
+                                 std::max(1, static_cast<int>(std::lround(ir.height() * dpr))));
+            const qint64 key = m_image.cacheKey();
+            if (!m_scaledBackdropValid || m_scaledBackdropKey != key || m_scaledBackdropSize != physical) {
+                QImage scaled = m_image.scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                if (!scaled.isNull()) {
+                    scaled.setDevicePixelRatio(dpr);
+                    m_scaledBackdrop = QPixmap::fromImage(scaled);
+                    if (!m_scaledBackdrop.isNull()) {
+                        m_scaledBackdrop.setDevicePixelRatio(dpr);
+                        m_scaledBackdropKey = key;
+                        m_scaledBackdropSize = physical;
+                        m_scaledBackdropValid = true;
+                    }
                 }
             }
-        }
-        if (m_scaledBackdropValid) {
-            p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-            p.drawPixmap(ir.topLeft(), m_scaledBackdrop);
+            if (m_scaledBackdropValid) {
+                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+                p.drawPixmap(ir.topLeft(), m_scaledBackdrop);
+            } else {
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.drawImage(ir, m_image);
+            }
         } else {
-            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            // Proxy preview underneath; smooth while waiting for the ROI,
+            // but show a full-resolution base pixel-crisp at 1:1.
+            const bool baseHasNeededRes = m_image.width() + 0.5 >= m_documentSize.width() * physScale
+                && m_image.height() + 0.5 >= m_documentSize.height() * physScale;
+            p.setRenderHint(QPainter::SmoothPixmapTransform,
+                            !(nearestEnlarge || (crisp1to1 && baseHasNeededRes)));
             p.drawImage(ir, m_image);
         }
-    } else {
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.drawImage(ir, m_image);
+    }
+
+    if (detailUsable) {
+        const QRectF dr = documentRectToWidget(QRectF(m_detailDocRect));
+        if (dr.isValid()) {
+            // 1:1 pixel-perfect and >=300% pixel inspection use nearest; normal
+            // fractional zooms (e.g. 127%) use bilinear like a good viewer.
+            p.setRenderHint(QPainter::SmoothPixmapTransform, !(crisp1to1 || nearestEnlarge));
+            p.drawImage(dr, m_detailImage, QRectF(m_detailImage.rect()));
+        }
     }
 
     if (m_pickMode == PickMode::Level && m_levelDragging) {
@@ -587,8 +696,8 @@ void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
         };
         const QPointF a = toWidget(m_levelStartNorm);
         const QPointF b = toWidget(m_levelCurrentNorm);
-        const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_image.width();
-        const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_image.height();
+        const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_documentSize.width();
+        const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_documentSize.height();
         double angle = std::atan2(dy, dx) * kRadToDeg;
         if (angle > 90.0)
             angle -= 180.0;
@@ -692,10 +801,11 @@ void ImageCanvas::resizeEvent(QResizeEvent* event)
     if (m_image.isNull())
         return;
     if (m_fitMode)
-        m_center = QPointF(m_image.width() / 2.0, m_image.height() / 2.0);
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
     else
         clampCenter();
     notifyZoom();
+    emit viewChanged();
 }
 
 void ImageCanvas::mousePressEvent(QMouseEvent* event)
@@ -713,7 +823,8 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
             return;
         }
         const QPointF img = widgetToImage(pos);
-        m_levelStartNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+        m_levelStartNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                                   clamp01(img.y() / m_documentSize.height()));
         m_levelCurrentNorm = m_levelStartNorm;
         m_levelStartWidget = m_levelCurrentWidget = pos;
         m_levelDragging = true;
@@ -724,9 +835,13 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
 
     if (m_pickMode != PickMode::None && event->button() == Qt::LeftButton) {
         const QPointF img = widgetToImage(pos);
-        const double nx = img.x() / m_image.width();
-        const double ny = img.y() / m_image.height();
+        if (m_documentSize.isEmpty())
+            return;
+        const double nx = img.x() / m_documentSize.width();
+        const double ny = img.y() / m_documentSize.height();
         if (nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0) {
+            // Sample the displayed preview at the normalized position; all
+            // consumers only need normalized coordinates for the pipeline.
             const int px = std::clamp(int(std::floor(nx * m_image.width())), 0, m_image.width() - 1);
             const int py = std::clamp(int(std::floor(ny * m_image.height())), 0, m_image.height() - 1);
             const QColor c = m_image.pixelColor(px, py);
@@ -745,7 +860,8 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
             return;
         }
         const QPointF img = widgetToImage(pos);
-        m_pressNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+        m_pressNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                              clamp01(img.y() / m_documentSize.height()));
         m_pressWidgetPos = pos;
         m_dragStartRect = m_cropNorm;
         m_dragMoved = false;
@@ -765,9 +881,10 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
     }
 
     if (event->button() == Qt::LeftButton) {
-        const double s = currentScale();
+        const double s = logicalScale();
         const bool canPan = !m_fitMode
-            && (m_image.width() * s > width() + 0.5 || m_image.height() * s > height() + 0.5);
+            && (m_documentSize.width() * s > width() + 0.5
+                || m_documentSize.height() * s > height() + 0.5);
         if (canPan) {
             m_panning = true;
             m_lastPanPos = pos;
@@ -789,7 +906,8 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
         if (m_levelDragging) {
             const QRectF ir = imageRect();
             const QPointF img = widgetToImage(pos);
-            m_levelCurrentNorm = QPointF(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+            m_levelCurrentNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                                         clamp01(img.y() / m_documentSize.height()));
             m_levelCurrentWidget = QPointF(std::clamp(pos.x(), ir.left(), ir.right()),
                                            std::clamp(pos.y(), ir.top(), ir.bottom()));
             update();
@@ -801,11 +919,14 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
     if (m_panning) {
         const QPointF delta = pos - m_lastPanPos;
         m_lastPanPos = pos;
-        const double s = currentScale();
+        const double s = logicalScale();
         if (s > 0.0) {
+            const QPointF before = m_center;
             m_center -= delta / s;
             clampCenter();
             update();
+            if (m_center != before)
+                emit viewChanged();
         }
         event->accept();
         return;
@@ -816,7 +937,8 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
             m_dragMoved = true;
         if (m_dragMoved) {
             const QPointF img = widgetToImage(pos);
-            const QPointF pn(clamp01(img.x() / m_image.width()), clamp01(img.y() / m_image.height()));
+            const QPointF pn(clamp01(img.x() / m_documentSize.width()),
+                             clamp01(img.y() / m_documentSize.height()));
             applyCropResize(pn);
         }
         event->accept();
@@ -836,8 +958,8 @@ void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
     if (m_pickMode == PickMode::Level) {
         if (m_levelDragging) {
             m_levelDragging = false;
-            const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_image.width();
-            const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_image.height();
+            const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_documentSize.width();
+            const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_documentSize.height();
             if (std::hypot(dx, dy) >= 12.0) {
                 const double angle = std::atan2(dy, dx) * kRadToDeg;
                 emit levelLinePicked(m_levelStartNorm, m_levelCurrentNorm, angle);
@@ -902,23 +1024,28 @@ void ImageCanvas::wheelEvent(QWheelEvent* event)
     }
     const double steps = std::clamp(delta / 120.0, -4.0, 4.0);
     const double factor = std::pow(1.18, steps);
-    const double oldScale = currentScale();
-    const double newScale = std::clamp(oldScale * factor, 0.05, 8.0);
-    if (std::abs(newScale - oldScale) < 1e-5) {
+    // Zoom factors are physical screen pixels per original pixel.
+    const double oldPhys = physicalScale();
+    const double newPhys = std::clamp(oldPhys * factor, 0.05, 8.0);
+    if (std::abs(newPhys - oldPhys) < 1e-5) {
         event->accept();
         return;
     }
     const QPointF pos = event->position();
     const QRectF oldRect = imageRect();
-    const QPointF imgBefore((pos.x() - oldRect.left()) / oldScale, (pos.y() - oldRect.top()) / oldScale);
+    const double oldLogical = logicalScale();
+    const double newLogical = newPhys / deviceScale();
+    const QPointF imgBefore((pos.x() - oldRect.left()) / oldLogical,
+                            (pos.y() - oldRect.top()) / oldLogical);
 
     m_fitMode = false;
-    m_zoom = newScale;
+    m_zoom = newPhys;
     const QPointF viewCenter(width() / 2.0, height() / 2.0);
-    m_center = imgBefore - (pos - viewCenter) / newScale;
+    m_center = imgBefore - (pos - viewCenter) / newLogical;
     clampCenter();
     updateHoverCursor(pos);
     notifyZoom();
+    emit viewChanged();
     update();
     event->accept();
 }

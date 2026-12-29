@@ -3532,6 +3532,101 @@ static void testPerformance()
     CHECK(geo.size() == perf.size());
 }
 
+static void testColorRegion()
+{
+    section("ROI colour / DAIDO render parity");
+    const QImage base = makeNoiseGradient(167, 113);
+    QImage geom = IP::applyGeometry(base, EditParams{}, true);
+    CHECK(geom.size() == QSize(167, 113));
+
+    EditParams color;
+    color.brightness = 14;
+    color.contrast = 22;
+    color.highlights = -25;
+    color.shadows = 18;
+    color.temp = -12;
+    color.tint = 9;
+    color.blackPoint = 3;
+    color.whitePoint = 96;
+    color.saturation = 18;
+    color.vibrance = 25;
+    color.colorCyan = -7;
+    color.colorGreen = 5;
+    color.colorRed = -9;
+    color.chromaDenoise = 45;
+    color.defringe = 35;
+    const QImage fullColor = IP::applyColor(geom, color, 1.0);
+
+    const QRect colorRois[] = {
+        QRect(0, 0, 167, 113),
+        QRect(37, 29, 53, 41),
+        QRect(0, 0, 41, 29),
+        QRect(126, 84, 41, 29),
+        QRect(160, 107, 30, 20),
+        QRect(-20, -15, 40, 35),
+    };
+    for (const QRect& r : colorRois) {
+        const QRect clamped = r.intersected(geom.rect());
+        const QImage roi = IP::applyColorRegion(geom, color, r, 1.0);
+        CHECK(roi.size() == clamped.size());
+        if (!roi.isNull() && !clamped.isEmpty())
+            CHECK(sameRgbBytes(roi, fullColor.copy(clamped)));
+    }
+    CHECK(IP::applyColorRegion(geom, color, QRect(-20, -20, 10, 10)).isNull());
+    CHECK(IP::applyColorRegion(geom, color, QRect(200, 200, 10, 10)).isNull());
+    CHECK(IP::applyColorRegion(QImage(), color, QRect(0, 0, 10, 10)).isNull());
+
+    // Defringe-only and chroma-only halos are checked independently too.
+    EditParams onlyChroma;
+    onlyChroma.chromaDenoise = 70;
+    const QImage fullChroma = IP::applyColor(geom, onlyChroma, 1.0);
+    const QImage chromaRoi = IP::applyColorRegion(geom, onlyChroma, QRect(37, 29, 53, 41), 1.0);
+    CHECK(sameRgbBytes(chromaRoi, fullChroma.copy(QRect(37, 29, 53, 41))));
+
+    EditParams onlyDefringe;
+    onlyDefringe.defringe = 70;
+    const QImage fullDefringe = IP::applyColor(geom, onlyDefringe, 1.0);
+    const QImage defringeRoi = IP::applyColorRegion(geom, onlyDefringe, QRect(37, 29, 53, 41), 1.0);
+    CHECK(sameRgbBytes(defringeRoi, fullDefringe.copy(QRect(37, 29, 53, 41))));
+
+    // Moriyama/DAIDO grain lattice must stay anchored at the full image
+    // origin, otherwise panning the ROI visibly shifts the film grain.
+    EditParams bw;
+    bw.bw = true;
+    bw.brightness = 8;
+    bw.contrast = 15;
+    bw.temp = 7;
+    bw.tint = -4;
+    bw.bwCrush = 60;
+    bw.bwGrain = 42;
+    bw.bwGrainSize = 55;
+    bw.bwFilter = 1;
+    for (double grainScale : {1.0, 1.9, 3.0}) {
+        const QImage fullBw = IP::applyColor(geom, bw, grainScale);
+        const QRect bwRois[] = {
+            QRect(0, 0, 167, 113),
+            QRect(37, 29, 53, 41),
+            QRect(0, 0, 41, 29),
+            QRect(126, 84, 41, 29),
+            QRect(160, 107, 30, 20),
+            QRect(-20, -15, 40, 35),
+        };
+        for (const QRect& r : bwRois) {
+            const QRect clamped = r.intersected(geom.rect());
+            const QImage roi = IP::applyColorRegion(geom, bw, r, grainScale);
+            CHECK(roi.size() == clamped.size());
+            if (!roi.isNull() && !clamped.isEmpty())
+                CHECK(sameRgbBytes(roi, fullBw.copy(clamped)));
+        }
+    }
+
+    // Neutral colour path is a shallow byte copy of the geometry region.
+    EditParams neutral;
+    const QImage neutralRoi = IP::applyColorRegion(geom, neutral, QRect(5, 7, 23, 31), 1.0);
+    CHECK(neutralRoi.size() == QSize(23, 31));
+    CHECK(sameRgbBytes(neutralRoi, geom.copy(QRect(5, 7, 23, 31))));
+}
+
 // ---------------------------------------------------------------------------
 
 int main(int argc, char** argv)
@@ -3559,6 +3654,7 @@ int main(int argc, char** argv)
     testNonJpegAndCorrupt();
     testColorControls();
     testOptimizedEdges();
+    testColorRegion();
     testPerformance();
 
     std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

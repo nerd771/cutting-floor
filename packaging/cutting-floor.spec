@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.7.0
+Version:        1.7.1
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor with collapsible sections and a DAIDO preset
+Summary:        Fast frameless darkroom photo editor with exact 1:1 zoom, collapsible sections and a DAIDO preset
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -72,6 +72,17 @@ inside PRESETS as the compact DAIDO card with its own toggle and parameters.
 Preset activation, section resets, per-section dirty indicators and C/B
 hotkey auto-expansion/scroll are all event-driven with no timers, keeping
 the idle profile at zero periodic wakeups.
+Cutting Floor 1.7.1 fixes DEVELOP magnification quality: the zoom percentage
+and 1:1 button are now relative to the real oriented/cropped original pixels
+(1:1 == one image pixel per physical screen pixel, DPI-aware), instead of the
+1920 px proxy. A lazy single active-frame full-resolution geometry buffer plus
+a processed viewport ROI overlay keeps 100%/127% views crisp like Gwenview;
+the proxy remains for Fit and instant slider drags, with an 80 ms single-shot
+debounce before the sharp ROI swap. Large buffers use a fixed 4 MB mmap
+threshold so returning to Fit/another frame/TABLE frees RSS immediately.
+Proxy JPEG decoding now chooses a DCT source >= 1.5x target (>= 2048 px for
+image proxies) before smooth downsampling; non-JPEG proxies decode full then
+smooth-scale. Hold-Space Quick Look is verified at 1920 px DCT + smooth.
 
 %prep
 %autosetup
@@ -97,6 +108,25 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.1-1
+- Honest DEVELOP zoom: percentages and 1:1 are relative to real oriented,
+  cropped/rotated original dimensions (physical screen pixels via
+  devicePixelRatio) instead of the 1920 px proxy
+- Add lazy active-frame full-resolution geometry buffer + viewport ROI colour
+  render using the existing optimized pipeline; spatial-filter halos and the
+  DAIDO grain lattice are pixel-identical to the full-frame result
+- Proxy preview stays instant during slider drags/Fit; an 80 ms single-shot
+  debounce renders the sharp ROI (~90-110 ms total on 10 MP), 1:1 decode+ROI
+  swap ~70-90 ms; crop/rotate/straighten rebuild geometry in the background
+- Hard memory control: fixed 4 MB glibc mmap threshold returns large buffers
+  immediately; activeFullRes/ROI dropped on Fit/frame/TABLE with malloc_trim;
+  no full-res buffers for neighbours; engine ROI parity tests added (1873
+  total checks); idle remains 0% with zero periodic timers
+- Proxy quality: JPEG DCT source >= 1.5x target (and >= 2048 px for image
+  proxies) before SmoothTransformation downsample; non-JPEG proxies decode
+  full then smooth-scale; FasterTransformation remains unused
+- Verify Hold-Space Quick Look 1920 px smooth preview; bump version to 1.7.1
+
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.0-1
 - Add lightweight event-driven CollapsibleSection widget (no animations, no
   timers): 29 px header, ▾/▸ indicator, #1C1C1C divider, right-side quick

@@ -6,6 +6,7 @@
 
 #include <QColor>
 #include <QImage>
+#include <QRect>
 #include <QRectF>
 #include <QSize>
 
@@ -24,6 +25,14 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
 
 // Convenience: applyGeometry + applyColor.
 QImage process(const QImage& base, const EditParams& p, bool applyCrop = true, double grainScale = 1.0);
+
+// Colour/DAIDO render of one region of a full-resolution geometry image.
+// `roi` is in geometry-image pixels; the result is the clamped ROI at the same
+// coordinates (empty if disjoint). Spatial filters get an exact internal halo
+// and the Moriyama grain lattice stays anchored to the full image, so an ROI
+// is pixel-identical to cropping the corresponding `applyColor()` result.
+QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
+                        const QRect& roi, double grainScale = 1.0);
 
 // 256-bin histogram of RGB channels and Rec.709 luma, with clipping fractions
 // (luma <= 1 counts as crushed black, luma >= 254 as blown highlight).

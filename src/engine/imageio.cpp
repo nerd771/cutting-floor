@@ -346,11 +346,21 @@ RawJpeg decodeJpegScaledRaw(const QString& path, int maxDim)
                         tw = std::min(tw, maxDim);
                     else
                         th = std::min(th, maxDim);
+                    // Decode at least 1.5x the final proxy size (and at
+                    // least 2048 px for image-sized proxies, never beyond the
+                    // source) before a high-quality smooth downsample. This
+                    // avoids DCT aliasing in Fit/Quick Look while keeping the
+                    // cached proxy itself at the same bounded dimensions.
+                    const int targetLong = std::max(tw, th);
+                    const int qualityFloor = maxDim >= 1024 ? 2048 : 0;
+                    const int minDecodeLong = std::min(
+                        longSide, std::max(qualityFloor,
+                                           static_cast<int>(std::ceil(targetLong * 1.5))));
                     first = 8;
                     for (int cand = 1; cand <= 8; ++cand) {
                         const int dw = (w * cand + 7) / 8;
                         const int dh = (h * cand + 7) / 8;
-                        if (dw >= tw && dh >= th) {
+                        if (std::max(dw, dh) >= minDecodeLong) {
                             first = cand;
                             break;
                         }
@@ -529,16 +539,9 @@ QImage decodeWithQt(const QString& path, int maxDim, int exifOrientation, QSize*
     if (rawSizeOut)
         *rawSizeOut = raw;
 
-    if (maxDim > 0 && raw.isValid() && !raw.isEmpty()) {
-        const int longSide = std::max(raw.width(), raw.height());
-        if (longSide > maxDim) {
-            const double s = static_cast<double>(maxDim) / static_cast<double>(longSide);
-            const int tw = std::max(1, static_cast<int>(std::lround(raw.width() * s)));
-            const int th = std::max(1, static_cast<int>(std::lround(raw.height() * s)));
-            reader.setScaledSize(QSize(tw, th));
-        }
-    }
-
+    // Non-JPEG formats are decoded at full source resolution first, then
+    // downsampled with Qt's high-quality smooth filter. This avoids the
+    // handler-specific aliasing of setScaledSize() for proxies/thumbnails.
     QImage img = reader.read();
     if (img.isNull()) {
         if (error) {

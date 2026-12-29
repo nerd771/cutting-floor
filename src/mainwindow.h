@@ -17,6 +17,7 @@
 #include <QMutex>
 #include <QPoint>
 #include <QPointF>
+#include <QRect>
 #include <QSet>
 #include <QStringList>
 
@@ -57,6 +58,14 @@ struct FolderScanResult {
 struct FrameLoadResult {
     int serial = 0;
     cf::LoadedFrame frame;
+};
+
+struct FullGeomResult {
+    quint64 generation = 0;
+    QString path;
+    cf::EditParams geomParams;
+    QImage image;
+    QString error;
 };
 
 // Per-photo editing session kept in memory for the lifetime of the app, keyed
@@ -132,6 +141,22 @@ private:
     void onIdleTrim();
     void updatePreloadState();
     void releaseDevelopFrame();
+
+    // --- honest zoom / lazy full-resolution viewport ROI ---
+    QSize displayDocumentSize() const;
+    bool needsFullResForCurrentView() const;
+    void onCanvasViewChanged();
+    void ensureFullResForCurrentView();
+    void scheduleDetailAfterEdit();
+    void onDetailDebounceTimeout();
+    void startFullGeomJob(const cf::EditParams& geomParams);
+    void handleFullGeomFinished(FullGeomResult res);
+    void requestDetailRender();
+    void launchDetailJob(const QRect& roi);
+    void handleDetailFinished(quint64 generation, const QRect& roi,
+                              const cf::EditParams& params, QImage tile);
+    void invalidateDetailOverlay();
+    void releaseActiveFullRes(bool trim);
 
     // --- folder / frame browsing ---
     void openPath(const QString& path);
@@ -389,8 +414,26 @@ private:
     QTimer* m_thumbTimer = nullptr;
     QTimer* m_renderTimer = nullptr;
     QTimer* m_idleTrimTimer = nullptr;
+    QTimer* m_detailDebounceTimer = nullptr;
     bool m_renderPending = false;
     bool m_pendingGeometryDirty = false;
+
+    // One lazily decoded full-res geometry buffer for the active frame plus a
+    // processed viewport-sized ROI overlay; both are dropped on Fit/frame/TABLE.
+    QImage m_activeFullGeom;
+    cf::EditParams m_activeFullGeomParams;
+    bool m_activeFullGeomValid = false;
+    QImage m_detailImage;
+    QRect m_detailDocRect;
+    cf::EditParams m_detailParams;
+    bool m_detailValid = false;
+    quint64 m_fullGeomGeneration = 0;
+    quint64 m_detailGeneration = 0;
+    bool m_fullGeomJobActive = false;
+    bool m_fullGeomRequestPending = false;
+    bool m_detailJobActive = false;
+    bool m_detailRequestPending = false;
+    bool m_fullResFailed = false;
 
     // --- lazy page construction / deferred folder tree ---
     bool m_tableBuilt = false;

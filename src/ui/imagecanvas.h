@@ -4,6 +4,7 @@
 #include <QColor>
 #include <QImage>
 #include <QPixmap>
+#include <QRect>
 #include <QRectF>
 #include <QWidget>
 
@@ -14,18 +15,28 @@ public:
 
     explicit ImageCanvas(QWidget* parent = nullptr);
 
+    // Base image buffer (bounded proxy preview) mapped onto the full document
+    // coordinate space `documentSize` (oriented/cropped original pixels).
     void setImage(const QImage& image);
+    void setImage(const QImage& image, const QSize& documentSize);
+    // Optional sharp full-resolution ROI overlay in document pixel coordinates.
+    void setDetailImage(const QImage& detail, const QRect& documentRect);
+    bool hasDetailImage() const { return m_detailValid; }
+    QSize imageSize() const { return m_image.size(); }
+    QSize documentSize() const { return m_documentSize; }
+    bool hasImage() const { return !m_image.isNull(); }
     void setPlaceholderText(const QString& text);
     void resetView();
-    QSize imageSize() const { return m_image.size(); }
-    bool hasImage() const { return !m_image.isNull(); }
 
     void setFitMode();
     void setActualSize();
     void toggleFitActual();
     bool isFitMode() const { return m_fitMode; }
-    double currentScale() const;
-    double zoomPercent() const { return currentScale() * 100.0; }
+    // Physical screen pixels per original document pixel (1.0 == 100%).
+    double physicalScale() const;
+    double currentScale() const { return physicalScale(); }
+    double zoomPercent() const { return physicalScale() * 100.0; }
+    QRect visibleDocumentRect() const;
 
     void setCropMode(bool enabled, const QRectF& currentCropNormalized = QRectF(0.0, 0.0, 1.0, 1.0));
     bool isCropMode() const { return m_cropMode; }
@@ -41,6 +52,7 @@ public:
 
 signals:
     void zoomChanged(double percent, bool fit);
+    void viewChanged();
     void colorPicked(const QColor& displayedColor, double nx, double ny);
     // Emitted when the user finishes drawing a straighten/horizon reference
     // line on the photo (normalised image coordinates + angle in degrees,
@@ -62,8 +74,11 @@ protected:
 private:
     enum class Handle { None, Move, NewRect, TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left };
 
-    double fitScale() const;
+    double deviceScale() const;
+    double fitPhysicalScale() const;
+    double logicalScale() const;
     QRectF imageRect() const;
+    QRectF documentRectToWidget(const QRectF& documentRect) const;
     QPointF widgetToImage(const QPointF& pos) const;
     void clampCenter();
     void notifyZoom();
@@ -78,6 +93,10 @@ private:
     void drawThirds(QPainter& p, const QRectF& r, int alpha) const;
 
     QImage m_image;
+    QSize m_documentSize;
+    QImage m_detailImage;
+    QRect m_detailDocRect;
+    bool m_detailValid = false;
     mutable QPixmap m_scaledBackdrop;
     mutable qint64 m_scaledBackdropKey = 0;
     mutable QSize m_scaledBackdropSize;

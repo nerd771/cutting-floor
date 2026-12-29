@@ -962,7 +962,7 @@ void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
                          float gR, float gG, float gB,
                          const uchar* __restrict toneLut,
                          float toneIndexScale, float grainCoeff,
-                         float invCell, int nCols,
+                         float invCell, int nCols, int originX, int originY,
                          const MoriyamaGrainScratch& sc)
 {
     if (w <= 0 || h <= 0)
@@ -978,19 +978,26 @@ void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
     uchar* __restrict grayRow = sc.grayRow;
 
     // Horizontal lattice coordinate and smoothstep weight depend only on x.
+    // Reproduce the exact incremental gx the full-frame pass reaches at
+    // originX, then keep local lattice indices relative to that first cell so
+    // an ROI has bit-identical grain phase to the corresponding full frame.
+    float gxStart = 0.0f;
+    for (int k = 0; k < originX; ++k)
+        gxStart += invCell;
+    const int ixBase = static_cast<int>(gxStart);
     {
-        float gx = 0.0f;
+        float gx = gxStart;
         for (int x = 0; x < w; ++x, gx += invCell) {
-            const int ix = static_cast<int>(gx);
-            const float fx = gx - static_cast<float>(ix);
-            ixTable[x] = ix;
+            const int ixAbs = static_cast<int>(gx);
+            const float fx = gx - static_cast<float>(ixAbs);
+            ixTable[x] = ixAbs - ixBase;
             sxTable[x] = fx * fx * (3.0f - 2.0f * fx);
         }
     }
 
     int curIy = std::numeric_limits<int>::min();
     for (int y = 0; y < h; ++y) {
-        const float gy = static_cast<float>(y) * invCell;
+        const float gy = static_cast<float>(originY + y) * invCell;
         const int iy = static_cast<int>(gy);
         const float fy = gy - static_cast<float>(iy);
         if (iy != curIy) {
@@ -1001,13 +1008,13 @@ void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
                 float* __restrict ra = rowA;
                 const int ay = iy;
                 for (int j = 0; j < nCols; ++j)
-                    ra[j] = latticeNoise(j, ay);
+                    ra[j] = latticeNoise(ixBase + j, ay);
                 moriyamaHInterpRow(rowA, ixTable, sxTable, hA, w);
             }
             float* __restrict rb = rowB;
             const int by = iy + 1;
             for (int j = 0; j < nCols; ++j)
-                rb[j] = latticeNoise(j, by);
+                rb[j] = latticeNoise(ixBase + j, by);
             moriyamaHInterpRow(rowB, ixTable, sxTable, hB, w);
             curIy = iy;
         }
@@ -1042,7 +1049,8 @@ void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
     }
 }
 
-QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainScale)
+QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainScale,
+                         int originX = 0, int originY = 0)
 {
     const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
     const double contrast = std::clamp(p.contrast, -100, 100) / 100.0;
@@ -1153,7 +1161,7 @@ QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainSca
                             toneRow.data(), grayRow.data()};
     renderMoriyamaGrain(srcBits, dstBits, w, h, srcStride, dstStride,
                         gR, gG, gB, toneLut, toneIndexScale, grainCoeff,
-                        invCell, nCols, sc);
+                        invCell, nCols, originX, originY, sc);
     return out;
 }
 
@@ -1203,6 +1211,39 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
         return applyColorPath(src, p);
     }
     return applyMoriyamaPath(src, p, grainScale);
+}
+
+QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
+                        const QRect& roi, double grainScale)
+{
+    if (geometryImage.isNull() || geometryImage.width() <= 0 || geometryImage.height() <= 0)
+        return QImage();
+    const QRect bounds = geometryImage.rect();
+    const QRect target = roi.intersected(bounds);
+    if (target.isEmpty())
+        return QImage();
+    // Full frame: use the existing pass directly (also preserves the shallow
+    // no-op copy for neutral edits).
+    if (target == bounds)
+        return applyColor(geometryImage, p, grainScale);
+
+    // Spatial passes need a halo: chroma NR radius 3 (7-tap box) and defringe
+    // radius 1 (3x3 luminance range). The halo is cropped away afterwards.
+    const int margin = p.bw ? 0
+                            : ((p.chromaDenoise > 0 ? 3 : 0) + (p.defringe > 0 ? 1 : 0));
+    const QRect srcRect = target.adjusted(-margin, -margin, margin, margin).intersected(bounds);
+    const QImage patch = (srcRect == bounds) ? geometryImage : geometryImage.copy(srcRect);
+    QImage rendered;
+    if (!p.bw)
+        rendered = applyColorPath(patch, p);
+    else
+        rendered = applyMoriyamaPath(patch, p, grainScale, srcRect.x(), srcRect.y());
+    if (rendered.isNull())
+        return QImage();
+    if (srcRect == target)
+        return rendered;
+    const QPoint offset = target.topLeft() - srcRect.topLeft();
+    return rendered.copy(QRect(offset, target.size()));
 }
 
 QImage process(const QImage& base, const EditParams& p, bool applyCrop, double grainScale)

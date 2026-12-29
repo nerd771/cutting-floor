@@ -68,6 +68,9 @@ namespace {
 constexpr int kUndoLimit = 60;
 constexpr int kIdleTrimMs = 10000;
 constexpr int kRenderIntervalMs = 16;
+constexpr int kDetailDebounceMs = 80;
+constexpr int kDetailMinMarginPx = 96;
+constexpr int kDetailMaxMarginPx = 256;
 constexpr int kFolderTreeInitDelayMs = 60;
 constexpr quint64 kTightMemoryThresholdBytes = 20ULL * 1024ULL * 1024ULL * 1024ULL;
 
@@ -142,6 +145,16 @@ QPushButton* makeTableToggle(const QString& text, const QString& tip, QWidget* p
     b->setCursor(Qt::PointingHandCursor);
     b->setToolTip(tip);
     return b;
+}
+
+bool sameGeometryParams(const cf::EditParams& a, const cf::EditParams& b)
+{
+    return a.quarterTurns == b.quarterTurns
+        && qFuzzyCompare(a.straighten + 1.0, b.straighten + 1.0)
+        && qFuzzyCompare(a.crop.x() + 1.0, b.crop.x() + 1.0)
+        && qFuzzyCompare(a.crop.y() + 1.0, b.crop.y() + 1.0)
+        && qFuzzyCompare(a.crop.width() + 1.0, b.crop.width() + 1.0)
+        && qFuzzyCompare(a.crop.height() + 1.0, b.crop.height() + 1.0);
 }
 
 cf::EditParams colorSettingsWithGeometry(const cf::EditParams& colorSource, const cf::EditParams& geometrySource)
@@ -342,6 +355,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_idleTrimTimer = new QTimer(this);
     m_idleTrimTimer->setSingleShot(true);
     m_idleTrimTimer->setInterval(kIdleTrimMs);
+    m_detailDebounceTimer = new QTimer(this);
+    m_detailDebounceTimer->setSingleShot(true);
+    m_detailDebounceTimer->setInterval(kDetailDebounceMs);
 
     m_exportWatcher = new QFutureWatcher<cf::SaveResult>(this);
     m_picksStore.load();
@@ -374,6 +390,8 @@ MainWindow::~MainWindow()
         m_renderTimer->stop();
     if (m_idleTrimTimer)
         m_idleTrimTimer->stop();
+    if (m_detailDebounceTimer)
+        m_detailDebounceTimer->stop();
     // Workers touch m_frameCache / m_inflightPreloads, so drain before members die.
     if (m_ioPool)
         m_ioPool->waitForDone();
@@ -501,7 +519,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.7"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.7.1"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -860,9 +878,9 @@ void MainWindow::ensureDevelopPage()
     }
     if (m_canvas) {
         if (m_frame.ok && m_hasPreview)
-            m_canvas->setImage(m_preview);
+            m_canvas->setImage(m_preview, displayDocumentSize());
         else if (m_frame.ok)
-            m_canvas->setImage(m_frame.proxy);
+            m_canvas->setImage(m_frame.proxy, orientedFullSize());
         else {
             m_canvas->setImage(QImage());
             m_canvas->setPlaceholderText(m_placeholderText);
@@ -2159,6 +2177,7 @@ void MainWindow::connectSignals()
     connect(m_thumbTimer, &QTimer::timeout, this, &MainWindow::updateActiveThumbnailNow);
     connect(m_renderTimer, &QTimer::timeout, this, [this]() { flushPendingRender(); });
     connect(m_idleTrimTimer, &QTimer::timeout, this, &MainWindow::onIdleTrim);
+    connect(m_detailDebounceTimer, &QTimer::timeout, this, &MainWindow::onDetailDebounceTimeout);
 
     connect(m_exportWatcher, &QFutureWatcher<cf::SaveResult>::finished, this, &MainWindow::onExportFinished);
 
@@ -2179,6 +2198,7 @@ void MainWindow::connectSignals()
 void MainWindow::connectDevelopSignals()
 {
     connect(m_canvas, &ImageCanvas::zoomChanged, this, &MainWindow::updateZoomLabel);
+    connect(m_canvas, &ImageCanvas::viewChanged, this, &MainWindow::onCanvasViewChanged);
     connect(m_canvas, &ImageCanvas::colorPicked, this, &MainWindow::onColorPicked);
     connect(m_canvas, &ImageCanvas::levelLinePicked, this, &MainWindow::onLevelPicked);
     connect(m_canvas, &ImageCanvas::cropCommittedByDoubleClick, this, [this]() {
@@ -2329,6 +2349,7 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
         m_renderTimer->stop();
     m_renderPending = false;
     m_pendingGeometryDirty = false;
+    releaseActiveFullRes(true);
 
     m_compareHeld = false;
     m_compareToggled = false;
@@ -2546,6 +2567,7 @@ void MainWindow::selectFolderInTree(const QString& folder)
 
 void MainWindow::clearFrame(const QString& placeholder)
 {
+    releaseActiveFullRes(true);
     ++m_loadSerial;
     m_loadingFrame = false;
     m_frame = cf::LoadedFrame{};
@@ -2607,6 +2629,8 @@ void MainWindow::showFrame(int index, bool forceReload)
         clearFrame(QStringLiteral("No photos in this folder"));
         return;
     }
+    // Switching photos always drops any lazy full-res buffers first.
+    releaseActiveFullRes(true);
 
     const bool tableOnly = (m_mode == AppMode::Table);
 
@@ -2763,6 +2787,7 @@ void MainWindow::applyLoadedFrame(const cf::LoadedFrame& frame, int serial)
 
     // Cache only frames that are still current (a stale worker result must not
     // repopulate the cache after leaving DEVELOP or switching folders).
+    releaseActiveFullRes(true);
     m_frameCache.put(frame.path, frame);
     m_frame = frame;
     m_geometryFull = QImage();
@@ -2849,8 +2874,9 @@ void MainWindow::releaseDevelopFrame()
 {
     // Leaving DEVELOP for TABLE: session params/undo were saved to m_sessions
     // just before the switch, so drop the decoded proxy, derived geometry /
-    // preview buffers and cached proxies now. Returning to DEVELOP reloads the
-    // active frame from disk/cache and restores its session.
+    // preview buffers, lazy full-res buffers and cached proxies now. Returning
+    // to DEVELOP reloads the active frame from disk/cache and restores its session.
+    releaseActiveFullRes(true);
     m_preloadsAllowed.store(false, std::memory_order_relaxed);
     m_preloadEpoch.fetch_add(1, std::memory_order_relaxed);
     if (m_renderTimer)
@@ -3337,6 +3363,7 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
 
     if (activeRemoved) {
         // The active file is going away: drop its transient state without saving a session.
+        releaseActiveFullRes(true);
         if (m_thumbTimer)
             m_thumbTimer->stop();
         m_undoTimer->stop();
@@ -3498,6 +3525,318 @@ void MainWindow::saveSelectedCopies(const QList<int>& rowsIn)
 // Pipeline glue
 // ===========================================================================
 
+QSize MainWindow::displayDocumentSize() const
+{
+    if (!m_frame.ok)
+        return QSize();
+    QSize s = orientedFullSize();
+    if (!s.isValid() || s.isEmpty())
+        return m_preview.size();
+    const int turns = ((m_params.quarterTurns % 4) + 4) % 4;
+    if (m_cropMode) {
+        // Crop mode displays the whole uncropped (possibly quarter-turned)
+        // frame under the crop overlay.
+        if (turns & 1)
+            s.transpose();
+        return s;
+    }
+    const QSize out = cf::ImagePipeline::outputPixelSize(s, m_params);
+    return (out.isValid() && !out.isEmpty()) ? out : s;
+}
+
+bool MainWindow::needsFullResForCurrentView() const
+{
+    if (!m_frame.ok || !m_canvas || !m_hasPreview || m_preview.isNull() || !m_canvas->hasImage())
+        return false;
+    const QSize doc = displayDocumentSize();
+    if (!doc.isValid() || doc.isEmpty())
+        return false;
+    const double capW = double(m_preview.width()) / double(doc.width());
+    const double capH = double(m_preview.height()) / double(doc.height());
+    const double capacity = std::min(capW, capH);
+    // The proxy is already the full original resolution (small images or
+    // non-scaled sources): upscaling it gives all the pixels the file has.
+    if (!(capacity > 0.0) || capacity >= 0.999)
+        return false;
+    return m_canvas->physicalScale() > capacity * 1.002;
+}
+
+void MainWindow::invalidateDetailOverlay()
+{
+    ++m_detailGeneration;
+    m_detailRequestPending = false;
+    m_detailValid = false;
+    m_detailImage = QImage();
+    m_detailDocRect = QRect();
+    m_detailParams = cf::EditParams{};
+    if (m_canvas)
+        m_canvas->setDetailImage(QImage(), QRect());
+}
+
+void MainWindow::releaseActiveFullRes(bool trim)
+{
+    if (m_detailDebounceTimer)
+        m_detailDebounceTimer->stop();
+    invalidateDetailOverlay();
+    ++m_fullGeomGeneration;
+    const bool hadFull = !m_activeFullGeom.isNull();
+    m_activeFullGeom = QImage();
+    m_activeFullGeomParams = cf::EditParams{};
+    m_activeFullGeomValid = false;
+    m_fullGeomRequestPending = false;
+    m_fullResFailed = false;
+    if (trim && hadFull)
+        trimMemory();
+}
+
+void MainWindow::onCanvasViewChanged()
+{
+    if (!m_frame.ok || m_mode != AppMode::Develop || compareActive())
+        return;
+    ensureFullResForCurrentView();
+}
+
+void MainWindow::ensureFullResForCurrentView()
+{
+    if (!m_frame.ok || !m_canvas || m_mode != AppMode::Develop || compareActive())
+        return;
+    if (!needsFullResForCurrentView()) {
+        releaseActiveFullRes(true);
+        return;
+    }
+    const bool geomReady = m_activeFullGeomValid && !m_activeFullGeom.isNull()
+        && sameGeometryParams(m_activeFullGeomParams, m_params);
+    if (!geomReady) {
+        if (m_detailDebounceTimer && m_detailDebounceTimer->isActive())
+            return; // slider burst: wait until it settles (~80 ms)
+        if (m_fullGeomJobActive) {
+            m_fullGeomRequestPending = true;
+            return;
+        }
+        if (!m_fullResFailed)
+            startFullGeomJob(m_params);
+        return;
+    }
+    if (m_detailDebounceTimer && m_detailDebounceTimer->isActive())
+        return;
+    requestDetailRender();
+}
+
+void MainWindow::scheduleDetailAfterEdit()
+{
+    if (!m_frame.ok || !m_canvas || m_mode != AppMode::Develop || compareActive())
+        return;
+    if (!needsFullResForCurrentView()) {
+        releaseActiveFullRes(true);
+        return;
+    }
+    if (m_detailDebounceTimer)
+        m_detailDebounceTimer->start();
+    else
+        onDetailDebounceTimeout();
+}
+
+void MainWindow::onDetailDebounceTimeout()
+{
+    if (!m_frame.ok || !m_canvas || m_mode != AppMode::Develop || compareActive())
+        return;
+    if (!needsFullResForCurrentView()) {
+        releaseActiveFullRes(true);
+        return;
+    }
+    const bool geomReady = m_activeFullGeomValid && !m_activeFullGeom.isNull()
+        && sameGeometryParams(m_activeFullGeomParams, m_params);
+    if (!geomReady) {
+        if (m_fullGeomJobActive) {
+            m_fullGeomRequestPending = true;
+            return;
+        }
+        if (!m_fullResFailed)
+            startFullGeomJob(m_params);
+        return;
+    }
+    requestDetailRender();
+}
+
+void MainWindow::startFullGeomJob(const cf::EditParams& geomParams)
+{
+    if (!m_frame.ok || m_fullGeomJobActive || m_fullResFailed)
+        return;
+    const QString path = m_frame.path;
+    const quint64 gen = m_fullGeomGeneration;
+    m_fullGeomJobActive = true;
+    m_fullGeomRequestPending = false;
+
+    // Return the result through a queued callout instead of keeping a
+    // QFuture/QFutureWatcher copy of the 30 MB QImage alive after completion.
+    (void)QtConcurrent::run(m_ioPool, [this, path, geomParams, gen]() {
+        FullGeomResult res;
+        res.generation = gen;
+        res.path = path;
+        res.geomParams = geomParams;
+        QString err;
+        QImage base = cf::ImageIO::decodeFull(path, &err);
+        if (base.isNull()) {
+            res.error = err.isEmpty() ? QStringLiteral("Could not decode full-resolution image") : err;
+        } else {
+            res.image = cf::ImagePipeline::applyGeometry(base, geomParams, true);
+            base = QImage(); // release the decoded source unless geometry shared it
+            if (res.image.isNull())
+                res.error = QStringLiteral("Full-resolution geometry failed");
+        }
+        QMetaObject::invokeMethod(this, [this, res = std::move(res)]() mutable {
+            handleFullGeomFinished(std::move(res));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::handleFullGeomFinished(FullGeomResult res)
+{
+    m_fullGeomJobActive = false;
+    const bool current = m_frame.ok && m_mode == AppMode::Develop
+        && res.generation == m_fullGeomGeneration
+        && res.path == m_frame.path
+        && sameGeometryParams(res.geomParams, m_params);
+    if (current && !res.image.isNull()) {
+        m_activeFullGeom = std::move(res.image);
+        m_activeFullGeomParams = res.geomParams;
+        m_activeFullGeomValid = true;
+        m_fullResFailed = false;
+        m_fullGeomRequestPending = false;
+        if (compareActive())
+            return;
+        if (!needsFullResForCurrentView()) {
+            releaseActiveFullRes(true);
+            return;
+        }
+        if (m_detailDebounceTimer && m_detailDebounceTimer->isActive())
+            return; // slider debounce will request the ROI shortly
+        requestDetailRender();
+        return;
+    }
+    if (current && res.image.isNull()) {
+        m_fullResFailed = true;
+        m_fullGeomRequestPending = false;
+        return;
+    }
+    // Stale/cancelled decode: return any large temporary buffer promptly.
+    if (!res.image.isNull()) {
+        res.image = QImage();
+        trimMemory();
+    }
+    const bool pending = m_fullGeomRequestPending;
+    m_fullGeomRequestPending = false;
+    if (m_detailDebounceTimer && m_detailDebounceTimer->isActive())
+        return;
+    if (m_frame.ok && m_mode == AppMode::Develop && !compareActive()
+        && needsFullResForCurrentView()
+        && (pending || res.generation == m_fullGeomGeneration)) {
+        QTimer::singleShot(0, this, [this]() {
+            if (m_frame.ok && m_mode == AppMode::Develop && !compareActive())
+                ensureFullResForCurrentView();
+        });
+    }
+}
+
+void MainWindow::launchDetailJob(const QRect& roi)
+{
+    if (!m_activeFullGeomValid || m_activeFullGeom.isNull() || roi.isEmpty())
+        return;
+    const quint64 gen = m_detailGeneration;
+    const QImage geom = m_activeFullGeom; // shallow const snapshot (safe in worker)
+    const cf::EditParams params = m_params;
+    const QSize doc = m_activeFullGeom.size();
+    const double grainScale = std::max(0.5, double(std::max(doc.width(), doc.height()))
+                                                / double(cf::ImageIO::kProxyMaxDim));
+    m_detailJobActive = true;
+    m_detailRequestPending = false;
+
+    (void)QtConcurrent::run(m_ioPool, [this, geom, params, roi, gen, grainScale]() {
+        QImage tile = cf::ImagePipeline::applyColorRegion(geom, params, roi, grainScale);
+        QMetaObject::invokeMethod(this, [this, gen, roi, params, tile = std::move(tile)]() mutable {
+            handleDetailFinished(gen, roi, params, std::move(tile));
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::handleDetailFinished(quint64 gen, const QRect& roi,
+                                      const cf::EditParams& params, QImage tile)
+{
+    m_detailJobActive = false;
+    if (gen != m_detailGeneration || !m_activeFullGeomValid
+        || m_mode != AppMode::Develop) {
+        if (!tile.isNull()) {
+            tile = QImage();
+            trimMemory();
+        }
+        if (m_detailRequestPending) {
+            m_detailRequestPending = false;
+            if (m_frame.ok && m_mode == AppMode::Develop && !compareActive()
+                && m_activeFullGeomValid) {
+                QTimer::singleShot(0, this, [this]() {
+                    if (m_frame.ok && m_mode == AppMode::Develop && !compareActive())
+                        ensureFullResForCurrentView();
+                });
+            }
+        }
+        return;
+    }
+    if (!tile.isNull() && params == m_params) {
+        m_detailValid = true;
+        m_detailImage = std::move(tile);
+        m_detailDocRect = roi;
+        m_detailParams = params;
+        if (m_canvas && !compareActive())
+            m_canvas->setDetailImage(m_detailImage, m_detailDocRect);
+    }
+    if (m_detailRequestPending) {
+        m_detailRequestPending = false;
+        QTimer::singleShot(0, this, [this]() {
+            if (m_frame.ok && m_mode == AppMode::Develop && !compareActive())
+                ensureFullResForCurrentView();
+        });
+    }
+}
+
+void MainWindow::requestDetailRender()
+{
+    if (!m_frame.ok || !m_canvas || m_mode != AppMode::Develop || compareActive())
+        return;
+    if (!m_activeFullGeomValid || m_activeFullGeom.isNull()
+        || !sameGeometryParams(m_activeFullGeomParams, m_params))
+        return;
+    if (!needsFullResForCurrentView())
+        return;
+    const QRect visDoc = m_canvas->visibleDocumentRect();
+    if (visDoc.isEmpty())
+        return;
+    const QRect full = m_activeFullGeom.rect();
+    const QRect target = visDoc.intersected(full);
+    if (target.isEmpty())
+        return;
+    const int margin = std::clamp(std::max(target.width(), target.height()) / 8,
+                                  kDetailMinMarginPx, kDetailMaxMarginPx);
+    const QRect desiredRoi = target.adjusted(-margin, -margin, margin, margin).intersected(full);
+    if (m_detailValid && !m_detailImage.isNull() && m_detailParams == m_params
+        && m_detailDocRect.contains(target)) {
+        // A tile captured during a brief lower-zoom wheel event can be much
+        // larger than the current viewport needs; shrink it back to one ROI
+        // of headroom so large temporary buffers do not linger.
+        const qint64 currentArea = qint64(m_detailDocRect.width()) * m_detailDocRect.height();
+        const qint64 desiredArea = qint64(desiredRoi.width()) * desiredRoi.height();
+        if (currentArea <= desiredArea * 2) {
+            if (!m_canvas->hasDetailImage())
+                m_canvas->setDetailImage(m_detailImage, m_detailDocRect);
+            return;
+        }
+    }
+    if (m_detailJobActive) {
+        m_detailRequestPending = true;
+        return;
+    }
+    launchDetailJob(desiredRoi);
+}
+
 const QImage& MainWindow::displayRawImage() const
 {
     if (m_cropMode)
@@ -3523,6 +3862,21 @@ void MainWindow::rebuildImage(bool geometryDirty)
     if (!m_frame.ok || m_frame.proxy.isNull())
         return;
 
+    if (geometryDirty) {
+        // Geometry changed: the old full-res geometry buffer no longer
+        // matches. Drop it before recomputing (and invalidate any in-flight
+        // full decode via the generation token).
+        const bool hadFull = !m_activeFullGeom.isNull();
+        ++m_fullGeomGeneration;
+        m_activeFullGeom = QImage();
+        m_activeFullGeomParams = cf::EditParams{};
+        m_activeFullGeomValid = false;
+        m_fullGeomRequestPending = false;
+        m_fullResFailed = false;
+        if (hadFull)
+            trimMemory();
+    }
+
     if (geometryDirty || m_geometryFull.isNull()) {
         m_geometryFull = cf::ImagePipeline::applyGeometry(m_frame.proxy, m_params, false);
         if (m_cropMode || cropIsFull(m_params.crop)) {
@@ -3541,14 +3895,17 @@ void MainWindow::rebuildImage(bool geometryDirty)
         return;
     m_preview = cf::ImagePipeline::applyColor(raw, m_params, 1.0);
     m_hasPreview = true;
+    invalidateDetailOverlay();
 
     if (compareActive()) {
         updateCompareView();
     } else if (m_canvas) {
-        m_canvas->setImage(m_preview);
+        m_canvas->setImage(m_preview, displayDocumentSize());
     }
     updateHistogram();
     scheduleActiveThumbnailUpdate();
+    if (!compareActive())
+        scheduleDetailAfterEdit();
     noteActivity();
 }
 
@@ -3569,15 +3926,30 @@ void MainWindow::updateCompareView()
             // Temporarily hide the crop overlay so the untouched original is shown.
             m_canvas->setCropMode(false, m_canvas->cropRectNormalized());
         }
-        m_canvas->setImage(m_frame.proxy);
+        m_canvas->setDetailImage(QImage(), QRect());
+        // For color-only edits the active full-res geometry buffer already is
+        // the untouched full-resolution original (same memory, shallow copy).
+        const bool neutralGeom = (((m_params.quarterTurns % 4) + 4) % 4) == 0
+            && std::abs(m_params.straighten) < 1e-9
+            && cropIsFull(m_params.crop);
+        if (m_activeFullGeomValid && !m_activeFullGeom.isNull() && neutralGeom
+            && m_activeFullGeom.size() == orientedFullSize()) {
+            m_canvas->setImage(m_activeFullGeom, orientedFullSize());
+        } else {
+            m_canvas->setImage(m_frame.proxy, orientedFullSize());
+        }
         m_beforeBadge->show();
     } else {
         if (m_cropMode) {
             const QRectF current = m_canvas->cropRectNormalized();
             m_canvas->setCropMode(true, current);
         }
-        m_canvas->setImage(m_hasPreview ? m_preview : m_frame.proxy);
+        m_canvas->setImage(m_hasPreview ? m_preview : m_frame.proxy, displayDocumentSize());
+        if (m_detailValid && !m_detailImage.isNull() && m_detailParams == m_params)
+            m_canvas->setDetailImage(m_detailImage, m_detailDocRect);
         m_beforeBadge->hide();
+        if (m_mode == AppMode::Develop && m_frame.ok && !compareActive())
+            ensureFullResForCurrentView();
     }
 }
 
@@ -3669,7 +4041,9 @@ void MainWindow::updateZoomLabel(double percent, bool fit)
         return;
     const int p = qRound(percent);
     m_zoomLabel->setText(fit ? QStringLiteral("FIT · %1%").arg(p) : QStringLiteral("%1%").arg(p));
-    m_zoomLabel->setToolTip(fit ? QStringLiteral("Fit to window") : QStringLiteral("Zoom: %1% (100% = actual preview pixels)").arg(p));
+    m_zoomLabel->setToolTip(fit
+        ? QStringLiteral("Fit to window · %1% of original pixels").arg(p)
+        : QStringLiteral("Zoom: %1% of original pixels (100% = 1 image pixel = 1 physical screen pixel)").arg(p));
 }
 
 void MainWindow::updateActionStates()
@@ -4437,6 +4811,7 @@ bool MainWindow::ensureFrameForTableExport()
 {
     if (m_frame.ok)
         return true;
+    releaseActiveFullRes(false);
     if (m_currentIndex < 0 || m_currentIndex >= m_files.size())
         return false;
     const QString path = QFileInfo(m_files.at(m_currentIndex)).absoluteFilePath();
