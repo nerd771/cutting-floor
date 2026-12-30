@@ -4,7 +4,9 @@
 #include "engine/imageio.h"
 #include "engine/printprofile.h"
 #include "engine/selphybackend.h"
+#include "ui/touchutils.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCoreApplication>
@@ -22,6 +24,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLineF>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
@@ -34,6 +37,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolButton>
+#include <QTouchEvent>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -76,10 +80,20 @@ public:
     explicit PrintFaqPopup(QWidget* parent) : QLabel(parent, Qt::Popup | Qt::FramelessWindowHint)
     {
         setAttribute(Qt::WA_DeleteOnClose, true);
+        setAttribute(Qt::WA_AcceptTouchEvents, true);
         setFocusPolicy(Qt::StrongFocus);
     }
 
 protected:
+    bool event(QEvent* e) override
+    {
+        if (e && (e->type() == QEvent::TouchBegin || e->type() == QEvent::TouchEnd)) {
+            close();
+            e->accept();
+            return true;
+        }
+        return QLabel::event(e);
+    }
     void keyPressEvent(QKeyEvent* e) override
     {
         if (e->key() == Qt::Key_Escape) {
@@ -101,9 +115,11 @@ public:
     explicit PrintPreviewWidget(QWidget* parent = nullptr)
         : QWidget(parent)
     {
+        setObjectName(QStringLiteral("printPreview"));
         setMinimumSize(420, 300);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
+        setAttribute(Qt::WA_AcceptTouchEvents, true);
         setCursor(Qt::ArrowCursor);
     }
 
@@ -127,6 +143,14 @@ public:
     }
 
     std::function<void(const QPointF&)> onOffsetChanged;
+    std::function<void(double)> onZoomChanged;
+
+    void setCropZoom(double zoom)
+    {
+        m_cropZoom = std::clamp(zoom, 1.0, 3.0);
+        update();
+    }
+    double cropZoom() const { return m_cropZoom; }
 
 protected:
     QRect imageRect() const
@@ -178,8 +202,32 @@ protected:
         }
     }
 
+    bool event(QEvent* e) override
+    {
+        const QEvent::Type type = e ? e->type() : QEvent::None;
+        if (e && (type == QEvent::TouchBegin || type == QEvent::TouchUpdate
+                  || type == QEvent::TouchEnd || type == QEvent::TouchCancel)) {
+            auto* te = static_cast<QTouchEvent*>(e);
+            const QList<QEventPoint> active = cf::touch::activePoints(te);
+            if (cf::touch::inputDebugEnabled()) {
+                const char* gs = m_touchPinching ? "pinchZoom"
+                    : (m_touchDragging ? "drag" : "touch");
+                cf::touch::logTouch("printPreview", te, gs);
+            }
+            handleTouch(te, active);
+            e->accept();
+            return true;
+        }
+        return QWidget::event(e);
+    }
+
     void mousePressEvent(QMouseEvent* e) override
     {
+        if (cf::touch::isSynthesizedMouse(e) && m_touchActive
+            && (m_touchPoints >= 2 || m_touchPinching || m_touchDragging)) {
+            e->accept();
+            return;
+        }
         if (!m_interactive || !e->buttons().testFlag(Qt::LeftButton)) {
             QWidget::mousePressEvent(e);
             return;
@@ -192,6 +240,11 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* e) override
     {
+        if (cf::touch::isSynthesizedMouse(e) && m_touchActive
+            && (m_touchPoints >= 2 || m_touchPinching || m_touchDragging)) {
+            e->accept();
+            return;
+        }
         if (!m_interactive || !m_dragging)
             return;
         const QPointF pos = e->position();
@@ -213,6 +266,11 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent* e) override
     {
+        if (cf::touch::isSynthesizedMouse(e) && m_touchActive
+            && (m_touchPoints >= 2 || m_touchPinching || m_touchDragging)) {
+            e->accept();
+            return;
+        }
         if (!m_dragging) {
             QWidget::mouseReleaseEvent(e);
             return;
@@ -223,11 +281,121 @@ protected:
     }
 
 private:
+    void applyOffsetDelta(const QPointF& delta)
+    {
+        const QRect r = imageRect();
+        if (r.width() <= 0 || r.height() <= 0)
+            return;
+        QPointF off = m_cropOffset;
+        off.rx() = std::clamp(off.x() - (delta.x() / r.width()) * 2.2, -1.0, 1.0);
+        off.ry() = std::clamp(off.y() - (delta.y() / r.height()) * 2.2, -1.0, 1.0);
+        m_cropOffset = off;
+        if (onOffsetChanged)
+            onOffsetChanged(off);
+    }
+
+    void handleTouch(QTouchEvent* te, const QList<QEventPoint>& active)
+    {
+        const QEvent::Type type = te->type();
+        if (type == QEvent::TouchCancel) {
+            m_touchActive = false;
+            m_touchPoints = 0;
+            m_touchPinching = false;
+            m_touchDragging = false;
+            m_cropOffset = m_touchStartOffset;
+            m_cropZoom = m_touchStartZoom;
+            if (onOffsetChanged)
+                onOffsetChanged(m_cropOffset);
+            if (onZoomChanged)
+                onZoomChanged(m_cropZoom);
+            setCursor(m_interactive ? Qt::OpenHandCursor : Qt::ArrowCursor);
+            update();
+            return;
+        }
+        if (type == QEvent::TouchBegin) {
+            if (active.isEmpty())
+                return;
+            m_touchActive = true;
+            m_touchPoints = int(active.size());
+            m_touchPinching = false;
+            m_touchDragging = false;
+            m_touchStartOffset = m_cropOffset;
+            m_touchStartZoom = m_cropZoom;
+            if (active.size() >= 2) {
+                m_touchPinching = true;
+                m_pinchStartDist = std::max(1.0, QLineF(active.at(0).position(), active.at(1).position()).length());
+                m_pinchStartZoom = m_cropZoom;
+            } else {
+                m_touchLastPos = active.first().position();
+                m_touchDragging = m_interactive;
+                if (m_touchDragging)
+                    setCursor(Qt::ClosedHandCursor);
+            }
+            return;
+        }
+        if (!m_touchActive)
+            return;
+        m_touchPoints = int(active.size());
+        if (type == QEvent::TouchUpdate) {
+            if (active.size() >= 2) {
+                if (!m_touchPinching) {
+                    m_touchPinching = true;
+                    m_touchDragging = false;
+                    m_pinchStartDist = std::max(1.0, QLineF(active.at(0).position(), active.at(1).position()).length());
+                    m_pinchStartZoom = m_cropZoom;
+                }
+                if (m_interactive) {
+                    const double dist = std::max(1.0, QLineF(active.at(0).position(), active.at(1).position()).length());
+                    const double nextZoom = std::clamp(m_pinchStartZoom * (dist / m_pinchStartDist), 1.0, 3.0);
+                    if (std::abs(nextZoom - m_cropZoom) > 1e-4) {
+                        m_cropZoom = nextZoom;
+                        if (onZoomChanged)
+                            onZoomChanged(nextZoom);
+                        update();
+                    }
+                }
+                return;
+            }
+            if (active.size() == 1) {
+                const QPointF pos = active.first().position();
+                if (m_touchPinching) {
+                    // Softly rebase after one finger lifts: no jump.
+                    m_touchPinching = false;
+                    m_touchLastPos = pos;
+                    return;
+                }
+                if (m_touchDragging) {
+                    applyOffsetDelta(pos - m_touchLastPos);
+                    m_touchLastPos = pos;
+                }
+                update();
+            }
+            return;
+        }
+        if (type == QEvent::TouchEnd) {
+            m_touchActive = false;
+            m_touchPoints = 0;
+            m_touchPinching = false;
+            m_touchDragging = false;
+            setCursor(m_interactive ? Qt::OpenHandCursor : Qt::ArrowCursor);
+        }
+    }
+
     QImage m_image;
     bool m_interactive = false;
     bool m_dragging = false;
     QPointF m_lastPos;
     QPointF m_cropOffset;
+    double m_cropZoom = 1.0;
+    bool m_touchActive = false;
+    int m_touchPoints = 0;
+    bool m_touchPinching = false;
+    bool m_touchDragging = false;
+    QPointF m_touchLastPos;
+    QPointF m_touchStartOffset;
+    double m_pinchStartDist = 1.0;
+    double m_touchStartZoom = 1.0;
+    double m_pinchStartZoom = 1.0;
 };
 
 QString mediaProfileName(cf::PrintMedia media)
@@ -261,6 +429,7 @@ struct PrintDialog::Impl {
     QImage targetPreviewCache;
     QString targetPreviewCacheKey;
     QPointF cropOffset{0.0, 0.0};
+    double cropZoom = 1.0;
 
     QList<cf::Selphy::DeviceInfo> detected;
     bool printersScanned = false;
@@ -775,6 +944,7 @@ struct PrintDialog::Impl {
         opt.layout = layoutCombo && layoutCombo->currentData().toInt() == 1
             ? cf::PrintLayout::FitWithBorder : cf::PrintLayout::BorderlessFill;
         opt.cropOffset = cropOffset;
+        opt.cropZoom = (opt.layout == cf::PrintLayout::BorderlessFill) ? cropZoom : 1.0;
         opt.autoRotate = true;
         opt.applyCalibration = applyCalCheck && applyCalCheck->isChecked();
         opt.softProof = softProofCheck && softProofCheck->isChecked();
@@ -789,6 +959,7 @@ struct PrintDialog::Impl {
         }
         preview->setInteractive(opt.layout == cf::PrintLayout::BorderlessFill);
         preview->setCropOffset(cropOffset);
+        preview->setCropZoom(opt.cropZoom);
         preview->setImage(canvas);
         if (previewInfo) {
             const QString layoutName = opt.layout == cf::PrintLayout::BorderlessFill
@@ -817,6 +988,7 @@ struct PrintDialog::Impl {
         opt.layout = layoutCombo && layoutCombo->currentData().toInt() == 1
             ? cf::PrintLayout::FitWithBorder : cf::PrintLayout::BorderlessFill;
         opt.cropOffset = cropOffset;
+        opt.cropZoom = (opt.layout == cf::PrintLayout::BorderlessFill) ? cropZoom : 1.0;
         opt.autoRotate = true;
         opt.applyCalibration = applyCalCheck && applyCalCheck->isChecked();
         opt.softProof = false; // paper simulation is preview-only, never sent
@@ -1220,6 +1392,10 @@ struct PrintDialog::Impl {
             cropOffset = off;
             schedulePreview();
         };
+        preview->onZoomChanged = [this](double zoom) {
+            cropZoom = std::clamp(zoom, 1.0, 3.0);
+            schedulePreview();
+        };
         leftLay->addWidget(preview, 1);
         auto* previewControls = new QHBoxLayout;
         previewControls->setContentsMargins(0, 0, 0, 0);
@@ -1265,6 +1441,8 @@ struct PrintDialog::Impl {
         printScroll->setWidgetResizable(true);
         printScroll->setFrameShape(QFrame::NoFrame);
         printScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        cf::touch::enableTouchScroll(printScroll, Qt::Vertical);
+        cf::touch::setTouchScrollDragStart(printScroll, 10);
         auto* printPage = new QWidget(printScroll);
         auto* printLay = new QVBoxLayout(printPage);
         printLay->setContentsMargins(12, 12, 12, 12);
@@ -1290,7 +1468,7 @@ struct PrintDialog::Impl {
         layoutForm->addRow(QStringLiteral("Layout"), layoutCombo);
         layoutForm->addRow(QStringLiteral("Copies"), copiesSpin);
         printLay->addLayout(layoutForm);
-        auto* cropHint = new QLabel(QStringLiteral("Borderless Fill: drag the preview to shift the crop; dashed frame = safe area, dimmed = bleed."), printPage);
+        auto* cropHint = new QLabel(QStringLiteral("Borderless Fill: drag to shift crop · pinch to zoom · dashed = safe area, dimmed = bleed."), printPage);
         cropHint->setObjectName(QStringLiteral("printHintLabel"));
         cropHint->setWordWrap(true);
         printLay->addWidget(cropHint);
@@ -1388,6 +1566,8 @@ struct PrintDialog::Impl {
         calScroll->setWidgetResizable(true);
         calScroll->setFrameShape(QFrame::NoFrame);
         calScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        cf::touch::enableTouchScroll(calScroll, Qt::Vertical);
+        cf::touch::setTouchScrollDragStart(calScroll, 10);
         auto* calPage = new QWidget(calScroll);
         auto* calLay = new QVBoxLayout(calPage);
         calLay->setContentsMargins(12, 12, 12, 12);
@@ -1609,8 +1789,11 @@ struct PrintDialog::Impl {
         });
         QObject::connect(resetOffsetBtn, &QPushButton::clicked, q, [this]() {
             cropOffset = QPointF(0.0, 0.0);
-            if (preview)
+            cropZoom = 1.0;
+            if (preview) {
                 preview->setCropOffset(cropOffset);
+                preview->setCropZoom(cropZoom);
+            }
             updatePreviewNow();
         });
 
@@ -1624,7 +1807,15 @@ struct PrintDialog::Impl {
                              schedulePreview();
                          });
         QObject::connect(layoutCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), q,
-                         [this](int) { cropOffset = QPointF(0, 0); if (preview) preview->setCropOffset(cropOffset); schedulePreview(); });
+                         [this](int) {
+                             cropOffset = QPointF(0, 0);
+                             cropZoom = 1.0;
+                             if (preview) {
+                                 preview->setCropOffset(cropOffset);
+                                 preview->setCropZoom(cropZoom);
+                             }
+                             schedulePreview();
+                         });
         QObject::connect(modelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), q,
                          [this](int) { saveStoreNow(); autoSelectProfile(); repopulatePickCombo(); });
         QObject::connect(backendCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), q,
@@ -1858,6 +2049,11 @@ struct PrintDialog::Impl {
             c->setMinimumContentsLength(6);
             c->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
             c->setMinimumWidth(0);
+            if (QAbstractItemView* view = c->view()) {
+                view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+                cf::touch::enableTouchScroll(view, Qt::Vertical);
+                cf::touch::setTouchScrollDragStart(view, 10);
+            }
         }
         for (QLabel* l : {targetIndicator, backendHint, profileKeyLabel, cropHint}) {
             if (l)

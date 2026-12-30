@@ -377,6 +377,21 @@ static void testLayoutComposeSoftProof()
     const QImage shifted = composePrintCanvas(square, sq, &err);
     CHECK(!centered.isNull() && !shifted.isNull());
     CHECK(centered != shifted);
+    // Touch pinch cropZoom >= 1 zooms inside Borderless Fill around the same
+    // normalized crop centre; Fit with Border ignores cropZoom.
+    PrintComposeOptions zoomOpt = sq;
+    zoomOpt.cropOffset = QPointF(0.0, 0.0);
+    zoomOpt.cropZoom = 2.0;
+    const QImage zoomed = composePrintCanvas(square, zoomOpt, &err);
+    CHECK(!zoomed.isNull() && zoomed.size() == centered.size());
+    CHECK(zoomed != centered);
+    CHECK(zoomed.pixelColor(0, 0).green() > centered.pixelColor(0, 0).green() + 20);
+    CHECK(std::abs(zoomed.pixelColor(936, 624).green()
+                   - centered.pixelColor(936, 624).green()) <= 8);
+    PrintComposeOptions fitZoom = fit;
+    fitZoom.cropZoom = 2.0;
+    const QImage fitIgnore = composePrintCanvas(makeColorBars(300, 200), fitZoom, &err);
+    CHECK(fitIgnore == fitImg);
     // Calibration applied before layout; soft proof only when requested.
     PrintProfile p;
     p.density = 25;

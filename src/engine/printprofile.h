@@ -117,6 +117,7 @@ struct PrintComposeOptions {
     PrintMedia media = PrintMedia::PostcardP;
     PrintLayout layout = PrintLayout::BorderlessFill;
     QPointF cropOffset{0.0, 0.0}; // -1..+1 normalized slack for Borderless Fill
+    double cropZoom = 1.0;        // >=1.0 Borderless Fill zoom-in (touch pinch)
     bool autoRotate = true;
     bool applyCalibration = true;
     bool softProof = false;       // preview only; never sent to printer

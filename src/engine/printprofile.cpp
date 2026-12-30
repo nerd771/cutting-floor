@@ -845,8 +845,9 @@ QImage composePrintCanvas(const QImage& editedFull, const PrintComposeOptions& o
         QPainter p(&canvas);
         p.drawImage(dx, dy, scaled);
     } else {
+        const double zoom = clampDouble(opt.cropZoom, 1.0, 4.0);
         const double scale = std::max(static_cast<double>(canvas.width()) / img.width(),
-                                      static_cast<double>(canvas.height()) / img.height());
+                                      static_cast<double>(canvas.height()) / img.height()) * zoom;
         const int sw = std::max(canvas.width(), static_cast<int>(std::lround(img.width() * scale)));
         const int sh = std::max(canvas.height(), static_cast<int>(std::lround(img.height() * scale)));
         const QImage scaled = img.scaled(sw, sh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);

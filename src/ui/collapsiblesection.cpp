@@ -292,7 +292,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override
     {
         if (event->button() == Qt::LeftButton) {
-            if (m_showReset && m_dirty && resetRect().contains(event->position().toPoint())) {
+            if (m_showReset && m_dirty && resetHitRect().contains(event->position().toPoint())) {
                 if (m_onReset)
                     m_onReset();
             } else if (m_onToggle) {
@@ -306,7 +306,7 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* event) override
     {
-        bool hoverReset = m_showReset && m_dirty && resetRect().contains(event->position().toPoint());
+        bool hoverReset = m_showReset && m_dirty && resetHitRect().contains(event->position().toPoint());
         if (hoverReset != m_resetHover) {
             m_resetHover = hoverReset;
             update();
@@ -332,6 +332,14 @@ private:
         return QRect(width() - kRightPad - kResetWidth,
                      (height() - 1 - kResetHeight) / 2,
                      kResetWidth, kResetHeight);
+    }
+
+    // Invisible 28 x full-height touch target around the compact reset glyph.
+    QRect resetHitRect() const
+    {
+        const QRect r = resetRect();
+        const int cx = r.center().x();
+        return QRect(cx - 14, 0, 28, height()).intersected(rect());
     }
 
     void updateTailReserve()

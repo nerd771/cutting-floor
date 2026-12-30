@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "ui/touchutils.h"
+
 #include <QColor>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QPixmap>
 #include <QRect>
 #include <QRectF>
 #include <QWidget>
+
+class QTimer;
+class QTouchEvent;
 
 class ImageCanvas : public QWidget {
     Q_OBJECT
@@ -50,6 +56,13 @@ public:
     void setPickMode(PickMode mode);
     PickMode pickMode() const { return m_pickMode; }
 
+    // Touch gesture state (also used by MainWindow / headless tests).
+    bool isTouchActive() const { return m_touchActive; }
+    bool isPinching() const { return m_touchPinching; }
+    bool isCropTouchDragging() const { return m_touchCropDragging; }
+    bool isBeforeAfterTouchActive() const { return m_touchBeforeAfterActive; }
+    bool isTouchTransforming() const { return m_touchTransformActive; }
+
 signals:
     void zoomChanged(double percent, bool fit);
     void viewChanged();
@@ -60,6 +73,12 @@ signals:
     void levelLinePicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees);
     void cropChanged();
     void cropCommittedByDoubleClick();
+    // Touch extensions: Fit-mode horizontal swipe (+1 next, -1 previous),
+    // temporary long-press before/after hold, and touch transform settle for
+    // deferred full-resolution ROI loading.
+    void swipeNavigate(int direction);
+    void beforeAfterHoldChanged(bool held);
+    void touchInteractionSettled();
 
 protected:
     bool event(QEvent* event) override;
@@ -86,7 +105,16 @@ private:
     QRectF screenCropRect() const;
     QRectF normToScreen(const QRectF& norm) const;
     QRectF screenToNorm(const QRectF& screen) const;
-    Handle handleAt(const QPointF& widgetPos) const;
+    Handle handleAt(const QPointF& widgetPos, bool touchInput = false) const;
+    bool shouldIgnoreSynthesizedMouse(const QMouseEvent* event) const;
+    void handleTouchEvent(QTouchEvent* event);
+    void beginTouchPinch(const QList<QEventPoint>& points);
+    void updateTouchPinch(const QList<QEventPoint>& points);
+    void cancelTouchCropDrag();
+    void resetTouchState(bool cancelCropDrag);
+    void finishTouchTransform();
+    void setTouchBeforeAfter(bool active);
+    void zoomToActualAt(const QPointF& widgetPos);
     void updateHoverCursor(const QPointF& widgetPos);
     void applyCropResize(const QPointF& posNorm);
     QRectF rectFromAnchor(const QPointF& anchor, const QPointF& pos, double aspect, double minW, double minH) const;
@@ -134,4 +162,33 @@ private:
     QRectF m_dragStartRect;
     QPointF m_pressNorm;
     QPointF m_pressWidgetPos;
+
+    // ---- touch / multi-touch ----
+    enum class TouchMode { None, SingleSwipeCandidate, SinglePan, Pinch, Blocked };
+    bool m_touchActive = false;
+    int m_touchPointCount = 0;
+    int m_touchPrimaryId = -1;
+    TouchMode m_touchMode = TouchMode::None;
+    bool m_touchPinching = false;
+    bool m_touchCropDragging = false;
+    bool m_touchCropMoved = false;
+    bool m_touchBeforeAfterActive = false;
+    bool m_touchTransformActive = false;
+    bool m_touchFastPreview = false;
+    bool m_touchHoldConsumed = false;
+    bool m_touchTapEligible = false;
+    bool m_touchSwipeRecording = false;
+    QPointF m_touchStartPos;
+    QPointF m_touchLastPos;
+    QPointF m_touchPanLastPos;
+    QPointF m_touchPressNorm;
+    QPointF m_touchPressWidgetPos;
+    QRectF m_touchDragStartRect;
+    Handle m_touchDragHandle = Handle::None;
+    cf::touch::PinchTransformState m_pinchState;
+    QTimer* m_touchLongPressTimer = nullptr;
+    QTimer* m_touchSettleTimer = nullptr;
+    qint64 m_lastTouchTapMs = -1;
+    QPointF m_lastTouchTapPos;
+    QElapsedTimer m_touchClock;
 };

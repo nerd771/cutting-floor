@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/exportdialog.h"
 
+#include "ui/touchutils.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
@@ -69,6 +71,7 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     m_formatCombo = new QComboBox(this);
     m_formatCombo->setMinimumHeight(28);
     rebuildFormats();
+    cf::touch::enableTouchComboBox(m_formatCombo);
     form->addRow(makeFieldLabel(QStringLiteral("Format"), this), m_formatCombo);
 
     auto* pathRow = new QHBoxLayout;
@@ -111,6 +114,7 @@ ExportDialog::ExportDialog(const QString& sourcePath, const QSize& fullOutputSiz
     form->addRow(makeFieldLabel(QStringLiteral("Long edge"), this), quickSizeRow);
 
     m_sizeCombo = new QComboBox(this);
+    cf::touch::enableTouchComboBox(m_sizeCombo);
     m_sizeCombo->setMinimumHeight(28);
     updateSizeChoices();
     form->addRow(makeFieldLabel(QStringLiteral("Resolution"), this), m_sizeCombo);

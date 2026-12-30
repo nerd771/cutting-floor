@@ -1038,16 +1038,16 @@ QAbstractScrollArea::corner {
 QScrollBar:vertical {
     background: transparent;
     border: none;
-    width: 7px;
+    width: 11px;
     margin: 0px;
 }
 
 QScrollBar::handle:vertical {
     background-color: #444444;
     border: none;
-    border-radius: 3px;
-    min-height: 26px;
-    width: 7px;
+    border-radius: 4px;
+    min-height: 30px;
+    width: 11px;
 }
 
 QScrollBar::handle:vertical:hover {
@@ -1075,16 +1075,16 @@ QScrollBar::sub-page:vertical {
 QScrollBar:horizontal {
     background: transparent;
     border: none;
-    height: 7px;
+    height: 11px;
     margin: 0px;
 }
 
 QScrollBar::handle:horizontal {
     background-color: #444444;
     border: none;
-    border-radius: 3px;
-    min-width: 26px;
-    height: 7px;
+    border-radius: 4px;
+    min-width: 30px;
+    height: 11px;
 }
 
 QScrollBar::handle:horizontal:hover {

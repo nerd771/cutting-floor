@@ -2,9 +2,11 @@
 #include "ui/contactsheetwidget.h"
 
 #include "engine/imageio.h"
+#include "ui/touchutils.h"
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFocusEvent>
@@ -21,12 +23,14 @@
 #include <QPalette>
 #include <QPointer>
 #include <QRunnable>
+#include <QScroller>
 #include <QScrollBar>
 #include <QSet>
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolTip>
+#include <QTouchEvent>
 #include <QWheelEvent>
 #include <QWidget>
 
@@ -630,6 +634,26 @@ struct ContactSheetImpl {
     QString previewFadeKey;
     QTimer* previewFadeTimer = nullptr;
 
+    // Touchscreen gestures on the TABLE viewport.
+    QTimer* touchLongPressTimer = nullptr;
+    QElapsedTimer touchClock;
+    cf::touch::PinchStepHysteresis pinchColumns;
+    bool touchSequenceActive = false;
+    int touchPointCount = 0;
+    int touchPrimaryId = -1;
+    bool touchPinchActive = false;
+    bool touchBlockedUntilEnd = false;
+    bool touchLongPreviewActive = false;
+    bool touchPreviewCloseOnRelease = false;
+    bool touchTapEligible = false;
+    bool touchMovedForScroll = false;
+    QPointF touchStartPos;
+    QPointF touchLastPos;
+    int touchStartRow = -1;
+    qint64 touchLastTapMs = -1;
+    QPointF touchLastTapPos;
+    int touchLastTapRow = -1;
+
     // Adaptive cache budgets by installed RAM (keep 16 GiB laptops lean).
     int maxCacheKb = kMaxCacheKb;
     int maxCacheEntries = kMaxCacheEntries;
@@ -683,6 +707,26 @@ struct ContactSheetImpl {
         pool->setExpiryTimeout(15000);
         rowToVisible.fill(-1, 0);
 
+        touchClock.start();
+        touchLongPressTimer = new QTimer(q);
+        touchLongPressTimer->setSingleShot(true);
+        touchLongPressTimer->setInterval(450);
+        QObject::connect(touchLongPressTimer, &QTimer::timeout, q, [this]() {
+            if (!touchSequenceActive || touchPinchActive || touchPointCount != 1
+                || !touchTapEligible || touchMovedForScroll || touchStartRow < 0 || previewActive)
+                return;
+            if (QLineF(touchLastPos, touchStartPos).length() >= 10.0)
+                return;
+            focusRowByUser(touchStartRow);
+            pump();
+            startPreview();
+            touchLongPreviewActive = true;
+            touchPreviewCloseOnRelease = true;
+            touchTapEligible = false;
+            touchMovedForScroll = true;
+            cf::touch::pauseTouchScroll(q);
+        });
+
         previewFadeTimer = new QTimer(q);
         previewFadeTimer->setInterval(16);
         QObject::connect(previewFadeTimer, &QTimer::timeout, q, [this]() {
@@ -709,6 +753,8 @@ struct ContactSheetImpl {
     void shutdown()
     {
         ++generation;
+        if (touchLongPressTimer)
+            touchLongPressTimer->stop();
         if (previewFadeTimer)
             previewFadeTimer->stop();
         for (auto it = activeTokens.begin(); it != activeTokens.end(); ++it)
@@ -1695,8 +1741,261 @@ struct ContactSheetImpl {
         return true;
     }
 
+    void resetTouchFlags()
+    {
+        if (touchLongPressTimer)
+            touchLongPressTimer->stop();
+        touchSequenceActive = false;
+        touchPointCount = 0;
+        touchPrimaryId = -1;
+        touchPinchActive = false;
+        touchBlockedUntilEnd = false;
+        touchLongPreviewActive = false;
+        touchPreviewCloseOnRelease = false;
+        touchTapEligible = false;
+        touchMovedForScroll = false;
+        touchStartRow = -1;
+    }
+
+    void finishTouchSequence(bool resumeScroller)
+    {
+        resetTouchFlags();
+        if (resumeScroller)
+            cf::touch::resumeTouchScroll(q);
+    }
+
+    void stepColumnsByPinch(int direction)
+    {
+        static const int opts[4] = {4, 5, 6, 8};
+        int idx = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (opts[i] == columns) {
+                idx = i;
+                break;
+            }
+        }
+        // Spreading fingers (direction +1) zooms in -> fewer columns.
+        int next = idx + (direction > 0 ? -1 : +1);
+        next = std::clamp(next, 0, 3);
+        if (next != idx)
+            q->setColumns(opts[next]);
+    }
+
+    void startPinchColumns(const QList<QEventPoint>& points)
+    {
+        if (points.size() < 2)
+            return;
+        const double dist = std::max(1.0, QLineF(points.at(0).position(), points.at(1).position()).length());
+        pinchColumns.reset(dist);
+        touchPinchActive = true;
+        touchTapEligible = false;
+        touchMovedForScroll = true;
+        if (touchLongPressTimer)
+            touchLongPressTimer->stop();
+        if (touchLongPreviewActive || touchPreviewCloseOnRelease) {
+            stopPreview();
+            touchLongPreviewActive = false;
+            touchPreviewCloseOnRelease = false;
+        }
+        // Temporarily pause inertia while >=2 fingers are on the sheet.
+        cf::touch::pauseTouchScroll(q);
+    }
+
+    void updatePinchColumns(const QList<QEventPoint>& points)
+    {
+        if (!touchPinchActive || points.size() < 2)
+            return;
+        const double dist = std::max(1.0, QLineF(points.at(0).position(), points.at(1).position()).length());
+        const int step = pinchColumns.update(dist);
+        if (step != 0)
+            stepColumnsByPinch(step);
+    }
+
+    bool handleTouch(QTouchEvent* event)
+    {
+        const QEvent::Type type = event->type();
+        const QList<QEventPoint> active = cf::touch::activePoints(event);
+        if (cf::touch::inputDebugEnabled()) {
+            const char* gs = touchPinchActive ? "pinchColumns"
+                : (touchLongPreviewActive ? "holdPreview"
+                : (touchMovedForScroll ? "scrollObserved" : "touch"));
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                          "columns=%d preview=%d points=%d blocked=%d",
+                          columns, previewActive ? 1 : 0, int(active.size()),
+                          touchBlockedUntilEnd ? 1 : 0);
+            cf::touch::logTouch("table", event, gs, detail);
+        }
+
+        if (type == QEvent::TouchCancel) {
+            if (touchLongPreviewActive || touchPreviewCloseOnRelease)
+                stopPreview();
+            const bool wasPaused = cf::touch::isTouchScrollPaused(q);
+            resetTouchFlags();
+            if (wasPaused)
+                cf::touch::resumeTouchScroll(q);
+            return true;
+        }
+
+        // Hold Space preview overlay started from keyboard: any touch closes
+        // it on release. A long-press preview already owns touchSequenceActive
+        // and is closed by the normal TouchEnd path below.
+        if (previewActive && !touchSequenceActive) {
+            if (type == QEvent::TouchBegin) {
+                if (active.isEmpty())
+                    return false;
+                resetTouchFlags();
+                touchSequenceActive = true;
+                touchPreviewCloseOnRelease = true;
+                touchPrimaryId = active.first().id();
+                touchPointCount = active.size();
+                if (QScroller* sc = QScroller::scroller(q->viewport()))
+                    sc->stop();
+                return true;
+            }
+            if (type == QEvent::TouchEnd || type == QEvent::TouchCancel) {
+                stopPreview();
+                resetTouchFlags();
+                return true;
+            }
+            return true;
+        }
+
+        if (type == QEvent::TouchBegin) {
+            if (active.isEmpty())
+                return false;
+            if (touchSequenceActive)
+                finishTouchSequence(true);
+            touchSequenceActive = true;
+            touchPointCount = active.size();
+            touchPrimaryId = active.first().id();
+            touchStartPos = touchLastPos = active.first().position();
+            touchStartRow = hitTestRow(touchStartPos.toPoint());
+            touchTapEligible = (active.size() == 1 && touchStartRow >= 0);
+            touchMovedForScroll = false;
+            touchPinchActive = false;
+            touchBlockedUntilEnd = false;
+            touchLongPreviewActive = false;
+            touchPreviewCloseOnRelease = false;
+            if (active.size() >= 2) {
+                startPinchColumns(active);
+                updatePinchColumns(active);
+                return true;
+            }
+            if (touchStartRow >= 0 && touchLongPressTimer)
+                touchLongPressTimer->start();
+            // Accept the sequence so Qt keeps delivering TouchUpdate/TouchEnd
+            // to this viewport filter; QScroller's TouchGesture recognizer
+            // still receives raw touches at the application level and drives
+            // inertial scrolling in parallel.
+            return true;
+        }
+
+        if (!touchSequenceActive)
+            return true;
+
+        touchPointCount = active.size();
+
+        if (type == QEvent::TouchUpdate) {
+            if (active.size() >= 2) {
+                if (!touchPinchActive)
+                    startPinchColumns(active);
+                updatePinchColumns(active);
+                return true;
+            }
+            if (active.size() == 1) {
+                if (touchPinchActive) {
+                    // One finger lifted mid-pinch: ignore the remainder until
+                    // all fingers are up, then restore QScroller.
+                    touchPinchActive = false;
+                    touchBlockedUntilEnd = true;
+                    touchTapEligible = false;
+                    touchMovedForScroll = true;
+                    return true;
+                }
+                const QPointF pos = active.first().position();
+                touchLastPos = pos;
+                const double moved = QLineF(pos, touchStartPos).length();
+                if (touchLongPreviewActive) {
+                    if (moved > 10.0) {
+                        stopPreview();
+                        touchLongPreviewActive = false;
+                        touchPreviewCloseOnRelease = false;
+                        touchBlockedUntilEnd = true;
+                    }
+                    return true;
+                }
+                if (touchBlockedUntilEnd)
+                    return true;
+                if (moved > 10.0) {
+                    if (touchLongPressTimer)
+                        touchLongPressTimer->stop();
+                    touchTapEligible = false;
+                    touchMovedForScroll = true;
+                    return true; // consumed here; QScroller consumes gesture
+                }
+                return true;
+            }
+            return true;
+        }
+
+        if (type == QEvent::TouchEnd) {
+            QPointF endPos = touchLastPos;
+            for (const QEventPoint& pt : event->points()) {
+                if (pt.id() == touchPrimaryId) {
+                    endPos = pt.position();
+                    break;
+                }
+            }
+            if (touchLongPreviewActive || touchPreviewCloseOnRelease) {
+                stopPreview();
+                finishTouchSequence(true);
+                return true;
+            }
+            if (touchPinchActive || touchBlockedUntilEnd) {
+                const bool consume = touchPinchActive || touchBlockedUntilEnd;
+                finishTouchSequence(true);
+                return consume;
+            }
+            if (touchMovedForScroll) {
+                finishTouchSequence(true);
+                return true;
+            }
+            const double moved = QLineF(endPos, touchStartPos).length();
+            if (touchTapEligible && touchStartRow >= 0 && moved < 10.0) {
+                const int row = touchStartRow;
+                focusRowByUser(row);
+                pump();
+                const qint64 now = touchClock.elapsed();
+                const bool dbl = touchLastTapMs >= 0 && now - touchLastTapMs <= 350
+                    && touchLastTapRow == row
+                    && QLineF(touchStartPos, touchLastTapPos).length() <= 40.0;
+                if (dbl) {
+                    touchLastTapMs = -1;
+                    finishTouchSequence(true);
+                    emit q->rowActivated(row);
+                } else {
+                    touchLastTapMs = now;
+                    touchLastTapPos = touchStartPos;
+                    touchLastTapRow = row;
+                    finishTouchSequence(true);
+                }
+                return true;
+            }
+            finishTouchSequence(true);
+            return true;
+        }
+        return true;
+    }
+
     bool mousePress(QMouseEvent* event)
     {
+        if (cf::touch::isSynthesizedMouse(event) && touchSequenceActive
+            && (touchPointCount >= 2 || touchPinchActive || touchLongPreviewActive
+                || touchMovedForScroll || touchBlockedUntilEnd)) {
+            event->accept();
+            return true;
+        }
         if (previewActive)
             stopPreview();
         const QPoint pos = event->position().toPoint();
@@ -1724,6 +2023,12 @@ struct ContactSheetImpl {
 
     bool mouseDoubleClick(QMouseEvent* event)
     {
+        if (cf::touch::isSynthesizedMouse(event) && touchSequenceActive
+            && (touchPointCount >= 2 || touchPinchActive || touchLongPreviewActive
+                || touchMovedForScroll || touchBlockedUntilEnd)) {
+            event->accept();
+            return true;
+        }
         if (previewActive)
             stopPreview();
         if (event->button() != Qt::LeftButton)
@@ -1740,6 +2045,12 @@ struct ContactSheetImpl {
 
     bool mouseMove(QMouseEvent* event)
     {
+        if (cf::touch::isSynthesizedMouse(event) && touchSequenceActive
+            && (touchPointCount >= 2 || touchPinchActive || touchLongPreviewActive
+                || touchMovedForScroll || touchBlockedUntilEnd)) {
+            event->accept();
+            return true;
+        }
         lastMousePos = event->position().toPoint();
         mouseInside = true;
         if (previewActive)
@@ -2705,6 +3016,7 @@ ContactSheetWidget::ContactSheetWidget(QWidget* parent)
     setFocusPolicy(Qt::StrongFocus);
     setContextMenuPolicy(Qt::PreventContextMenu);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    setAttribute(Qt::WA_AcceptTouchEvents, true);
 
     QWidget* vp = viewport();
     vp->setAttribute(Qt::WA_OpaquePaintEvent, true);
@@ -2725,6 +3037,9 @@ ContactSheetWidget::ContactSheetWidget(QWidget* parent)
                 d->onScrolled();
         });
     }
+
+    cf::touch::enableTouchScroll(this, Qt::Vertical);
+    cf::touch::setTouchScrollDragStart(this, 10);
 
     d->updateLayout();
     d->pump();
@@ -2771,6 +3086,15 @@ bool ContactSheetWidget::eventFilter(QObject* watched, QEvent* event)
             return false;
         case QEvent::Wheel:
             return d->handleWheel(static_cast<QWheelEvent*>(event));
+        case QEvent::TouchBegin:
+        case QEvent::TouchUpdate:
+        case QEvent::TouchEnd:
+        case QEvent::TouchCancel: {
+            const bool handled = d->handleTouch(static_cast<QTouchEvent*>(event));
+            if (handled)
+                event->accept();
+            return handled;
+        }
         case QEvent::ContextMenu:
             return true;
         default:
@@ -3367,6 +3691,16 @@ void ContactSheetWidget::setRotations(const QHash<QString, int>& rotations)
 QHash<QString, int> ContactSheetWidget::rotations() const
 {
     return d ? d->rotations : QHash<QString, int>();
+}
+
+bool ContactSheetWidget::isTouchSequenceActive() const
+{
+    return d && d->touchSequenceActive;
+}
+
+bool ContactSheetWidget::isTouchPinching() const
+{
+    return d && d->touchPinchActive;
 }
 
 QPoint ContactSheetWidget::cellCenterGlobal(int row) const

@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QList>
 #include <QPoint>
+#include <QPointF>
 #include <QPointer>
 #include <QPixmap>
 #include <QSet>
@@ -136,4 +137,9 @@ private:
     int m_itemHeight = 96;
     int m_preferredHeight = 108;
     bool m_centerOnResize = false;
+    bool m_touchActive = false;
+    int m_touchPoints = 0;
+    bool m_touchMoved = false;
+    int m_touchPressRow = -1;
+    QPointF m_touchStartPos;
 };

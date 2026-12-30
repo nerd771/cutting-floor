@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "imagecanvas.h"
 
+#include "ui/touchutils.h"
+
 #include <QFontMetrics>
 #include <QByteArray>
+#include <QEventPoint>
 #include <QLineF>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QResizeEvent>
+#include <QTimer>
+#include <QTouchEvent>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -36,10 +41,42 @@ ImageCanvas::ImageCanvas(QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+    setAttribute(Qt::WA_AcceptTouchEvents, true);
     setMinimumSize(320, 240);
     setCursor(Qt::ArrowCursor);
-    const QByteArray dbg = qgetenv("CF_DEBUG_INPUT");
-    m_debugInput = (dbg == "1" || dbg.compare("true", Qt::CaseInsensitive) == 0);
+    m_debugInput = cf::touch::inputDebugEnabled();
+    m_touchClock.start();
+
+    // Single-shot only while a finger is down; never runs in idle.
+    m_touchLongPressTimer = new QTimer(this);
+    m_touchLongPressTimer->setSingleShot(true);
+    m_touchLongPressTimer->setInterval(450);
+    connect(m_touchLongPressTimer, &QTimer::timeout, this, [this]() {
+        if (!m_touchActive || m_touchPointCount != 1 || m_touchPinching || m_touchCropDragging
+            || m_touchHoldConsumed || m_cropMode || m_pickMode != PickMode::None || m_image.isNull())
+            return;
+        if (QLineF(m_touchLastPos, m_touchStartPos).length() >= 10.0)
+            return;
+        m_touchTapEligible = false;
+        m_touchSwipeRecording = false;
+        m_touchHoldConsumed = true;
+        m_touchMode = TouchMode::Blocked;
+        setTouchBeforeAfter(true);
+    });
+
+    // Pause >110 ms during a pinch/pan lets the full-res ROI load while the
+    // finger stays down; appended to the single-shot list, zero idle wakeups.
+    m_touchSettleTimer = new QTimer(this);
+    m_touchSettleTimer->setSingleShot(true);
+    m_touchSettleTimer->setInterval(110);
+    connect(m_touchSettleTimer, &QTimer::timeout, this, [this]() {
+        if (!m_touchTransformActive)
+            return;
+        m_touchTransformActive = false;
+        m_touchFastPreview = false;
+        emit touchInteractionSettled();
+        update();
+    });
 }
 
 void ImageCanvas::setImage(const QImage& image)
@@ -379,18 +416,17 @@ void ImageCanvas::setPickMode(PickMode mode)
 // Crop hit-testing / interaction
 // ---------------------------------------------------------------------------
 
-ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos) const
+ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos, bool touchInput) const
 {
     if (!m_cropMode || m_image.isNull())
         return Handle::None;
     const QRectF cr = screenCropRect();
     if (cr.width() <= 0.0 || cr.height() <= 0.0)
         return Handle::None;
-    // Comfortable 14 px corner radius and 12 px edge strips. The bands work
-    // slightly outside the frame too, so TrackPoint buttons / touchpad do not
-    // need pixel-perfect aim on the 1 px border.
-    constexpr double kCornerHit = 14.0;
-    constexpr double kEdgeHit = 12.0;
+    // Comfortable 14 px corner radius and 12 px edge strips for mouse /
+    // TrackPoint; touchscreen fingers get an invisible 26/24 px hit zone.
+    const double kCornerHit = touchInput ? 26.0 : 14.0;
+    const double kEdgeHit = touchInput ? 24.0 : 12.0;
     const QPointF c = cr.center();
     struct Hit {
         Handle h;
@@ -667,7 +703,10 @@ void ImageCanvas::paintEvent(QPaintEvent* /*event*/)
     const QRectF ir = imageRect();
     const double physScale = physicalScale();
     const QRect visDoc = visibleDocumentRect();
-    const bool detailUsable = m_detailValid && !m_detailImage.isNull() && !m_detailDocRect.isEmpty();
+    // While fingers are actively moving, scale the fast proxy/cached base
+    // image; the async full-res ROI is shown after settle/TouchEnd.
+    const bool detailUsable = !m_touchFastPreview && m_detailValid
+        && !m_detailImage.isNull() && !m_detailDocRect.isEmpty();
     const bool detailCoversView = detailUsable && !visDoc.isEmpty()
         && m_detailDocRect.contains(visDoc);
     const bool crisp1to1 = std::abs(physScale - 1.0) < 1e-4;
@@ -852,21 +891,580 @@ void ImageCanvas::logMouseEvent(const char* what, const QMouseEvent* event) cons
     std::fflush(stderr);
 }
 
+bool ImageCanvas::shouldIgnoreSynthesizedMouse(const QMouseEvent* event) const
+{
+    if (!cf::touch::isSynthesizedMouse(event) || !m_touchActive)
+        return false;
+    return m_touchPointCount >= 2 || m_touchPinching || m_touchCropDragging
+        || m_touchTransformActive || m_touchHoldConsumed || m_touchBeforeAfterActive
+        || m_touchMode == TouchMode::SinglePan;
+}
+
+void ImageCanvas::setTouchBeforeAfter(bool active)
+{
+    if (m_touchBeforeAfterActive == active)
+        return;
+    m_touchBeforeAfterActive = active;
+    emit beforeAfterHoldChanged(active);
+}
+
+void ImageCanvas::finishTouchTransform()
+{
+    if (m_touchSettleTimer)
+        m_touchSettleTimer->stop();
+    const bool had = m_touchTransformActive;
+    m_touchTransformActive = false;
+    m_touchFastPreview = false;
+    if (had)
+        emit touchInteractionSettled();
+}
+
+void ImageCanvas::cancelTouchCropDrag()
+{
+    if (!m_touchCropDragging)
+        return;
+    const bool changed = m_cropNorm != m_touchDragStartRect;
+    if (changed) {
+        m_cropNorm = m_touchDragStartRect;
+        emit cropChanged();
+    }
+    m_touchCropDragging = false;
+    m_touchCropMoved = false;
+    m_draggingCrop = false;
+    m_cropButtonDown = false;
+    m_dragHandle = Handle::None;
+    m_hoverHandle = Handle::None;
+    updateHoverCursor(QPointF(-10000.0, -10000.0));
+    update();
+}
+
+void ImageCanvas::resetTouchState(bool cancelCropDrag)
+{
+    if (m_touchLongPressTimer)
+        m_touchLongPressTimer->stop();
+    if (m_touchSettleTimer)
+        m_touchSettleTimer->stop();
+    const bool hadTransform = m_touchTransformActive;
+    const bool wasBefore = m_touchBeforeAfterActive;
+    const bool wasTouchCrop = m_touchCropDragging;
+    const bool wasLevel = m_levelDragging && m_touchActive && m_pickMode == PickMode::Level;
+
+    if (wasTouchCrop) {
+        if (cancelCropDrag) {
+            if (m_cropNorm != m_touchDragStartRect) {
+                m_cropNorm = m_touchDragStartRect;
+                emit cropChanged();
+            }
+        }
+        m_draggingCrop = false;
+        m_cropButtonDown = false;
+        m_dragHandle = Handle::None;
+        m_hoverHandle = Handle::None;
+    } else if (m_draggingCrop || m_cropButtonDown) {
+        // Mouse / TrackPoint drag cancelled by grab loss or compositor cancel.
+        m_draggingCrop = false;
+        m_cropButtonDown = false;
+        m_dragHandle = Handle::None;
+        m_hoverHandle = Handle::None;
+    }
+    if (wasLevel) {
+        m_levelDragging = false;
+        update();
+    }
+
+    m_touchBeforeAfterActive = false;
+    m_touchActive = false;
+    m_touchPointCount = 0;
+    m_touchPrimaryId = -1;
+    m_touchMode = TouchMode::None;
+    m_touchPinching = false;
+    m_touchCropDragging = false;
+    m_touchCropMoved = false;
+    m_touchTransformActive = false;
+    m_touchFastPreview = false;
+    m_touchHoldConsumed = false;
+    m_touchTapEligible = false;
+    m_touchSwipeRecording = false;
+    updateHoverCursor(QPointF(-10000.0, -10000.0));
+    update();
+    if (wasBefore)
+        emit beforeAfterHoldChanged(false);
+    if (hadTransform)
+        emit touchInteractionSettled();
+}
+
+void ImageCanvas::beginTouchPinch(const QList<QEventPoint>& points)
+{
+    if (points.size() < 2 || m_image.isNull() || m_documentSize.isEmpty())
+        return;
+    const QPointF p0 = points.at(0).position();
+    const QPointF p1 = points.at(1).position();
+    const double dist = std::max(1.0, QLineF(p0, p1).length());
+    const QPointF mid = (p0 + p1) * 0.5;
+    const double fit = std::max(0.001, fitPhysicalScale());
+    const double startPhys = physicalScale();
+    const QPointF startCenter = m_fitMode
+        ? QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0)
+        : m_center;
+
+    cf::touch::PinchTransformInput in;
+    in.viewportSize = QSizeF(width(), height());
+    in.documentSize = QSizeF(m_documentSize.width(), m_documentSize.height());
+    in.dpr = deviceScale();
+    in.startPhysicalZoom = startPhys;
+    in.minPhysicalZoom = fit;
+    in.maxPhysicalZoom = 8.0;
+    in.startCenterDoc = startCenter;
+    in.startMid = mid;
+    in.startDistance = dist;
+    m_pinchState = cf::touch::beginPinch(in);
+
+    m_touchPinching = true;
+    m_touchPointCount = points.size();
+    m_touchTransformActive = true;
+    m_touchFastPreview = true;
+    if (m_touchSettleTimer)
+        m_touchSettleTimer->start();
+}
+
+void ImageCanvas::updateTouchPinch(const QList<QEventPoint>& points)
+{
+    if (points.size() < 2 || !m_touchPinching)
+        return;
+    const QPointF p0 = points.at(0).position();
+    const QPointF p1 = points.at(1).position();
+    const double dist = std::max(1.0, QLineF(p0, p1).length());
+    const QPointF mid = (p0 + p1) * 0.5;
+
+    const bool oldFit = m_fitMode;
+    const double oldPhys = physicalScale();
+    const QPointF oldCenter = m_center;
+    const cf::touch::PinchTransformResult res = cf::touch::updatePinch(m_pinchState, mid, dist);
+
+    m_fitMode = res.fitMode;
+    if (res.fitMode) {
+        m_zoom = 1.0;
+        m_center = QPointF(m_documentSize.width() / 2.0, m_documentSize.height() / 2.0);
+    } else {
+        m_zoom = res.physicalZoom;
+        m_center = res.centerDoc;
+    }
+    clampCenter();
+    m_touchTransformActive = true;
+    m_touchFastPreview = true;
+    if (m_touchSettleTimer)
+        m_touchSettleTimer->start();
+
+    const bool zoomChanged = oldFit != m_fitMode
+        || std::abs(oldPhys - physicalScale()) > 1e-6;
+    const bool centerChanged = QLineF(oldCenter, m_center).length() > 1e-4;
+    if (zoomChanged)
+        notifyZoom();
+    if (zoomChanged || centerChanged) {
+        emit viewChanged();
+        update();
+    }
+}
+
+void ImageCanvas::zoomToActualAt(const QPointF& widgetPos)
+{
+    if (m_image.isNull() || m_documentSize.isEmpty())
+        return;
+    const QPointF imgBefore = widgetToImage(widgetPos);
+    const double newPhys = 1.0;
+    m_fitMode = false;
+    m_zoom = newPhys;
+    const double newLogical = newPhys / deviceScale();
+    const QPointF viewCenter(width() / 2.0, height() / 2.0);
+    m_center = imgBefore - (widgetPos - viewCenter) / newLogical;
+    clampCenter();
+    updateHoverCursor(widgetPos);
+    notifyZoom();
+    emit viewChanged();
+    update();
+}
+
+void ImageCanvas::handleTouchEvent(QTouchEvent* event)
+{
+    const QEvent::Type type = event->type();
+    const QList<QEventPoint> active = cf::touch::activePoints(event);
+
+    if (type == QEvent::TouchCancel) {
+        resetTouchState(true);
+        return;
+    }
+
+    if (type == QEvent::TouchBegin) {
+        if (active.isEmpty())
+            return;
+        m_touchActive = true;
+        m_touchPointCount = active.size();
+        m_touchPrimaryId = active.first().id();
+        m_touchTapEligible = false;
+        m_touchSwipeRecording = false;
+        m_touchHoldConsumed = false;
+        if (m_touchLongPressTimer)
+            m_touchLongPressTimer->stop();
+        if (m_touchSettleTimer)
+            m_touchSettleTimer->stop();
+
+        if (m_pickMode != PickMode::None) {
+            const QPointF pos = active.first().position();
+            m_touchStartPos = m_touchLastPos = pos;
+            m_touchMode = TouchMode::Blocked;
+            if (active.size() == 1) {
+                m_touchTapEligible = (m_pickMode != PickMode::Level);
+                if (m_pickMode == PickMode::Level) {
+                    const QRectF ir = imageRect();
+                    if (ir.contains(pos)) {
+                        const QPointF img = widgetToImage(pos);
+                        m_levelStartNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                                                   clamp01(img.y() / m_documentSize.height()));
+                        m_levelCurrentNorm = m_levelStartNorm;
+                        m_levelStartWidget = m_levelCurrentWidget = pos;
+                        m_levelDragging = true;
+                        update();
+                    }
+                }
+            }
+            return;
+        }
+
+        if (active.size() >= 2) {
+            if (m_touchCropDragging)
+                cancelTouchCropDrag();
+            m_touchTapEligible = false;
+            m_touchSwipeRecording = false;
+            m_touchMode = TouchMode::Pinch;
+            beginTouchPinch(active);
+            updateTouchPinch(active);
+            return;
+        }
+
+        const QPointF pos = active.first().position();
+        m_touchStartPos = m_touchLastPos = pos;
+        m_touchPointCount = 1;
+
+        if (m_cropMode) {
+            const QRectF ir = imageRect();
+            if (!ir.adjusted(-26.0, -26.0, 26.0, 26.0).contains(pos)) {
+                m_touchMode = TouchMode::Blocked;
+                return;
+            }
+            setFocus(Qt::MouseFocusReason);
+            const QPointF img = widgetToImage(pos);
+            m_pressNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                                  clamp01(img.y() / m_documentSize.height()));
+            m_touchPressNorm = m_pressNorm;
+            m_pressWidgetPos = pos;
+            m_touchPressWidgetPos = pos;
+            m_dragStartRect = m_cropNorm;
+            m_touchDragStartRect = m_cropNorm;
+            m_dragMoved = false;
+            m_touchCropMoved = false;
+            Handle h = handleAt(pos, true);
+            if (h == Handle::None)
+                h = normToScreen(m_cropNorm).contains(pos) ? Handle::Move : Handle::NewRect;
+            m_dragHandle = h;
+            m_touchDragHandle = h;
+            m_hoverHandle = h;
+            m_draggingCrop = true;
+            m_cropButtonDown = true;
+            m_touchCropDragging = true;
+            m_touchMode = TouchMode::Blocked;
+            updateHoverCursor(pos);
+            return;
+        }
+
+        const double s = logicalScale();
+        const bool canPan = !m_fitMode
+            && !m_documentSize.isEmpty() && s > 0.0
+            && (m_documentSize.width() * s > width() + 0.5
+                || m_documentSize.height() * s > height() + 0.5);
+        if (canPan) {
+            m_touchMode = TouchMode::SinglePan;
+            m_touchPanLastPos = pos;
+        } else {
+            m_touchMode = TouchMode::SingleSwipeCandidate;
+            m_touchSwipeRecording = true;
+        }
+        m_touchTapEligible = true;
+        if (m_touchLongPressTimer)
+            m_touchLongPressTimer->start();
+        return;
+    }
+
+    if (!m_touchActive)
+        return;
+
+    if (type == QEvent::TouchUpdate) {
+        m_touchPointCount = active.size();
+
+        if (m_touchMode == TouchMode::Pinch || active.size() >= 2) {
+            if (!m_touchPinching) {
+                if (m_touchCropDragging)
+                    cancelTouchCropDrag();
+                if (m_touchLongPressTimer)
+                    m_touchLongPressTimer->stop();
+                setTouchBeforeAfter(false);
+                m_touchTapEligible = false;
+                m_touchSwipeRecording = false;
+                m_touchHoldConsumed = true;
+                beginTouchPinch(active);
+                m_touchMode = TouchMode::Pinch;
+            }
+            if (active.size() >= 2) {
+                updateTouchPinch(active);
+            } else if (active.size() == 1) {
+                // One finger lifted during pinch: rebase softly, never jump.
+                m_touchPinching = false;
+                m_touchPointCount = 1;
+                const QPointF rem = active.first().position();
+                m_touchLastPos = rem;
+                m_touchTapEligible = false;
+                if (!m_cropMode && !m_fitMode) {
+                    m_touchMode = TouchMode::SinglePan;
+                    m_touchPanLastPos = rem;
+                    m_touchHoldConsumed = false;
+                } else {
+                    m_touchMode = TouchMode::Blocked;
+                    m_touchHoldConsumed = true;
+                }
+                if (m_touchSettleTimer)
+                    m_touchSettleTimer->start();
+            }
+            return;
+        }
+
+        if (active.isEmpty())
+            return;
+        const QPointF pos = active.first().position();
+        m_touchLastPos = pos;
+        const double moved = QLineF(pos, m_touchStartPos).length();
+
+        if (m_pickMode != PickMode::None) {
+            if (m_pickMode == PickMode::Level && m_levelDragging) {
+                const QRectF ir = imageRect();
+                const QPointF img = widgetToImage(pos);
+                m_levelCurrentNorm = QPointF(clamp01(img.x() / m_documentSize.width()),
+                                             clamp01(img.y() / m_documentSize.height()));
+                m_levelCurrentWidget = QPointF(std::clamp(pos.x(), ir.left(), ir.right()),
+                                               std::clamp(pos.y(), ir.top(), ir.bottom()));
+                update();
+            } else if (moved > 10.0) {
+                m_touchTapEligible = false;
+            }
+            return;
+        }
+
+        if (m_touchCropDragging) {
+            if (!m_touchCropMoved && moved > 3.0)
+                m_touchCropMoved = true;
+            if (m_touchCropMoved) {
+                m_dragMoved = true;
+                const QPointF img = widgetToImage(pos);
+                const QPointF pn(clamp01(img.x() / m_documentSize.width()),
+                                 clamp01(img.y() / m_documentSize.height()));
+                applyCropResize(pn);
+            }
+            return;
+        }
+
+        if (m_touchMode == TouchMode::Blocked) {
+            if (m_touchBeforeAfterActive && moved > 10.0)
+                setTouchBeforeAfter(false);
+            return;
+        }
+
+        if (moved > 10.0) {
+            if (m_touchLongPressTimer)
+                m_touchLongPressTimer->stop();
+            m_touchTapEligible = false;
+        }
+        if (m_touchBeforeAfterActive) {
+            if (moved > 10.0) {
+                setTouchBeforeAfter(false);
+                m_touchMode = TouchMode::Blocked;
+            }
+            return;
+        }
+        if (m_touchMode == TouchMode::SinglePan) {
+            const QPointF delta = pos - m_touchPanLastPos;
+            m_touchPanLastPos = pos;
+            if (m_touchHoldConsumed)
+                return;
+            if (!delta.isNull()) {
+                const double s = logicalScale();
+                if (s > 0.0) {
+                    const QPointF before = m_center;
+                    m_center -= delta / s;
+                    clampCenter();
+                    if (m_center != before) {
+                        m_touchTransformActive = true;
+                        m_touchFastPreview = true;
+                        if (m_touchSettleTimer)
+                            m_touchSettleTimer->start();
+                        emit viewChanged();
+                        update();
+                    }
+                }
+            }
+            return;
+        }
+        if (m_touchMode == TouchMode::SingleSwipeCandidate) {
+            if (moved > 10.0)
+                m_touchSwipeRecording = true;
+            return;
+        }
+        return;
+    }
+
+    if (type == QEvent::TouchEnd) {
+        QPointF endPos = m_touchLastPos;
+        for (const QEventPoint& pt : event->points()) {
+            if (pt.id() == m_touchPrimaryId) {
+                endPos = pt.position();
+                break;
+            }
+        }
+        const double moved = QLineF(endPos, m_touchStartPos).length();
+        const bool wasPinching = m_touchPinching;
+        const bool wasBlocked = m_touchHoldConsumed || m_touchMode == TouchMode::Blocked;
+        const bool wasPanning = m_touchMode == TouchMode::SinglePan && !m_touchPinching;
+
+        if (m_touchLongPressTimer)
+            m_touchLongPressTimer->stop();
+
+        if (m_pickMode != PickMode::None) {
+            if (m_pickMode == PickMode::Level && m_levelDragging) {
+                m_levelDragging = false;
+                const double dx = (m_levelCurrentNorm.x() - m_levelStartNorm.x()) * m_documentSize.width();
+                const double dy = (m_levelCurrentNorm.y() - m_levelStartNorm.y()) * m_documentSize.height();
+                if (std::hypot(dx, dy) >= 12.0) {
+                    const double angle = std::atan2(dy, dx) * kRadToDeg;
+                    emit levelLinePicked(m_levelStartNorm, m_levelCurrentNorm, angle);
+                }
+                update();
+            } else if (m_touchTapEligible && moved < 10.0 && !m_documentSize.isEmpty()) {
+                const QPointF img = widgetToImage(m_touchStartPos);
+                const double nx = img.x() / m_documentSize.width();
+                const double ny = img.y() / m_documentSize.height();
+                if (nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0) {
+                    const int px = std::clamp(int(std::floor(nx * m_image.width())), 0, m_image.width() - 1);
+                    const int py = std::clamp(int(std::floor(ny * m_image.height())), 0, m_image.height() - 1);
+                    const QColor c = m_image.pixelColor(px, py);
+                    emit colorPicked(c, nx, ny);
+                }
+            }
+            resetTouchState(false);
+            return;
+        }
+
+        if (m_touchCropDragging) {
+            const bool click = !m_touchCropMoved;
+            m_touchCropDragging = false;
+            m_touchCropMoved = false;
+            m_draggingCrop = false;
+            m_cropButtonDown = false;
+            if (click && m_cropNorm != m_touchDragStartRect) {
+                m_cropNorm = m_touchDragStartRect;
+                emit cropChanged();
+            }
+            m_dragHandle = Handle::None;
+            m_hoverHandle = Handle::None;
+            updateHoverCursor(endPos);
+            update();
+            resetTouchState(false);
+            return;
+        }
+
+        if (m_touchBeforeAfterActive) {
+            setTouchBeforeAfter(false);
+            finishTouchTransform();
+            resetTouchState(false);
+            return;
+        }
+
+        if (wasPinching || m_touchMode == TouchMode::Pinch) {
+            finishTouchTransform();
+            resetTouchState(false);
+            return;
+        }
+        const bool tapOrSwipeMode = m_touchMode == TouchMode::SinglePan
+            || m_touchMode == TouchMode::SingleSwipeCandidate;
+        if (!wasBlocked && tapOrSwipeMode) {
+            if (moved < 10.0) {
+                const qint64 now = m_touchClock.elapsed();
+                if (m_lastTouchTapMs >= 0 && now - m_lastTouchTapMs <= 350
+                    && QLineF(m_touchStartPos, m_lastTouchTapPos).length() <= 40.0) {
+                    m_lastTouchTapMs = -1;
+                    if (m_fitMode || physicalScale() <= fitPhysicalScale() + 1e-6)
+                        zoomToActualAt(m_touchStartPos);
+                    else
+                        setFitMode();
+                } else {
+                    m_lastTouchTapMs = now;
+                    m_lastTouchTapPos = m_touchStartPos;
+                }
+            } else if (m_touchMode == TouchMode::SingleSwipeCandidate && m_fitMode && !m_cropMode) {
+                const double dx = endPos.x() - m_touchStartPos.x();
+                const double dy = endPos.y() - m_touchStartPos.y();
+                const int dir = cf::touch::classifyFitSwipe(dx, dy);
+                if (dir != 0)
+                    emit swipeNavigate(dir);
+            }
+            finishTouchTransform();
+            resetTouchState(false);
+            return;
+        }
+        if (wasPanning) {
+            finishTouchTransform();
+            resetTouchState(false);
+            return;
+        }
+        finishTouchTransform();
+        resetTouchState(false);
+        return;
+    }
+}
+
 bool ImageCanvas::event(QEvent* event)
 {
-    if (m_debugInput && event
-        && (event->type() == QEvent::UngrabMouse
-            || event->type() == QEvent::TouchCancel
-            || event->type() == QEvent::Leave)) {
+    const QEvent::Type type = event ? event->type() : QEvent::None;
+    if (event && (type == QEvent::TouchBegin || type == QEvent::TouchUpdate
+                  || type == QEvent::TouchEnd || type == QEvent::TouchCancel)) {
+        auto* te = static_cast<QTouchEvent*>(event);
+        if (m_debugInput) {
+            const char* gs = m_touchBeforeAfterActive ? "beforeAfter"
+                : (m_touchPinching ? "pinch"
+                : (m_touchCropDragging ? "cropDrag"
+                : (m_touchActive ? "touch" : "idle")));
+            char detail[144];
+            std::snprintf(detail, sizeof(detail),
+                          "cropMode=%d dragging=%d handle=%d beforeAfter=%d fastPreview=%d",
+                          m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0, int(m_dragHandle),
+                          m_touchBeforeAfterActive ? 1 : 0, m_touchFastPreview ? 1 : 0);
+            cf::touch::logTouch("canvas", te, gs, detail);
+        }
+        if (m_image.isNull()) {
+            if (type == QEvent::TouchCancel)
+                resetTouchState(true);
+            event->ignore();
+            return false;
+        }
+        handleTouchEvent(te);
+        event->accept();
+        return true;
+    }
+    if (m_debugInput && event && type == QEvent::UngrabMouse) {
         std::fprintf(stderr, "[cf-input] event type=%d cropMode=%d dragging=%d down=%d\n",
-                     int(event->type()), m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0,
+                     int(type), m_cropMode ? 1 : 0, m_draggingCrop ? 1 : 0,
                      m_cropButtonDown ? 1 : 0);
         std::fflush(stderr);
     }
-    if (event && (event->type() == QEvent::TouchCancel || event->type() == QEvent::UngrabMouse)) {
+    if (event && type == QEvent::UngrabMouse) {
         // Normal releases clear these in mouseReleaseEvent() before Qt drops
-        // the implicit grab. If the grab is lost mid-drag (focus loss, modal
-        // window, compositor touch cancel), do not stay stuck in a drag.
+        // the implicit grab. If the grab is lost mid-drag, do not stay stuck.
         m_panning = false;
         m_levelDragging = false;
         if (m_draggingCrop || m_cropButtonDown) {
@@ -877,6 +1475,7 @@ bool ImageCanvas::event(QEvent* event)
             updateHoverCursor(QPointF(-10000.0, -10000.0));
             update();
         }
+        resetTouchState(false);
     }
     return QWidget::event(event);
 }
@@ -884,6 +1483,10 @@ bool ImageCanvas::event(QEvent* event)
 void ImageCanvas::mousePressEvent(QMouseEvent* event)
 {
     logMouseEvent("press", event);
+    if (shouldIgnoreSynthesizedMouse(event)) {
+        event->accept();
+        return;
+    }
     if (m_image.isNull()) {
         QWidget::mousePressEvent(event);
         return;
@@ -976,6 +1579,10 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
 void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
 {
     logMouseEvent("move", event);
+    if (shouldIgnoreSynthesizedMouse(event)) {
+        event->accept();
+        return;
+    }
     if (m_image.isNull())
         return;
     const QPointF pos = event->position();
@@ -1033,6 +1640,10 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent* event)
 void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
 {
     logMouseEvent("release", event);
+    if (shouldIgnoreSynthesizedMouse(event)) {
+        event->accept();
+        return;
+    }
     if (m_image.isNull()) {
         QWidget::mouseReleaseEvent(event);
         return;
@@ -1081,6 +1692,10 @@ void ImageCanvas::mouseReleaseEvent(QMouseEvent* event)
 
 void ImageCanvas::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    if (shouldIgnoreSynthesizedMouse(event)) {
+        event->accept();
+        return;
+    }
     if (m_image.isNull() || m_pickMode != PickMode::None
         || !(event->button() == Qt::LeftButton || event->buttons().testFlag(Qt::LeftButton))) {
         QWidget::mouseDoubleClickEvent(event);

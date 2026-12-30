@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.9.2 LANGUAGES CXX)
+project(cutting-floor VERSION 1.10.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,8 +59,7 @@ target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG PkgConfig::LIBRAW PkgConfig::USB1 PkgConfig::LCMS2)
 target_compile_options(cf_engine PRIVATE -Wall -Wextra -Wpedantic)
 
-qt_add_executable(cutting-floor
-    src/main.cpp
+add_library(cf_ui STATIC
     src/mainwindow.cpp
     src/mainwindow.h
     src/engine/editparams.h
@@ -89,12 +88,19 @@ qt_add_executable(cutting-floor
     src/ui/exiflabel.h
     src/ui/printdialog.cpp
     src/ui/printdialog.h
+    src/ui/touchutils.cpp
+    src/ui/touchutils.h
+)
+target_include_directories(cf_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(cf_ui PUBLIC cf_engine Qt6::Widgets Qt6::Concurrent Qt6::Svg)
+target_compile_definitions(cf_ui PUBLIC CF_VERSION="${PROJECT_VERSION}")
+target_compile_options(cf_ui PRIVATE -Wall -Wextra -Wpedantic)
+
+qt_add_executable(cutting-floor
+    src/main.cpp
     src/resources/resources.qrc
 )
-target_include_directories(cutting-floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(cutting-floor PRIVATE cf_engine Qt6::Widgets Qt6::Concurrent Qt6::Svg)
-target_compile_definitions(cutting-floor PRIVATE CF_VERSION="${PROJECT_VERSION}")
-target_compile_options(cutting-floor PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(cutting-floor PRIVATE cf_ui)
 
 include(GNUInstallDirs)
 install(TARGETS cutting-floor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -127,4 +133,12 @@ if(BUILD_TESTING)
     target_compile_options(cutting-floor-print-tests PRIVATE -Wall -Wextra)
     add_test(NAME print COMMAND cutting-floor-print-tests)
     set_tests_properties(print PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+    add_executable(cutting-floor-touch-tests tests/test_touch.cpp)
+    target_include_directories(cutting-floor-touch-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(cutting-floor-touch-tests PRIVATE cf_ui Qt6::Test)
+    target_compile_options(cutting-floor-touch-tests PRIVATE -Wall -Wextra)
+    add_test(NAME touch COMMAND cutting-floor-touch-tests)
+    set_tests_properties(touch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

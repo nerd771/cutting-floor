@@ -10,6 +10,7 @@
 #include "ui/filmstrip.h"
 #include "ui/histogramwidget.h"
 #include "ui/paramslider.h"
+#include "ui/touchutils.h"
 
 #include <QAbstractButton>
 #include <QAbstractFileIconProvider>
@@ -55,6 +56,7 @@
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <QTouchEvent>
 #include <QTreeView>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -311,7 +313,8 @@ public:
     explicit HelpButton(QWidget* parent = nullptr)
         : QPushButton(parent)
     {
-        setFixedSize(22, 22);
+        // 28 px invisible touch target; the painted 22 px circle stays compact.
+        setFixedSize(28, 28);
         setFocusPolicy(Qt::NoFocus);
         setCursor(Qt::PointingHandCursor);
         setAttribute(Qt::WA_Hover, true);
@@ -319,8 +322,8 @@ public:
         setText(QStringLiteral("?"));
     }
 
-    QSize sizeHint() const override { return QSize(22, 22); }
-    QSize minimumSizeHint() const override { return QSize(22, 22); }
+    QSize sizeHint() const override { return QSize(28, 28); }
+    QSize minimumSizeHint() const override { return QSize(28, 28); }
 
 protected:
     void enterEvent(QEnterEvent* event) override
@@ -349,7 +352,7 @@ protected:
             fg = QColor(0x66, 0x66, 0x66);
             bg = QColor(Qt::transparent);
         }
-        const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        const QRectF r = QRectF(rect()).adjusted(3.0, 3.0, -3.0, -3.0);
         p.setPen(QPen(border, 1.0));
         p.setBrush(bg);
         p.drawEllipse(r);
@@ -396,6 +399,10 @@ QString helpHtml(bool tableMode)
         row(QStringLiteral("Markers"),
             QStringLiteral("<span style='color:#E03A32;'>●</span> red = Saved / Overwritten · "
                            "<span style='color:#E6E6E6;'>•</span> white = unsaved edits or an _edited copy"));
+        row(QStringLiteral("Touch scroll &amp; preview"),
+            QStringLiteral("1-finger drag scrolls · long tap = Hold Space preview · pinch = COLS"));
+        row(QStringLiteral("Touch taps"),
+            QStringLiteral("Tap selects a frame · double-tap opens it in DEVELOP"));
     } else {
         row(QStringLiteral("Zoom &amp; pan"),
             QStringLiteral("Wheel zooms to cursor · drag pans · Fit · 1:1 shows true 100% pixels · Z toggles Fit / 1:1"));
@@ -412,6 +419,10 @@ QString helpHtml(bool tableMode)
             QStringLiteral("Ctrl+Shift+C copies tone/colour/lens/preset (no crop) · Ctrl+Shift+V pastes to the current frame · Ctrl+Z Undo"));
         row(QStringLiteral("Actions"),
             QStringLiteral("P Pick · Ctrl+S Save Copy · Ctrl+Z Undo · F11 Fullscreen"));
+        row(QStringLiteral("Touch zoom &amp; pan"),
+            QStringLiteral("Pinch = zoom + pan · 1-finger drag pans when zoomed · swipe in Fit = prev./next photo"));
+        row(QStringLiteral("Touch taps"),
+            QStringLiteral("Double-tap = Fit ↔ 1:1 at tap point · long-press = before/after"));
     }
     html += QStringLiteral("</table></div>");
     return html;
@@ -424,6 +435,7 @@ public:
     {
         setObjectName(QStringLiteral("helpPopup"));
         setAttribute(Qt::WA_DeleteOnClose, true);
+        setAttribute(Qt::WA_AcceptTouchEvents, true);
         setFixedWidth(470);
         auto* lay = new QVBoxLayout(this);
         lay->setContentsMargins(16, 14, 16, 14);
@@ -465,6 +477,15 @@ public:
     }
 
 protected:
+    bool event(QEvent* event) override
+    {
+        if (event && (event->type() == QEvent::TouchBegin || event->type() == QEvent::TouchEnd)) {
+            close();
+            event->accept();
+            return true;
+        }
+        return QFrame::event(event);
+    }
     void keyPressEvent(QKeyEvent* event) override
     {
         if (event->key() == Qt::Key_Escape) {
@@ -882,7 +903,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.9.2"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.10.0"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -1224,7 +1245,7 @@ QWidget* MainWindow::buildRightPanel()
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(0);
     m_canvas = new ImageCanvas(right);
-    m_canvas->setToolTip(QStringLiteral("Wheel: zoom to cursor · Drag: pan · Double-click: Fit / 100%\nHold Space or press \\: before / after\nG / Esc: contact sheet · P: pick · R / К: rotate"));
+    m_canvas->setToolTip(QStringLiteral("Wheel: zoom to cursor · Drag: pan · Double-click: Fit / 100%\nTouch: pinch zoom+pan · drag pans zoomed photo · swipe in Fit prev/next · double-tap Fit/1:1 · long-press before/after\nHold Space or press \\: before / after\nG / Esc: contact sheet · P: pick · R / К: rotate"));
     l->addWidget(m_canvas, 1);
     return right;
 }
@@ -1427,10 +1448,13 @@ QWidget* MainWindow::buildTableSidePanel()
     m_folderTree->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_folderTree->setSelectionMode(QAbstractItemView::SingleSelection);
     m_folderTree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_folderTree->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     m_folderTree->setIconSize(QSize(16, 16));
     m_folderTree->setFrameShape(QFrame::NoFrame);
     m_folderTree->setToolTip(QStringLiteral("Single-click a folder to load it onto the contact sheet"));
     m_folderTree->setMinimumHeight(150);
+    cf::touch::enableTouchScroll(m_folderTree, Qt::Vertical);
+    cf::touch::setTouchScrollDragStart(m_folderTree, 10);
     l->addWidget(m_folderTree, 1);
 
     auto* info = new QWidget(panel);
@@ -1510,6 +1534,8 @@ QWidget* MainWindow::buildLeftPanel()
     m_controlsScroll->setFrameShape(QFrame::NoFrame);
     m_controlsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_controlsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    cf::touch::enableTouchScroll(m_controlsScroll, Qt::Vertical);
+    cf::touch::setTouchScrollDragStart(m_controlsScroll, 10);
 
     auto* content = new QWidget;
     content->setObjectName(QStringLiteral("controlsContent"));
@@ -1660,6 +1686,7 @@ QWidget* MainWindow::buildLeftPanel()
     m_cropRatioCombo->setFocusPolicy(Qt::NoFocus);
     m_cropRatioCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_cropRatioCombo->setToolTip(QStringLiteral("Crop aspect ratio"));
+    cf::touch::enableTouchComboBox(m_cropRatioCombo);
     cropRow->addWidget(m_cropRatioCombo, 1);
     m_cropBtn = new QPushButton(QStringLiteral("Crop"), cropParent);
     m_cropBtn->setCheckable(true);
@@ -1784,6 +1811,7 @@ QWidget* MainWindow::buildLeftPanel()
     m_filterCombo->setFixedHeight(27);
     m_filterCombo->setFocusPolicy(Qt::NoFocus);
     m_filterCombo->setToolTip(QStringLiteral("DAIDO colour filter mix before monochrome conversion"));
+    cf::touch::enableTouchComboBox(m_filterCombo);
     m_bwResetBtn = new QPushButton(QStringLiteral("Reset"), daidoParent);
     m_bwResetBtn->setFixedSize(60, 27);
     m_bwResetBtn->setFocusPolicy(Qt::NoFocus);
@@ -2713,6 +2741,18 @@ void MainWindow::connectDevelopSignals()
     connect(m_canvas, &ImageCanvas::cropCommittedByDoubleClick, this, [this]() {
         if (m_cropMode)
             exitCropMode(true);
+    });
+    connect(m_canvas, &ImageCanvas::swipeNavigate, this, [this](int direction) {
+        if (m_mode == AppMode::Develop && !m_cropMode && !compareActive())
+            navigateFrame(direction);
+    });
+    connect(m_canvas, &ImageCanvas::beforeAfterHoldChanged, this, [this](bool held) {
+        if (m_mode == AppMode::Develop && m_frame.ok)
+            setCompareHeld(held);
+    });
+    connect(m_canvas, &ImageCanvas::touchInteractionSettled, this, [this]() {
+        if (m_mode == AppMode::Develop && m_canvas && !m_canvas->isTouchTransforming())
+            ensureFullResForCurrentView();
     });
 
     connect(m_filmstrip, &FilmstripWidget::rowActivated, this, [this](int row) {
@@ -4267,6 +4307,10 @@ void MainWindow::releaseActiveFullRes(bool trim)
 void MainWindow::onCanvasViewChanged()
 {
     if (!m_frame.ok || m_mode != AppMode::Develop || compareActive())
+        return;
+    // During pinch/pan fingers scale the fast proxy; the single-shot settle
+    // signal requests the honest full-res ROI after TouchEnd or 110 ms pause.
+    if (m_canvas && m_canvas->isTouchTransforming())
         return;
     ensureFullResForCurrentView();
 }
@@ -6032,6 +6076,16 @@ bool MainWindow::handleWindowResizePress(QEvent* event)
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
     const QEvent::Type type = event->type();
+    // Help / Print FAQ popups close on any touch tap (including outside).
+    if (type == QEvent::TouchBegin) {
+        if (QWidget* popup = QApplication::activePopupWidget()) {
+            const QString name = popup->objectName();
+            if (name == QLatin1String("helpPopup") || name == QLatin1String("printFaqPopup")) {
+                popup->close();
+                return true;
+            }
+        }
+    }
     if (watched == this) {
         if (type == QEvent::WindowDeactivate) {
             if (m_compareHeld) {
@@ -6067,7 +6121,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     if (type == QEvent::KeyPress || type == QEvent::KeyRelease || type == QEvent::MouseButtonPress
         || type == QEvent::MouseButtonRelease || type == QEvent::MouseButtonDblClick
         || type == QEvent::MouseMove || type == QEvent::Wheel || type == QEvent::TouchBegin
-        || type == QEvent::TouchUpdate || type == QEvent::TouchEnd || type == QEvent::FocusIn
+        || type == QEvent::TouchUpdate || type == QEvent::TouchEnd || type == QEvent::TouchCancel
+        || type == QEvent::FocusIn
         || type == QEvent::WindowActivate) {
         noteActivity();
     }

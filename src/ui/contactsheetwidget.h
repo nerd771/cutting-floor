@@ -93,6 +93,10 @@ public:
     // hidden by the filter, returns the viewport centre mapped to global).
     QPoint cellCenterGlobal(int row) const;
 
+    // Touch gesture state (used by headless tests / diagnostics).
+    bool isTouchSequenceActive() const;
+    bool isTouchPinching() const;
+
 signals:
     void currentRowChanged(int row);
     void rowActivated(int row);

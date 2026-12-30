@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.9.2
+Version:        1.10.0
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, 1-sheet calibration, 35 mm TABLE film and DAIDO
+Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and DAIDO
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -149,6 +149,26 @@ incomplete last row while leaving clean black table to the right. The
 sprocket band is rendered once into a small DPR-aware QPixmap cache keyed by
 strip width / COLS / devicePixelRatio and blitted with drawPixmap per row,
 so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
+Cutting Floor 1.10 adds full touchscreen and multitouch control for Fedora
+KDE Plasma/Wayland tablets and touch laptops while preserving mouse and
+TrackPoint behavior: shared QScroller TouchGesture (never mouse gesture)
+inertial scrolling on FOLDERS, TABLE, DEVELOP sidebar, Filmstrip, Print
+PRINT/CALIBRATE panels and combo lists with ScrollPerPixel, OvershootAlwaysOff,
+10 px drag threshold (13 px Filmstrip), 60 FPS; QTouchEvent::points() handling
+with explicit TouchCancel resets and CF_DEBUG_INPUT touch logging; TABLE tap
+select, double-tap DEVELOP, 450 ms long-press Hold Space preview (motion
+cancels, release closes), two-finger pinch switching COLS 8/6/5/4 with
+1.25x/0.80x hysteresis and temporary QScroller pause; DEVELOP canvas anchored
+two-finger pinch zoom + pan during gesture using fast proxy, honest full-res
+1:1 ROI after TouchEnd or 110 ms pause, release on Fit with malloc_trim(0);
+one-finger pan when zoomed, Fit horizontal swipe (>=90 px, |dx|>1.5|dy|)
+previous/next, double-tap Fit<->1:1 at tapped pixel, long-press before/after;
+Crop touch handles with 26/24 px invisible hit zones, second finger cancels
+unfinished crop drag and switches to pinch/pan; sliders protect from scroll
+(vertical drag scrolls panel without changing value or creating Undo,
+horizontal/120 ms hold adjusts, double-tap resets, TouchCancel restores);
+hidden touch padding for ?/reset/headers, 11 px scrollbars (13 px Filmstrip),
+Print preview drag + pinch cropZoom, ? popups close on tap outside.
 Cutting Floor 1.9.2 refines the TABLE contact sheet: the film-slot aspect is
 derived asynchronously from the folder's decoded frames (4:3 default, 3:2 when
 3:2 is the majority) so 4:3 Ricoh GX100/F828 frames fill the slot width with no
@@ -215,6 +235,38 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.10.0-1
+- Add touchscreen / multitouch support with shared touchutils:
+  enableTouchScroll() QScroller::TouchGesture + ScrollPerPixel,
+  OvershootAlwaysOff, DragStartDistance 10 px (13 px Filmstrip),
+  DecelerationFactor 0.135, DragVelocitySmoothingFactor 0.6,
+  MaximumVelocity 0.65, AxisLockThreshold 0.32, Fps60, WA_AcceptTouchEvents on
+  QAbstractScrollArea viewports (FOLDERS, TABLE, DEVELOP sidebar, Filmstrip,
+  Print panels/profiles, combo views) and canvas/popups
+- TABLE: tap select, double-tap DEVELOP, 450 ms long-press Hold Space preview
+  (move cancels, release closes), two-finger pinch COLS 8/6/5/4 with
+  1.25x/0.80x hysteresis and QScroller pause/resume; TouchCancel reset
+- DEVELOP canvas: anchored two-finger pinch+pan, fast proxy during gesture,
+  full-res ROI after TouchEnd/110 ms pause (release at Fit + malloc_trim),
+  1-finger pan when zoomed, Fit swipe >=90 px (|dx|>1.5|dy|) prev/next,
+  double-tap Fit<->1:1 at tapped pixel, long-press before/after; Crop touch
+  handles 26/24 px hit zones, 2nd finger cancels crop drag to pinch/pan;
+  mouse/TrackPoint buttons testFlag(LeftButton) path unchanged
+- Sliders: QScrollArea touch arbiter classifies vertical drag -> panel scroll
+  with untouched value (no Undo), horizontal or 120 ms hold -> slider,
+  double-tap reset, TouchCancel restore; touch tap synthesis for headers and
+  buttons without resizing UI; scrollbars 11 px, Filmstrip 13 px preserved
+- Print preview drag + two-finger pinch cropZoom (Borderless Fill), Print
+  scroll panels and combo lists touch scroll; ? popups close on touch tap;
+  help rows document TABLE/DEVELOP touch gestures; CF_DEBUG_INPUT logs all
+  touch events (pointCount, device, gestureState); zero idle timers
+- Tests: new cutting-floor-touch-tests (229 checks: pinch math anchor/clamp,
+  one-finger lift, swipe/slider classifiers, TouchCancel, crop TrackPoint and
+  touch hit zones, QScroller wiring/properties, tap/long/pinch/scroll on
+  TABLE/FOLDERS/sidebar/Filmstrip/Print, slider Undo cleanliness); print
+  tests extended to 212 (cropZoom), engine 2215, state 648; IFUNC 16/48,
+  idle 0.0-0.2% CPU; update docs screenshots and README touch block
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9.2-1
 - Fix TABLE contact-sheet geometry: film-slot aspect is chosen from the
   folder's decoded frames (4:3 default, 3:2 when 3:2 is the clear majority)

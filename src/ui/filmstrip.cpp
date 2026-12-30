@@ -2,6 +2,7 @@
 #include "ui/filmstrip.h"
 
 #include "engine/imageio.h"
+#include "ui/touchutils.h"
 
 #include <QAbstractListModel>
 #include <QCoreApplication>
@@ -17,7 +18,9 @@
 #include <QPainter>
 #include <QPointer>
 #include <QRunnable>
+#include <QScroller>
 #include <QScrollBar>
+#include <QTouchEvent>
 #include <QStyledItemDelegate>
 #include <QThread>
 #include <QThreadPool>
@@ -641,6 +644,12 @@ FilmstripWidget::FilmstripWidget(QWidget* parent)
     layout->addWidget(m_view, 1);
     setFixedHeight(m_preferredHeight);
 
+    // Touchscreen horizontal inertia: TouchGesture only (mouse and
+    // TrackPoint keep their normal press/drag path), 13 px drag threshold so
+    // taps open thumbnails while horizontal flicks scroll smoothly.
+    cf::touch::enableTouchScroll(m_view, Qt::Horizontal);
+    cf::touch::setTouchScrollDragStart(m_view, 13);
+
     m_view->viewport()->installEventFilter(this);
     m_view->installEventFilter(this);
     installEventFilter(this);
@@ -1061,6 +1070,73 @@ void FilmstripWidget::ensureSelectionForRow(int row)
 
 bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
 {
+    if (m_view && watched == m_view->viewport()) {
+        const QEvent::Type t = event->type();
+        if (t == QEvent::TouchBegin || t == QEvent::TouchUpdate
+            || t == QEvent::TouchEnd || t == QEvent::TouchCancel) {
+            auto* te = static_cast<QTouchEvent*>(event);
+            event->accept();
+            const QList<QEventPoint> active = cf::touch::activePoints(te);
+            if (cf::touch::inputDebugEnabled()) {
+                const char* gs = t == QEvent::TouchCancel ? "cancel"
+                    : (m_touchMoved ? "horizontalFlick" : "touch");
+                cf::touch::logTouch("filmstrip", te, gs);
+            }
+            if (t == QEvent::TouchBegin) {
+                m_touchActive = true;
+                m_touchPoints = int(active.size());
+                m_touchMoved = false;
+                m_touchPressRow = -1;
+                if (!active.isEmpty()) {
+                    const QPointF pos = active.first().position();
+                    m_touchStartPos = pos;
+                    const QModelIndex idx = m_view->indexAt(pos.toPoint());
+                    m_touchPressRow = idx.isValid() ? idx.row() : -1;
+                }
+            } else if (t == QEvent::TouchUpdate) {
+                m_touchPoints = int(active.size());
+                if (!active.isEmpty() && m_touchPoints == 1) {
+                    const QPointF d = active.first().position() - m_touchStartPos;
+                    if (std::abs(d.x()) > 13.0 || std::abs(d.y()) > 13.0)
+                        m_touchMoved = true;
+                } else if (m_touchPoints >= 2) {
+                    m_touchMoved = true;
+                }
+            } else if (t == QEvent::TouchEnd) {
+                const int pressRow = m_touchPressRow;
+                const bool tapped = m_touchActive && !m_touchMoved && m_touchPoints == 1
+                    && pressRow >= 0;
+                m_touchActive = false;
+                m_touchPoints = 0;
+                m_touchMoved = false;
+                m_touchPressRow = -1;
+                if (tapped) {
+                    const QModelIndex idx = m_view->indexAt(m_touchStartPos.toPoint());
+                    const int row = idx.isValid() ? idx.row() : -1;
+                    if (row == pressRow) {
+                        m_centerOnResize = false;
+                        m_selectionAnchorRow = row;
+                        collapseSelectionToRow(row);
+                        emit rowActivated(row);
+                    }
+                }
+                // Keep QScroller/TouchGesture alive; touch is accepted below.
+                return true;
+            } else if (t == QEvent::TouchCancel) {
+                m_touchActive = false;
+                m_touchPoints = 0;
+                m_touchMoved = false;
+                m_touchPressRow = -1;
+                if (QScroller* sc = QScroller::scroller(m_view->viewport()))
+                    sc->stop();
+                return true;
+            }
+            // Accept so TouchUpdate/TouchEnd keep arriving; QScroller's
+            // application-level TouchGesture recognizer still drives inertia.
+            event->accept();
+            return true;
+        }
+    }
     if (m_watchedWindow && watched == m_watchedWindow
         && (event->type() == QEvent::WindowActivate || event->type() == QEvent::Show
             || event->type() == QEvent::WindowStateChange)) {
@@ -1069,6 +1145,11 @@ bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
     if (m_view && watched == m_view->viewport()) {
         if (event->type() == QEvent::MouseButtonPress) {
             auto* me = static_cast<QMouseEvent*>(event);
+            if (cf::touch::isSynthesizedMouse(me) && m_touchActive
+                && (m_touchPoints >= 2 || m_touchMoved)) {
+                me->accept();
+                return true;
+            }
             const QModelIndex idx = m_view->indexAt(me->position().toPoint());
             const int row = idx.isValid() ? idx.row() : -1;
             if (me->button() == Qt::RightButton) {
@@ -1088,6 +1169,12 @@ bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event)
             }
         } else if (event->type() == QEvent::MouseButtonRelease) {
             auto* me = static_cast<QMouseEvent*>(event);
+            if (cf::touch::isSynthesizedMouse(me) && m_touchActive
+                && (m_touchPoints >= 2 || m_touchMoved)) {
+                m_leftPressed = false;
+                me->accept();
+                return true;
+            }
             if (me->button() == Qt::LeftButton && m_leftPressed) {
                 m_leftPressed = false;
                 const QModelIndex idx = m_view->indexAt(me->position().toPoint());
