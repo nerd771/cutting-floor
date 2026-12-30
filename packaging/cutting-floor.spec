@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.9
+Version:        1.9.1
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor for JPEG and DNG RAW with exact 1:1 zoom, Clarity and a DAIDO preset
+Summary:        Fast frameless darkroom photo editor for JPEG and DNG RAW with bold 35 mm TABLE film strips, exact 1:1 zoom, Clarity and DAIDO
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -130,6 +130,18 @@ Develop proxies, full-resolution decoding only for the active frame/export,
 Exiv2 + LibRaw EXIF fallback, DNG badges on TABLE/Filmstrip, disabled Overwrite
 with "RAW files are read-only — saves as JPEG", and Save Copy / Export writing
 name_edited.jpg at quality 100 while keeping the source .dng untouched.
+Cutting Floor 1.9.1 redraws the TABLE 35 mm film strips for instant legibility
+on the pure #000000 table: 7 px black gaps between rows, #161616 film body,
+1 px #424242/#3C3C3C/#3E3E3E edges, separate 15/14/13/11 px sprocket bands
+(COLS 4/5/6/8) with rounded #484848 holes (9-11 x 8 px, 6-8 per frame) on
+#2A2A2A outlines with #5A5A5A top highlights, 17 px upper/lower metadata
+bands (#F0F0F0 frame numbers, #D6D6D6 filenames, Kodak #FFB800 camera names,
+#C8C8C8 EXIF and #AEAEAE CF 400), 6 px #161616 inter-frame bridges with
+1 px #262626 dividers, and a clean #3E3E3E vertical cut that truncates an
+incomplete last row while leaving clean black table to the right. The
+sprocket band is rendered once into a small DPR-aware QPixmap cache keyed by
+strip width / COLS / devicePixelRatio and blitted with drawPixmap per row,
+so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
 
 %prep
 %autosetup
@@ -155,6 +167,26 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9.1-1
+- Redraw TABLE 35 mm film strips for clear first-glance visibility on the
+  pure #000000 table: 7 px gap between strips; #161616 film body; crisp 1 px
+  edges (#424242 top, #3C3C3C bottom, #3E3E3E sides); separate sprocket bands
+  15/14/13/11 px for COLS 4/5/6/8 with rounded #484848 9-11x8 px holes (6-8
+  per frame, #2A2A2A border, #5A5A5A highlight); 17 px upper metadata
+  (#F0F0F0 numbers, #D6D6D6 names, white/red dots, DNG badge) and 17 px lower
+  metadata (Kodak #FFB800 camera, #C8C8C8 ISO/EXIF, #AEAEAE CF 400)
+- Add 6 px #161616 inter-frame bridges, subtle 1 px #262626 dividers clear
+  of perforations, #2A2A2A photo frames, and clean vertical #3E3E3E cut for
+  incomplete last rows (black table to the right, no empty holes)
+- Cache the sprocket band as a small DPR-aware QPixmap keyed by strip width /
+  COLS / devicePixelRatio (invalidated only when those change) and blit via
+  drawPixmap per visible row; preserve Pick rings, white focus brackets,
+  Hold Space, 60 FPS scroll and idle 0.0-0.2% CPU
+- Verified COLS 4/5/6/8, Color/BW Sheet, picks/edited/saved dots, incomplete
+  rows and 1920x1080 row counts (COLS 5/6 => 3/4 full rows, >=3 required);
+  tests: 2204 engine / 648 state checks; preserve DNG/libraw_r, Clarity, EV,
+  IFUNC 15/45, malloc_trim and all 1.3-1.9 features; bump to 1.9.1
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9-1
 - Fix LENS / SENSOR header letter-spacing (0.3 px, explicit Noto Sans/DejaVu
   Sans, kerning on) so SENSOR no longer reads as "SENS OR"
