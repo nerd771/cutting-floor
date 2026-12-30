@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.10.0
+Version:        1.10.1
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and DAIDO
 
@@ -149,6 +149,20 @@ incomplete last row while leaving clean black table to the right. The
 sprocket band is rendered once into a small DPR-aware QPixmap cache keyed by
 strip width / COLS / devicePixelRatio and blitted with drawPixmap per row,
 so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
+Cutting Floor 1.10.1 fixes Canon SELPHY USB detection and permissions after
+hardware verification with a real CP740: lsusb reports 04a9:3171 and
+selphy_print backend_canonselphy.c (v0.105) confirms USB_PID_CANON_CP200
+0x307C / USB_PID_CANON_CP740 0x3171. The udev rule (99-cutting-floor-selphy.rules)
+now explicitly invokes RUN{builtin}+="uaccess" (needed because 99 >
+73-seat-late.rules) for 04a9:307c, 04a9:3171 and all Canon USB printer-class
+devices, and %%post reapplies uaccess ACL to already-connected 04a9 hardware.
+detectPrinters() lists every connected 04a9 SELPHY/printer device (supported
+table + known legacy IDs from selphy_print), keeps libusb_open() failures in
+DeviceInfo (LIBUSB_ERROR_ACCESS / BUSY / NO_DEVICE code + canonical name +
+text) and shows the exact cause in the PRINTER status instead of hiding it
+behind "not found"; Print auto-selects the connected Model (CP740 when a
+CP740 is found, even with Dry Run selected). printDirect() reports exact
+libusb error descriptions as well.
 Cutting Floor 1.10 adds full touchscreen and multitouch control for Fedora
 KDE Plasma/Wayland tablets and touch laptops while preserving mouse and
 TrackPoint behavior: shared QScroller TouchGesture (never mouse gesture)
@@ -215,6 +229,9 @@ fi
 %post
 if [ -x /usr/bin/udevadm ]; then
   /usr/bin/udevadm control --reload-rules >/dev/null 2>&1 || :
+  # Re-apply uaccess ACL for already-connected Canon SELPHY devices as well
+  # as future hotplugs (RUN{builtin}+="uaccess" in the installed rule).
+  /usr/bin/udevadm trigger --subsystem-match=usb --attr-match=idVendor=04a9 --action=change --settle >/dev/null 2>&1 || :
   /usr/bin/udevadm trigger --subsystem-match=usb --action=add >/dev/null 2>&1 || :
 fi
 
@@ -235,6 +252,28 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.10.1-1
+- Verify real Canon SELPHY CP740 on USB: lsusb = 04a9:3171; selphy_print
+  backend_canonselphy.c (v0.105) confirms CP-200 0x307C / CP740 0x3171;
+  Gutenprint backend matches; expose verified kSupportedPrinters table and
+  known legacy 04a9 SELPHY ID table in selphybackend
+- udev rule fix: 99-cutting-floor-selphy.rules is numbered after
+  73-seat-late.rules, so TAG+="uaccess" alone did not run the uaccess builtin
+  and /dev/bus/usb/003/023 stayed root:lp without ACL. Add
+  RUN{builtin}+="uaccess" for CP-200 04a9:307c, CP740 04a9:3171 and generic
+  Canon 04a9 printer-class fallback; %%post reloads + triggers idVendor=04a9
+  change/add and settles so already-connected printers get the ACL
+- detectPrinters() lists all connected 04a9 SELPHY/printer-class devices
+  (supported CP-200/CP740 and unsupported known legacy models), records exact
+  libusb_open() errors (LIBUSB_ERROR_ACCESS/BUSY/NO_DEVICE code + canonical
+  name + text) without treating them as "not found"; PRINTER status shows all
+  devices and exact warning; Print auto-selects CP740/CP-200 Model for the
+  detected supported device (also in Dry Run); printDirect uses the same
+  detailed libusb error description
+- tests: print suite 219 checks (adds LIBUSB_ERROR_ACCESS/NO_DEVICE/BUSY
+  formatting checks); touch 229, engine 2215, state 648; rebuild RPM 1.10.1
+  and verify real Refresh detection on CP740 without printing
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.10.0-1
 - Add touchscreen / multitouch support with shared touchutils:
   enableTouchScroll() QScroller::TouchGesture + ScrollPerPixel,

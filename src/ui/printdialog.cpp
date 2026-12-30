@@ -529,6 +529,24 @@ struct PrintDialog::Impl {
         return backendCombo ? backendCombo->currentData().toString() : QStringLiteral("direct");
     }
 
+    const cf::Selphy::DeviceInfo* firstSupportedDetected() const
+    {
+        for (const cf::Selphy::DeviceInfo& d : detected) {
+            if (d.supported)
+                return &d;
+        }
+        return nullptr;
+    }
+
+    bool hasOpenErrors() const
+    {
+        for (const cf::Selphy::DeviceInfo& d : detected) {
+            if (d.openError != 0)
+                return true;
+        }
+        return false;
+    }
+
     cf::Selphy::Model effectiveModel() const
     {
         const int data = modelCombo ? modelCombo->currentData().toInt() : -1;
@@ -536,8 +554,8 @@ struct PrintDialog::Impl {
             return cf::Selphy::Model::CP200;
         if (data == 1)
             return cf::Selphy::Model::CP740;
-        if (!detected.isEmpty())
-            return detected.first().model;
+        if (const cf::Selphy::DeviceInfo* d = firstSupportedDetected())
+            return d->model;
         return cf::Selphy::Model::CP200;
     }
 
@@ -1005,27 +1023,47 @@ struct PrintDialog::Impl {
         if (!printerStatus)
             return;
         if (!detected.isEmpty()) {
-            const cf::Selphy::DeviceInfo& d0 = detected.first();
-            QString txt = QStringLiteral("● %1 · USB %2:%3")
-                              .arg(d0.modelName)
-                              .arg(d0.vendorId, 4, 16, QLatin1Char('0'))
-                              .arg(d0.productId, 4, 16, QLatin1Char('0'));
-            if (!d0.serial.isEmpty())
-                txt += QStringLiteral(" · %1").arg(d0.serial);
-            if (detected.size() > 1)
-                txt += QStringLiteral(" (+%1 more)").arg(detected.size() - 1);
-            printerStatus->setText(txt);
-            printerStatus->setStyleSheet(QStringLiteral("color:#FFB800; font-weight:bold;"));
-            // Select the detected model unless the user chose Dry Run.
-            if (backendKey() != QLatin1String("dryrun") && modelCombo) {
-                const QSignalBlocker sb(modelCombo);
-                modelCombo->setCurrentIndex(d0.model == cf::Selphy::Model::CP740 ? 2 : 1);
+            QStringList lines;
+            bool anySupported = false;
+            bool anyOpenError = false;
+            for (const cf::Selphy::DeviceInfo& d : detected) {
+                QString line = QStringLiteral("%1 %2 · USB %3:%4")
+                                   .arg(d.supported ? QStringLiteral("●") : QStringLiteral("•"),
+                                        d.modelName,
+                                        QString::number(d.vendorId, 16).rightJustified(4, QLatin1Char('0')),
+                                        QString::number(d.productId, 16).rightJustified(4, QLatin1Char('0')));
+                if (!d.serial.isEmpty())
+                    line += QStringLiteral(" · %1").arg(d.serial);
+                if (d.openError != 0) {
+                    anyOpenError = true;
+                    line += QStringLiteral(" · ⚠ %1").arg(d.openErrorMessage);
+                } else if (!d.supported) {
+                    line += QStringLiteral(" · unsupported by Direct USB backend");
+                } else {
+                    anySupported = true;
+                }
+                lines.append(line);
             }
+            printerStatus->setText(lines.join(QLatin1Char('\n')));
+            if (anyOpenError)
+                printerStatus->setStyleSheet(QStringLiteral("color:#FF9A5A; font-weight:bold;"));
+            else if (anySupported)
+                printerStatus->setStyleSheet(QStringLiteral("color:#FFB800; font-weight:bold;"));
+            else
+                printerStatus->setStyleSheet(QStringLiteral("color:#A8A8A8;"));
+            // Auto-select Model for the actually connected supported printer
+            // (e.g. CP740 04a9:3171) even if Dry Run / another model was set.
+            if (const cf::Selphy::DeviceInfo* connected = firstSupportedDetected()) {
+                if (modelCombo) {
+                    const QSignalBlocker sb(modelCombo);
+                    modelCombo->setCurrentIndex(connected->model == cf::Selphy::Model::CP740 ? 2 : 1);
+                }
+            }
+        } else if (!err.isEmpty()) {
+            printerStatus->setText(QStringLiteral("USB detection error: %1").arg(err));
+            printerStatus->setStyleSheet(QStringLiteral("color:#FF9A5A; font-weight:bold;"));
         } else {
-            QString msg = QStringLiteral("No Canon SELPHY CP-200 / CP740 detected on USB");
-            if (!err.isEmpty())
-                msg += QStringLiteral(" (%1)").arg(err);
-            printerStatus->setText(msg);
+            printerStatus->setText(QStringLiteral("No Canon SELPHY CP-200 (04a9:307c) / CP740 (04a9:3171) detected on USB"));
             printerStatus->setStyleSheet(QStringLiteral("color:#A8A8A8;"));
         }
         updatePrinterUi();
@@ -1483,6 +1521,7 @@ struct PrintDialog::Impl {
         printerStatus->setWordWrap(true);
         refreshBtn = new QPushButton(QStringLiteral("Refresh"), printPage);
         refreshBtn->setObjectName(QStringLiteral("ghostButton"));
+        refreshBtn->setAccessibleName(QStringLiteral("Refresh USB printers"));
         refreshBtn->setFocusPolicy(Qt::NoFocus);
         refreshBtn->setCursor(Qt::PointingHandCursor);
         printerRow->addWidget(printerStatus, 1);
@@ -1494,6 +1533,7 @@ struct PrintDialog::Impl {
         printerForm->setVerticalSpacing(6);
         printerForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         modelCombo = new NoWheelComboBox(printPage);
+        modelCombo->setObjectName(QStringLiteral("printModelCombo"));
         modelCombo->addItem(QStringLiteral("Auto (USB detected)"), -1);
         modelCombo->addItem(QStringLiteral("Canon SELPHY CP-200"), 0);
         modelCombo->addItem(QStringLiteral("Canon SELPHY CP740"), 1);
@@ -1829,8 +1869,14 @@ struct PrintDialog::Impl {
         QObject::connect(refreshBtn, &QPushButton::clicked, q, [this]() {
             refreshPrinters();
             refreshCups();
-            if (statusLabel)
-                statusLabel->setText(printersScanned ? QStringLiteral("USB scan complete (libusb context released).") : QStringLiteral("Ready"));
+            if (statusLabel) {
+                if (detected.isEmpty())
+                    statusLabel->setText(QStringLiteral("USB scan: no Canon SELPHY detected (libusb context released)."));
+                else if (hasOpenErrors())
+                    statusLabel->setText(QStringLiteral("USB scan completed with permission/USB errors — see PRINTER status above."));
+                else
+                    statusLabel->setText(QStringLiteral("USB scan complete — %1 device(s) (libusb context released).").arg(detected.size()));
+            }
         });
         QObject::connect(printBtn, &QPushButton::clicked, q, [this]() { printCurrent(); });
         QObject::connect(saveBtn, &QPushButton::clicked, q, [this]() {

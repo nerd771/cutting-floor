@@ -1,5 +1,13 @@
 # Cutting Floor — Canon SELPHY CP-200 / CP740 direct USB access for the
 # logged-in desktop user (systemd-logind uaccess ACL), avoiding usblp/CUPS.
-# CP-200: 04a9:307c   CP740: 04a9:3171
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="307c", TAG+="uaccess"
-SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="3171", TAG+="uaccess"
+# VID:PID verified against selphy_print backend_canonselphy.c (v0.105):
+#   CP-200: 04a9:307c   CP740: 04a9:3171
+# Note: this file is numbered 99 (> 73-seat-late.rules), so RUN{builtin}
+# must be invoked here explicitly; TAG+="uaccess" alone is too late for
+# 73-seat-late.rules to create the ACL.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="307c", TAG+="uaccess", RUN{builtin}+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="3171", TAG+="uaccess", RUN{builtin}+="uaccess"
+# Generic fallback for all Canon USB printer-class devices (class 07,
+# subclass 01, protocol 02) so other connected 04a9 SELPHY models are
+# visible/diagnosable and future firmware PIDs still get uaccess.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ENV{ID_USB_INTERFACES}=="*:070102:*", TAG+="uaccess", RUN{builtin}+="uaccess"

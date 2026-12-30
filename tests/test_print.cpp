@@ -564,6 +564,18 @@ static void testSelphyDryRunAndErrors()
     CHECK(Selphy::kCanonVendorId == 0x04a9);
     CHECK(Selphy::kCp200ProductId == 0x307c);
     CHECK(Selphy::kCp740ProductId == 0x3171);
+    // libusb_open() errors must stay explicit: canonical name + numeric code
+    // + human readable reason (never masked as "not found").
+    const QString errAccess = Selphy::libusbErrorDescription(-3);
+    const QString errNoDev = Selphy::libusbErrorDescription(-4);
+    const QString errBusy = Selphy::libusbErrorDescription(-6);
+    CHECK(errAccess.contains(QStringLiteral("LIBUSB_ERROR_ACCESS")));
+    CHECK(errAccess.contains(QStringLiteral("-3")));
+    CHECK(errAccess.contains(QStringLiteral("access denied"), Qt::CaseInsensitive));
+    CHECK(errNoDev.contains(QStringLiteral("LIBUSB_ERROR_NO_DEVICE")));
+    CHECK(errNoDev.contains(QStringLiteral("-4")));
+    CHECK(errBusy.contains(QStringLiteral("LIBUSB_ERROR_BUSY")));
+    CHECK(errBusy.contains(QStringLiteral("-6")));
     Selphy::Model mapped;
     CHECK(Selphy::modelFromProductId(0x307c, mapped) && mapped == Selphy::Model::CP200);
     CHECK(Selphy::modelFromProductId(0x3171, mapped) && mapped == Selphy::Model::CP740);

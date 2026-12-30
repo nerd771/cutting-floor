@@ -113,7 +113,8 @@ struct LibusbContext {
 QString libusbErrorName(int rc)
 {
     switch (rc) {
-    case LIBUSB_ERROR_ACCESS: return QStringLiteral("USB access denied");
+    case 0: return QStringLiteral("USB success");
+    case LIBUSB_ERROR_ACCESS: return QStringLiteral("USB access denied (check udev rule / permissions)");
     case LIBUSB_ERROR_NO_DEVICE: return QStringLiteral("USB device disconnected");
     case LIBUSB_ERROR_BUSY: return QStringLiteral("USB interface busy");
     case LIBUSB_ERROR_TIMEOUT: return QStringLiteral("USB timeout");
@@ -124,20 +125,100 @@ QString libusbErrorName(int rc)
     }
 }
 
-QString serialFor(libusb_device* dev, const libusb_device_descriptor& desc)
+// Reads the USB serial (also verifying that libusb_open() is permitted).
+// On failure returns an empty string and writes the exact libusb rc.
+QString serialFor(libusb_device* dev, const libusb_device_descriptor& desc, int* openRc = nullptr)
 {
+    if (openRc)
+        *openRc = 0;
     libusb_device_handle* h = nullptr;
-    if (libusb_open(dev, &h) != 0 || !h)
+    const int rc = libusb_open(dev, &h);
+    if (rc != 0 || !h) {
+        if (openRc)
+            *openRc = rc != 0 ? rc : LIBUSB_ERROR_OTHER;
         return {};
+    }
     unsigned char buf[128]{};
     QString s;
     if (desc.iSerialNumber != 0) {
-        const int rc = libusb_get_string_descriptor_ascii(h, desc.iSerialNumber, buf, sizeof(buf));
-        if (rc > 0)
-            s = QString::fromUtf8(reinterpret_cast<char*>(buf));
+        const int rcStr = libusb_get_string_descriptor_ascii(h, desc.iSerialNumber, buf, sizeof(buf));
+        if (rcStr > 0)
+            s = QString::fromUtf8(reinterpret_cast<char*>(buf), rcStr);
     }
     libusb_close(h);
     return s;
+}
+
+// Known legacy Canon SELPHY IDs from selphy_print backend_canonselphy.c
+// (v0.105, USB_PID_CANON_* table). Only CP-200 and CP740 are supported by
+// this Direct USB backend; the rest are listed so every connected 04a9
+// printer is visible/diagnosable instead of silently ignored.
+struct KnownLegacyModel {
+    quint16 productId;
+    const char* name;
+    bool supported;
+};
+constexpr KnownLegacyModel kKnownLegacyModels[] = {
+    {0x304a, "Canon SELPHY CP10", false},
+    {0x3063, "Canon SELPHY CP100", false},
+    {0x307c, "Canon SELPHY CP-200", true},
+    {0x30bd, "Canon SELPHY CP220", false},
+    {0x307d, "Canon SELPHY CP300", false},
+    {0x30be, "Canon SELPHY CP330", false},
+    {0x30f6, "Canon SELPHY CP400", false},
+    {0x30f5, "Canon SELPHY CP500", false},
+    {0x3128, "Canon SELPHY CP510", false},
+    {0x3172, "Canon SELPHY CP520", false},
+    {0x31b1, "Canon SELPHY CP530", false},
+    {0x310b, "Canon SELPHY CP600", false},
+    {0x3127, "Canon SELPHY CP710", false},
+    {0x3143, "Canon SELPHY CP720", false},
+    {0x3142, "Canon SELPHY CP730", false},
+    {0x3171, "Canon SELPHY CP740", true},
+    {0x3170, "Canon SELPHY CP750", false},
+    {0x31ab, "Canon SELPHY CP760", false},
+    {0x31aa, "Canon SELPHY CP770", false},
+    {0x31dd, "Canon SELPHY CP780", false},
+    {0x31e7, "Canon SELPHY CP790", false},
+    {0x3214, "Canon SELPHY CP800", false},
+    {0x3256, "Canon SELPHY CP810", false},
+    {0x3255, "Canon SELPHY CP900", false},
+    {0x3141, "Canon SELPHY ES1", false},
+    {0x3185, "Canon SELPHY ES2", false},
+    {0x3186, "Canon SELPHY ES20", false},
+    {0x31af, "Canon SELPHY ES3", false},
+    {0x31b0, "Canon SELPHY ES30", false},
+    {0x31ee, "Canon SELPHY ES40", false},
+};
+
+const KnownLegacyModel* knownLegacyModel(quint16 pid)
+{
+    for (const KnownLegacyModel& m : kKnownLegacyModels) {
+        if (m.productId == pid)
+            return &m;
+    }
+    return nullptr;
+}
+
+bool hasUsbPrinterInterface(libusb_device* dev)
+{
+    libusb_config_descriptor* config = nullptr;
+    if (libusb_get_active_config_descriptor(dev, &config) != 0 || !config) {
+        if (libusb_get_config_descriptor(dev, 0, &config) != 0 || !config)
+            return false;
+    }
+    bool printer = false;
+    for (int i = 0; i < config->bNumInterfaces && !printer; ++i) {
+        const libusb_interface& iface = config->interface[i];
+        for (int a = 0; a < iface.num_altsetting; ++a) {
+            if (iface.altsetting[a].bInterfaceClass == kUsbClassPrinter) {
+                printer = true;
+                break;
+            }
+        }
+    }
+    libusb_free_config_descriptor(config);
+    return printer;
 }
 
 struct EndpointInfo {
@@ -345,7 +426,7 @@ bool waitForStatus(libusb_device_handle* handle, unsigned char epIn, unsigned ch
                                 QStringLiteral("Printer timed out while waiting for %1.").arg(QLatin1String(stageName)));
             } else {
                 err = makeError(QStringLiteral("usb_error"),
-                                QStringLiteral("%1 while waiting for %2.").arg(libusbErrorName(rc), QLatin1String(stageName)));
+                                QStringLiteral("%1 while waiting for %2.").arg(libusbErrorDescription(rc), QLatin1String(stageName)));
             }
             return false;
         }
@@ -365,26 +446,40 @@ bool waitForStatus(libusb_device_handle* handle, unsigned char epIn, unsigned ch
 
 } // namespace
 
+QString libusbErrorDescription(int rc)
+{
+    const char* canonical = libusb_error_name(rc);
+    const QString name = (canonical && *canonical)
+        ? QString::fromLatin1(canonical)
+        : QStringLiteral("LIBUSB_ERROR_%1").arg(rc);
+    return QStringLiteral("%1 (%2): %3").arg(name).arg(rc).arg(libusbErrorName(rc));
+}
+
 QString modelDisplayName(Model model)
 {
-    return model == Model::CP740 ? QStringLiteral("Canon SELPHY CP740")
-                                 : QStringLiteral("Canon SELPHY CP-200");
+    for (const SupportedPrinter& p : kSupportedPrinters) {
+        if (p.model == model)
+            return QString::fromLatin1(p.displayName);
+    }
+    return QStringLiteral("Canon SELPHY CP-200");
 }
 
 quint16 productIdForModel(Model model)
 {
-    return model == Model::CP740 ? kCp740ProductId : kCp200ProductId;
+    for (const SupportedPrinter& p : kSupportedPrinters) {
+        if (p.model == model)
+            return p.productId;
+    }
+    return kCp200ProductId;
 }
 
 bool modelFromProductId(quint16 pid, Model& out)
 {
-    if (pid == kCp200ProductId) {
-        out = Model::CP200;
-        return true;
-    }
-    if (pid == kCp740ProductId) {
-        out = Model::CP740;
-        return true;
+    for (const SupportedPrinter& p : kSupportedPrinters) {
+        if (p.vendorId == kCanonVendorId && p.productId == pid) {
+            out = p.model;
+            return true;
+        }
     }
     return false;
 }
@@ -434,7 +529,8 @@ QList<DeviceInfo> detectPrinters(QString* error)
     const ssize_t count = libusb_get_device_list(lc.ctx, &list);
     if (count < 0) {
         if (error)
-            *error = QStringLiteral("Cannot enumerate USB devices");
+            *error = QStringLiteral("Cannot enumerate USB devices: %1")
+                         .arg(libusbErrorDescription(int(count)));
         return found;
     }
     for (ssize_t i = 0; i < count; ++i) {
@@ -444,18 +540,41 @@ QList<DeviceInfo> detectPrinters(QString* error)
             continue;
         if (desc.idVendor != kCanonVendorId)
             continue;
-        Model model;
-        if (!modelFromProductId(desc.idProduct, model))
+        const KnownLegacyModel* known = knownLegacyModel(desc.idProduct);
+        const bool printerIface = hasUsbPrinterInterface(dev);
+        if (!known && !printerIface)
             continue;
         DeviceInfo info;
-        info.model = model;
-        info.modelName = modelDisplayName(model);
         info.vendorId = desc.idVendor;
         info.productId = desc.idProduct;
+        info.supported = known && known->supported;
+        Model model = Model::CP200;
+        if (info.supported && modelFromProductId(desc.idProduct, model))
+            info.model = model;
+        if (known)
+            info.modelName = QString::fromLatin1(known->name);
+        else
+            info.modelName = QStringLiteral("Canon USB printer 04a9:%1")
+                                 .arg(desc.idProduct, 4, 16, QLatin1Char('0'));
         info.bus = libusb_get_bus_number(dev);
         info.address = libusb_get_device_address(dev);
-        info.serial = serialFor(dev, desc);
         info.path = QStringLiteral("%1:%2").arg(info.bus).arg(info.address);
+        int openRc = 0;
+        info.serial = serialFor(dev, desc, &openRc);
+        if (openRc != 0) {
+            info.openError = openRc;
+            const char* canonical = libusb_error_name(openRc);
+            info.openErrorName = (canonical && *canonical)
+                ? QString::fromLatin1(canonical)
+                : QStringLiteral("LIBUSB_ERROR_%1").arg(openRc);
+            info.openErrorMessage = libusbErrorDescription(openRc);
+            if (error && error->isEmpty()) {
+                *error = QStringLiteral("%1 (04a9:%2): %3")
+                             .arg(info.modelName,
+                                  QString::number(info.productId, 16).rightJustified(4, QLatin1Char('0')),
+                                  info.openErrorMessage);
+            }
+        }
         found.append(info);
     }
     libusb_free_device_list(list, 1);
@@ -591,6 +710,7 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
 
     libusb_device* target = nullptr;
     libusb_device_descriptor targetDesc{};
+    int firstOpenError = 0;
     for (ssize_t i = 0; i < count; ++i) {
         libusb_device_descriptor desc{};
         if (libusb_get_device_descriptor(list[i], &desc) != 0)
@@ -598,7 +718,13 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
         if (desc.idVendor != kCanonVendorId || desc.idProduct != productIdForModel(model))
             continue;
         if (!serialFilter.isEmpty()) {
-            const QString s = serialFor(list[i], desc);
+            int serialOpenRc = 0;
+            const QString s = serialFor(list[i], desc, &serialOpenRc);
+            if (serialOpenRc != 0) {
+                if (firstOpenError == 0)
+                    firstOpenError = serialOpenRc;
+                continue;
+            }
             if (s != serialFilter)
                 continue;
         }
@@ -608,6 +734,12 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
     }
     if (!target) {
         libusb_free_device_list(list, 1);
+        if (firstOpenError != 0)
+            return makeError(firstOpenError == LIBUSB_ERROR_ACCESS
+                                 ? QStringLiteral("permission") : QStringLiteral("usb_error"),
+                             QStringLiteral("Cannot open %1: %2")
+                                 .arg(modelDisplayName(model),
+                                      libusbErrorDescription(firstOpenError)));
         QString other;
         if (model == Model::CP200)
             other = QStringLiteral(" (CP740 uses 04a9:3171)");
@@ -624,13 +756,24 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
     int rc = libusb_open(target, &guard.handle);
     if (rc != 0 || !guard.handle) {
         libusb_free_device_list(list, 1);
+        const QString detail = libusbErrorDescription(rc != 0 ? rc : LIBUSB_ERROR_OTHER);
         if (rc == LIBUSB_ERROR_ACCESS) {
             return makeError(QStringLiteral("permission"),
-                             QStringLiteral("Permission denied opening %1. Install /usr/lib/udev/rules.d/99-cutting-floor-selphy.rules and reconnect the printer.")
-                                 .arg(modelDisplayName(model)));
+                             QStringLiteral("Cannot open %1: %2. Update/install /usr/lib/udev/rules.d/99-cutting-floor-selphy.rules (TAG+=\"uaccess\", RUN{builtin}+=\"uaccess\") and reconnect the printer.")
+                                 .arg(modelDisplayName(model), detail));
+        }
+        if (rc == LIBUSB_ERROR_BUSY) {
+            return makeError(QStringLiteral("usb_error"),
+                             QStringLiteral("Cannot open %1: %2. Another process is holding the USB interface; close it or run Refresh.")
+                                 .arg(modelDisplayName(model), detail));
+        }
+        if (rc == LIBUSB_ERROR_NO_DEVICE) {
+            return makeError(QStringLiteral("usb_error"),
+                             QStringLiteral("Cannot open %1: %2. Reconnect the USB cable and run Refresh.")
+                                 .arg(modelDisplayName(model), detail));
         }
         return makeError(QStringLiteral("usb_error"),
-                         QStringLiteral("Cannot open %1: %2").arg(modelDisplayName(model), libusbErrorName(rc)));
+                         QStringLiteral("Cannot open %1: %2").arg(modelDisplayName(model), detail));
     }
     const EndpointInfo eps = findBulkEndpoints(target);
     libusb_free_device_list(list, 1);
@@ -648,7 +791,7 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
             guard.detached = true;
         else if (drc != LIBUSB_ERROR_NOT_SUPPORTED && drc != LIBUSB_ERROR_NOT_FOUND)
             return makeError(QStringLiteral("usb_error"),
-                             QStringLiteral("Cannot detach kernel driver (usblp): %1").arg(libusbErrorName(drc)));
+                             QStringLiteral("Cannot detach kernel driver (usblp): %1").arg(libusbErrorDescription(drc)));
     }
     for (int attempt = 0; attempt < kClaimAttempts; ++attempt) {
         rc = libusb_claim_interface(guard.handle, guard.iface);
@@ -662,13 +805,13 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
     }
     if (!guard.claimed) {
         return makeError(QStringLiteral("usb_error"),
-                         QStringLiteral("Cannot claim USB interface %1: %2").arg(guard.iface).arg(libusbErrorName(rc)));
+                         QStringLiteral("Cannot claim USB interface %1: %2").arg(guard.iface).arg(libusbErrorDescription(rc)));
     }
     if (eps.altsetting != 0) {
         rc = libusb_set_interface_alt_setting(guard.handle, guard.iface, eps.altsetting);
         if (rc != 0) {
             return makeError(QStringLiteral("usb_error"),
-                             QStringLiteral("Cannot set USB alt setting: %1").arg(libusbErrorName(rc)));
+                             QStringLiteral("Cannot set USB alt setting: %1").arg(libusbErrorDescription(rc)));
         }
     }
 
@@ -695,7 +838,7 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
                                          QStringLiteral("Printer timed out waiting for idle status (check printer power/cable)."));
                 } else {
                     stageErr = makeError(QStringLiteral("usb_error"),
-                                         QStringLiteral("%1 while reading printer status.").arg(libusbErrorName(rrc)));
+                                         QStringLiteral("%1 while reading printer status.").arg(libusbErrorDescription(rrc)));
                 }
                 break;
             }
@@ -729,7 +872,7 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
         if (!sendAll(guard.handle, guard.epOut,
                      reinterpret_cast<const unsigned char*>(spool.constData()), initLen,
                      {}, errCode)) {
-            result.error = QStringLiteral("%1 while sending init.").arg(libusbErrorName(errCode));
+            result.error = QStringLiteral("%1 while sending init.").arg(libusbErrorDescription(errCode));
             result.errorCode = QStringLiteral("usb_error");
             result.copiesDone = copy;
             return result;
@@ -765,7 +908,7 @@ PrintResult printDirect(const QImage& canvas, PrintMedia media, Model model,
                 },
                 errCode);
             if (!sent) {
-                result.error = QStringLiteral("%1 while sending %2 plane.").arg(libusbErrorName(errCode), QLatin1String(planeName));
+                result.error = QStringLiteral("%1 while sending %2 plane.").arg(libusbErrorDescription(errCode), QLatin1String(planeName));
                 result.errorCode = QStringLiteral("usb_error");
                 result.copiesDone = copy;
                 return result;

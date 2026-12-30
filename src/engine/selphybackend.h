@@ -24,16 +24,33 @@ namespace Selphy {
 
 enum class Model { CP200, CP740 };
 
+// Verified directly against selphy_print backend_canonselphy.c (v0.105):
+//   USB_VID_CANON 0x04a9, USB_PID_CANON_CP200 0x307C, USB_PID_CANON_CP740 0x3171.
+// (Gutenprint backend_canonselphy.c lists the same pair.)
 constexpr quint16 kCanonVendorId = 0x04a9;
 constexpr quint16 kCp200ProductId = 0x307c;
 constexpr quint16 kCp740ProductId = 0x3171;
 
+struct SupportedPrinter {
+    Model model;
+    quint16 vendorId;
+    quint16 productId;
+    const char* displayName;
+    const char* shortName;
+};
+constexpr SupportedPrinter kSupportedPrinters[] = {
+    {Model::CP200, kCanonVendorId, kCp200ProductId, "Canon SELPHY CP-200", "CP-200"},
+    {Model::CP740, kCanonVendorId, kCp740ProductId, "Canon SELPHY CP740", "CP740"},
+};
+
 QString modelDisplayName(Model model);
 quint16 productIdForModel(Model model);
 bool modelFromProductId(quint16 pid, Model& out);
+QString libusbErrorDescription(int rc);
 
 struct DeviceInfo {
     Model model = Model::CP200;
+    bool supported = true; // Direct USB legacy print protocol implemented
     QString modelName;
     quint16 vendorId = kCanonVendorId;
     quint16 productId = kCp200ProductId;
@@ -41,6 +58,9 @@ struct DeviceInfo {
     int address = 0;
     QString serial;
     QString path;
+    int openError = 0;          // libusb_open() rc, 0 when accessible
+    QString openErrorName;      // e.g. LIBUSB_ERROR_ACCESS
+    QString openErrorMessage;   // "LIBUSB_ERROR_ACCESS (-3): USB access denied…"
 };
 
 struct MediaSpec {
@@ -57,8 +77,11 @@ MediaSpec mediaSpecFor(PrintMedia media);
 int spoolSizeFor(PrintMedia media); // 12 + 3 * (12 + planeBytes)
 int expectedRawSize(const MediaSpec& spec);
 
-// Enumerates 04a9:307c / 04a9:3171 with a temporary libusb context (closed
-// before returning). Never keeps a handle open.
+// Enumerates all connected Canon SELPHY / 04a9 USB printer devices (supported
+// CP-200 04a9:307c, CP740 04a9:3171 plus other legacy 04a9 PIDs / printer
+// class devices for diagnostics) with a temporary libusb context (closed
+// before returning). libusb_open() failures are kept in DeviceInfo.openError*
+// instead of being hidden as "not found"; no handle stays open.
 QList<DeviceInfo> detectPrinters(QString* error = nullptr);
 
 struct PrintResult {
