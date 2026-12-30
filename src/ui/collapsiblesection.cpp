@@ -109,15 +109,18 @@ public:
         setMouseTracking(true);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
 
-        // Keep tracking subtle: 1.1 px absolute spacing made the S/O pair in
-        // "LENS / SENSOR" read like a split word at 8.5 pt. 0.3 px stays airy
-        // while keeping every glyph pair visually even across all sections.
+        // Full hinting snaps advances to whole pixels; combined with 0.3 px
+        // tracking this made the S/O pair in "LENS / SENSOR" look split
+        // ("SENS OR"). Vertical hinting keeps stems crisp while preserving
+        // fractional horizontal advances; a minimal 1/16 px tracking keeps
+        // every glyph pair (S-E, S-O, O-R) on the same 1 px gap.
         m_titleFont = font();
         m_titleFont.setFamilies({QStringLiteral("Noto Sans"), QStringLiteral("DejaVu Sans")});
         m_titleFont.setPointSizeF(8.5);
         m_titleFont.setBold(true);
         m_titleFont.setKerning(true);
-        m_titleFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.3);
+        m_titleFont.setHintingPreference(QFont::PreferVerticalHinting);
+        m_titleFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.0625);
 
         m_arrowFont = font();
         m_arrowFont.setFamilies({QStringLiteral("DejaVu Sans"), QStringLiteral("Noto Sans")});
@@ -226,7 +229,7 @@ protected:
             p.setFont(m_titleFont);
             p.setPen(active ? kTitleActive : kTitleIdle);
             const QFontMetrics fm(m_titleFont);
-            p.drawText(titleRect, Qt::AlignVCenter | Qt::AlignLeft,
+            p.drawText(titleRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine,
                        fm.elidedText(m_title, Qt::ElideRight, titleRect.width()));
         }
 
