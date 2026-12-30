@@ -1,0 +1,5 @@
+# Cutting Floor — Canon SELPHY CP-200 / CP740 direct USB access for the
+# logged-in desktop user (systemd-logind uaccess ACL), avoiding usblp/CUPS.
+# CP-200: 04a9:307c   CP740: 04a9:3171
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="307c", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="04a9", ATTR{idProduct}=="3171", TAG+="uaccess"

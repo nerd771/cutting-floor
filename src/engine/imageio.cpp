@@ -1862,6 +1862,47 @@ SaveResult exportEditedWithOptions(const QString& sourcePath, const EditParams& 
     return result;
 }
 
+QImage renderEditedFull(const QString& sourcePath, const EditParams& params, QString* error)
+{
+    if (error)
+        error->clear();
+    if (sourcePath.trimmed().isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Empty source path");
+        return QImage();
+    }
+    QString decodeError;
+    QImage base = decodeFull(sourcePath, &decodeError);
+    if (base.isNull()) {
+        if (error)
+            *error = decodeError.isEmpty() ? QStringLiteral("Could not decode source image") : decodeError;
+        return QImage();
+    }
+    QImage geometry = ImagePipeline::applyGeometry(base, params, true);
+    if (geometry.isNull()) {
+        if (error)
+            *error = QStringLiteral("Geometry processing failed");
+        return QImage();
+    }
+    const int longSide = std::max(geometry.width(), geometry.height());
+    const double grainScale = std::max(0.5, static_cast<double>(longSide) / static_cast<double>(kProxyMaxDim));
+    QImage rendered = ImagePipeline::applyColor(geometry, params, grainScale);
+    if (rendered.isNull()) {
+        if (error)
+            *error = QStringLiteral("Colour processing failed");
+        return QImage();
+    }
+    if (rendered.format() != QImage::Format_RGB888) {
+        rendered = rendered.convertToFormat(QImage::Format_RGB888);
+        if (rendered.isNull()) {
+            if (error)
+                *error = QStringLiteral("Colour processing failed");
+            return QImage();
+        }
+    }
+    return rendered;
+}
+
 SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath)
 {
     ExportOptions options;

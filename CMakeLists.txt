@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.9.1 LANGUAGES CXX)
+project(cutting-floor VERSION 2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,8 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(EXIV2 REQUIRED IMPORTED_TARGET exiv2)
 pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 pkg_check_modules(LIBRAW REQUIRED IMPORTED_TARGET libraw_r)
+pkg_check_modules(USB1 REQUIRED IMPORTED_TARGET libusb-1.0)
+pkg_check_modules(LCMS2 REQUIRED IMPORTED_TARGET lcms2)
 
 add_library(cf_engine STATIC
     src/engine/folderscanner.cpp
@@ -49,10 +51,12 @@ add_library(cf_engine STATIC
     src/engine/imageio.cpp
     src/engine/imagepipeline.cpp
     src/engine/picksstore.cpp
+    src/engine/printprofile.cpp
     src/engine/savedstore.cpp
+    src/engine/selphybackend.cpp
 )
 target_include_directories(cf_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG PkgConfig::LIBRAW)
+target_link_libraries(cf_engine PUBLIC Qt6::Core Qt6::Gui PkgConfig::EXIV2 PkgConfig::JPEG PkgConfig::LIBRAW PkgConfig::USB1 PkgConfig::LCMS2)
 target_compile_options(cf_engine PRIVATE -Wall -Wextra -Wpedantic)
 
 qt_add_executable(cutting-floor
@@ -83,6 +87,8 @@ qt_add_executable(cutting-floor
     src/ui/exportdialog.h
     src/ui/exiflabel.cpp
     src/ui/exiflabel.h
+    src/ui/printdialog.cpp
+    src/ui/printdialog.h
     src/resources/resources.qrc
 )
 target_include_directories(cutting-floor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -97,6 +103,7 @@ install(FILES assets/cutting-floor.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icon
 install(FILES assets/cutting-floor-48.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps RENAME cutting-floor.png)
 install(FILES assets/cutting-floor-128.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/128x128/apps RENAME cutting-floor.png)
 install(FILES assets/cutting-floor-256.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps RENAME cutting-floor.png)
+install(FILES packaging/99-cutting-floor-selphy.rules DESTINATION lib/udev/rules.d)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -113,4 +120,11 @@ if(BUILD_TESTING)
     target_compile_options(cutting-floor-state-tests PRIVATE -Wall -Wextra)
     add_test(NAME state COMMAND cutting-floor-state-tests)
     set_tests_properties(state PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(cutting-floor-print-tests tests/test_print.cpp)
+    target_include_directories(cutting-floor-print-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+    target_link_libraries(cutting-floor-print-tests PRIVATE cf_engine Qt6::Core Qt6::Gui)
+    target_compile_options(cutting-floor-print-tests PRIVATE -Wall -Wextra)
+    add_test(NAME print COMMAND cutting-floor-print-tests)
+    set_tests_properties(print PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

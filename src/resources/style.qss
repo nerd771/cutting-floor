@@ -1494,3 +1494,117 @@ QPushButton#dangerButton:pressed {
     background-color: #6E1A15;
     border-color: #A03028;
 }
+
+/* ------------------------------------------------------------- print dialog */
+
+QPushButton#overwriteButton[tablePrint="true"] {
+    font-weight: bold;
+    padding: 2px 9px;
+    min-height: 20px;
+    max-height: 24px;
+}
+
+QDialog#printDialog {
+    background-color: #000000;
+}
+
+QWidget#printLeftPanel,
+QWidget#printRightPanel {
+    background-color: #000000;
+}
+
+QTabWidget#printTabs::pane {
+    border: 1px solid #222222;
+    background-color: #000000;
+    top: -1px;
+}
+
+QTabWidget#printTabs QTabBar::tab {
+    background-color: #0C0C0C;
+    color: #A8A8A8;
+    border: 1px solid #222222;
+    border-bottom: none;
+    padding: 7px 20px;
+    margin-right: 2px;
+    font-weight: bold;
+    letter-spacing: 0.6px;
+}
+
+QTabWidget#printTabs QTabBar::tab:selected {
+    background-color: #181818;
+    color: #F5F5F5;
+}
+
+QTabWidget#printTabs QTabBar::tab:hover:!selected {
+    background-color: #141414;
+    color: #E0E0E0;
+}
+
+QLabel#printSectionLabel {
+    color: #B8B8B8;
+    font-size: 8.5pt;
+    font-weight: bold;
+    letter-spacing: 0.7px;
+    padding-top: 2px;
+}
+
+QLabel#printHintLabel {
+    color: #9C9C9C;
+    font-size: 8.8pt;
+}
+
+QLabel#printStatusLabel {
+    color: #D8D8D8;
+    font-size: 9pt;
+}
+
+QLabel#printMemoLabel {
+    color: #C8C8C8;
+    font-size: 8.8pt;
+    background-color: #0A0A0A;
+    border: 1px solid #222222;
+    border-radius: 3px;
+    padding: 6px 8px;
+}
+
+QLabel#printValueLabel {
+    color: #F0F0F0;
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+    font-size: 9pt;
+}
+
+QLabel#printProfileBadge {
+    font-size: 9pt;
+}
+
+QLabel#printTargetIndicator {
+    color: #C8C8C8;
+    font-size: 8.8pt;
+}
+
+QToolButton#printFaqButton {
+    background-color: #242424;
+    border: 1px solid #444444;
+    border-radius: 11px;
+    color: #E8E8E8;
+    font-weight: bold;
+    font-size: 9.5pt;
+    padding: 0px;
+}
+
+QToolButton#printFaqButton:hover {
+    background-color: #343434;
+    border-color: #6E6E6E;
+    color: #FFFFFF;
+}
+
+QToolButton#printFaqButton:pressed {
+    background-color: #404040;
+    border-color: #7A7A7A;
+}
+
+QLabel#printFaqPopup {
+    background-color: #0A0A0A;
+    color: #E8E8E8;
+    border: 1px solid #444444;
+}

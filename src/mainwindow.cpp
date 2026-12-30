@@ -6,6 +6,7 @@
 #include "ui/collapsiblesection.h"
 #include "ui/exiflabel.h"
 #include "ui/exportdialog.h"
+#include "ui/printdialog.h"
 #include "ui/filmstrip.h"
 #include "ui/histogramwidget.h"
 #include "ui/paramslider.h"
@@ -881,7 +882,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.9.1"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("2.0"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -1032,6 +1033,16 @@ QWidget* MainWindow::buildHeaderTable()
     path->setText(QStringLiteral("Open a folder in the tree"));
     m_tablePathLabel = path;
     l->addWidget(path, 1);
+
+    m_tablePrintBtn = new QPushButton(QStringLiteral("Print"), w);
+    m_tablePrintBtn->setObjectName(QStringLiteral("overwriteButton"));
+    m_tablePrintBtn->setProperty("tablePrint", true);
+    m_tablePrintBtn->setFixedHeight(24);
+    m_tablePrintBtn->setFocusPolicy(Qt::NoFocus);
+    m_tablePrintBtn->setCursor(Qt::PointingHandCursor);
+    m_tablePrintBtn->setToolTip(QStringLiteral("Print the selected frame (Ctrl+P)"));
+    connect(m_tablePrintBtn, &QPushButton::clicked, this, &MainWindow::openPrintDialog);
+    l->addWidget(m_tablePrintBtn, 0);
 
     m_tableHelpBtn = makeHelpButton(w);
     m_tableHelpBtn->setToolTip(QStringLiteral("TABLE quick help & shortcuts"));
@@ -2158,6 +2169,8 @@ void MainWindow::connectTableSignals()
     connect(m_contactSheet, &ContactSheetWidget::currentRowChanged, this, [this](int row) {
         if (m_mode == AppMode::Table && row >= 0 && row < m_files.size())
             m_currentIndex = row;
+        if (m_tablePrintBtn)
+            m_tablePrintBtn->setEnabled(m_currentIndex >= 0 && m_currentIndex < m_files.size() && !m_exporting);
     });
     connect(m_contactSheet, &ContactSheetWidget::contextMenuRequested, this, &MainWindow::showContactSheetMenu);
     connect(m_contactSheet, &ContactSheetWidget::columnsChanged, this, [this](int cols) {
@@ -2473,6 +2486,9 @@ void MainWindow::updateTableHeader()
             m_tablePathLabel->setToolTip(m_currentFolder);
         }
     }
+    if (m_tablePrintBtn)
+        m_tablePrintBtn->setEnabled(m_mode == AppMode::Table && m_currentIndex >= 0
+                                    && m_currentIndex < m_files.size() && !m_exporting);
     if (!m_tableCountsLabel)
         return;
     const int total = m_files.size();
@@ -4801,6 +4817,9 @@ void MainWindow::updateActionStates()
         m_qualitySpin->setEnabled(loaded && !exporting);
     if (m_exportProgress)
         m_exportProgress->setVisible(exporting);
+    if (m_tablePrintBtn)
+        m_tablePrintBtn->setEnabled(m_mode == AppMode::Table && m_currentIndex >= 0
+                                    && m_currentIndex < m_files.size() && !exporting);
     updateSectionIndicators();
     syncActiveEditState();
 }
@@ -5529,6 +5548,37 @@ bool MainWindow::ensureFrameForTableExport()
     return true;
 }
 
+void MainWindow::openPrintDialog()
+{
+    QString path;
+    cf::EditParams params;
+    if (m_mode == AppMode::Table) {
+        int row = m_contactSheet ? m_contactSheet->currentRow() : m_currentIndex;
+        if (row < 0 || row >= m_files.size()) {
+            showToast(QStringLiteral("No photo selected to print"), 2200);
+            return;
+        }
+        path = QFileInfo(m_files.at(row)).absoluteFilePath();
+        params = paramsForPath(path);
+    } else {
+        if (!m_frame.ok) {
+            showToast(QStringLiteral("No photo to print"), 2200);
+            return;
+        }
+        if (m_cropMode) {
+            showToast(QStringLiteral("Apply or cancel the crop before printing"), 2200);
+            return;
+        }
+        commitPendingUndo();
+        path = QFileInfo(m_frame.path).absoluteFilePath();
+        params = m_params;
+    }
+    PrintDialog dlg(path, params, this);
+    dlg.exec();
+    trimMemory();
+    noteActivity();
+}
+
 void MainWindow::exportAs()
 {
     if (m_exporting)
@@ -6106,6 +6156,10 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
         if (shift && isPasteSettingsKeyEvent(ke)) {
             pasteSettingsToCurrent();
+            return true;
+        }
+        if (key == Qt::Key_P && !shift) {
+            openPrintDialog();
             return true;
         }
         if (key == Qt::Key_S) {

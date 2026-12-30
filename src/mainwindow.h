@@ -288,6 +288,7 @@ private:
     void saveCopy();
     bool ensureFrameForTableExport();
     void exportAs();
+    void openPrintDialog();
     void requestOverwrite();
     void startExport(const QString& targetPath, bool overwriteOriginal);
     void startExportWithOptions(const QString& targetPath, const cf::ExportOptions& options, bool overwriteOriginal);
@@ -315,6 +316,7 @@ private:
     QLabel* m_tableColsLabel = nullptr;
     QLabel* m_tableShowLabel = nullptr;
     QLabel* m_tableSheetLabel = nullptr;
+    QPushButton* m_tablePrintBtn = nullptr;
     QPushButton* m_tableHelpBtn = nullptr;
     QButtonGroup* m_densityGroup = nullptr;
     QHash<int, QPushButton*> m_densityButtons;

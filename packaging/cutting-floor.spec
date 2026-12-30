@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.9.1
+Version:        2.0
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor for JPEG and DNG RAW with bold 35 mm TABLE film strips, exact 1:1 zoom, Clarity and DAIDO
+Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, 1-sheet calibration, bold 35 mm TABLE film and DAIDO
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -17,6 +17,8 @@ BuildRequires:  qt6-qtsvg-devel
 BuildRequires:  exiv2-devel
 BuildRequires:  libjpeg-turbo-devel
 BuildRequires:  LibRaw-devel
+BuildRequires:  libusb1-devel
+BuildRequires:  lcms2-devel
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  desktop-file-utils
 
@@ -26,6 +28,11 @@ Requires:       qt6-qtimageformats
 Requires:       exiv2-libs
 Requires:       libjpeg-turbo
 Requires:       LibRaw
+Requires:       libusb1
+Requires:       lcms2
+Requires:       systemd-udev
+Recommends:     cups
+Recommends:     gutenprint-cups
 Requires:       hicolor-icon-theme
 
 %description
@@ -142,6 +149,21 @@ incomplete last row while leaving clean black table to the right. The
 sprocket band is rendered once into a small DPR-aware QPixmap cache keyed by
 strip width / COLS / devicePixelRatio and blitted with drawPixmap per row,
 so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
+Cutting Floor 2.0 adds a compact Print module for Canon SELPHY CP-200
+(04a9:307c) and CP740 (04a9:3171) with an embedded direct USB backend
+(libusb-1.0 + selphy_print canonselphy protocol: 12-byte init + 3 x
+(12-byte plane header + native Y/M/C plane), kernel usblp detach/reattach,
+status/error/paper-ID/timeout handling and optional CUPS/Gutenprint fallback
+or Dry Run PNG/RAW export). It includes 1-sheet color calibration targets
+(Photo Sweep 3x3/4x3, Neutral & Color Reference, Gray Cast Matrix 3x3),
+atomic JSON profiles in ~/.config/cutting-floor/print_profiles.json with
+embedded ICC export/import, parametric 1D LUT + 3-zone shadow/global/highlight
+gray balance (IFUNC default + x86-64-v3), optional lcms2 ICC transforms,
+soft-proof preview, full-resolution Cutting Floor rendering (DNG/libraw_r,
+DAIDO, Clarity), a black Print dialog with Borderless Fill drag / Fit with
+Border, a bold Overwrite-styled Print button left of ? on TABLE (Qt::NoFocus)
+and Ctrl+P on both tabs. The udev uaccess rule installs to
+/usr/lib/udev/rules.d/99-cutting-floor-selphy.rules.
 
 %prep
 %autosetup
@@ -155,6 +177,20 @@ so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify %{buildroot}%{_udevrulesdir}/99-cutting-floor-selphy.rules
+fi
+
+%post
+if [ -x /usr/bin/udevadm ]; then
+  /usr/bin/udevadm control --reload-rules >/dev/null 2>&1 || :
+  /usr/bin/udevadm trigger --subsystem-match=usb --action=add >/dev/null 2>&1 || :
+fi
+
+%postun
+if [ -x /usr/bin/udevadm ]; then
+  /usr/bin/udevadm control --reload-rules >/dev/null 2>&1 || :
+fi
 
 %files
 %license LICENSE
@@ -165,8 +201,56 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/icons/hicolor/48x48/apps/%{name}.png
 %{_datadir}/icons/hicolor/128x128/apps/%{name}.png
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
+%{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 2.0-1
+- Add Print module (Ctrl+P / bold Overwrite-styled Print button left of ? on
+  TABLE, Qt::NoFocus) for Canon SELPHY CP-200 (04a9:307c) and CP740
+  (04a9:3171): embedded libusb-1.0 backend implementing the verified legacy
+  selphy_print canonselphy protocol (12-byte init, 3 x 12-byte plane headers
+  + native planar CMY payload; usblp detach/claim/reattach, status polling,
+  paper/ribbon/cover/timeout/Paper-ID error dialogs), optional CUPS/lp
+  fallback (lpstat/lp) and Dry Run PNG/verified RAW spool export; libusb
+  context exists only during Refresh/Print and is released on return
+- Add Print dialog (black #000000, right PRINT/CALIBRATE tabs): 70% canvas
+  preview with Borderless Fill drag + dashed safe-area/bleed overlay, Fit
+  with Border white frame, Apply Calibration, Soft Proof (Paper Sim) and
+  Target Preview toggles; full-resolution Cutting Floor render (DNG/libraw_r,
+  DAIDO, Clarity, Defringe, Chroma NR, Sharpness, Crop, Rotate, EV) before
+  printing; media P 1872x1248 design canvas and L 1456x1100; copies 1-99;
+  printer auto-detect/Refresh, model/backend/CUPS queue selection and status
+- Add PrintProfile store: atomic tmp->rename JSON at
+  ~/.config/cutting-floor/print_profiles.json + print_profiles/ ICC copies,
+  key printerModel+backend+mediaName (+ serial/note), tone (density, gamma,
+  black lift, highlight roll-off, contrast, saturation), global/shadows/
+  highlights C-R / M-G / Y-B balance (-30..30), optional lcms2 ICC with
+  perceptual/relative intent + BPC; New/Duplicate/Rename/Delete/Reset and
+  single-file Export/Import with embedded ICC; auto-select per printer/backend
+- Add 1-sheet calibration targets (1872x1248 PNG, 300 dpi): Photo Sweep 3x3
+  / 4x3 (A1..C3/A1..C4) around active profile with axis/step choices,
+  Neutral & Color Reference (16-step gray 0..100%, 8 skin tones, RGBCMY
+  100/60/30%, sharpness/text, DAIDO gradient, footer) and Gray Cast Matrix
+  3x3 (A1..C3); targets bypass the active profile by default (no double
+  correction), optional Verify current profile applies it once; Pick winning
+  tile auto-applies/persists the selected candidate; 1-sheet workflow memo
+  and ? FAQ popup; soft proof is preview-only and never sent to the printer
+- Parametric calibration via 1D LUTs + 3-zone gray balance row kernel marked
+  CF_PRINT_SIMD target_clones("default", "arch=x86-64-v3") (now 16 IFUNC
+  families / 48 clones, zero AVX-512, zero non-v3 AVX); CUPS/lp fallback
+  optional; Dry Run validates UI + engine; no USB context or large buffers
+  retained after dialog close (malloc_trim(0))
+- Packaging: BuildRequires libusb1-devel, lcms2-devel; Requires libusb1,
+  lcms2, systemd-udev; Recommends cups, gutenprint-cups; install
+  /usr/lib/udev/rules.d/99-cutting-floor-selphy.rules (uaccess for 04a9:307c
+  and 04a9:3171) with safe udevadm reload in %post/%postun; selphy_print /
+  Gutenprint attribution in source and README
+- Tests: engine 2215 checks, state 648 checks, new print suite 207 checks
+  (profile JSON/store, pick-tile, export/import ICC, LUT/3-zone balance, soft
+  proof, lcms2 valid/invalid ICC, all calibration targets size/codes/bypass/
+  verify, layout compose, Dry Run RAW sizes 6,682,416 B P / 4,804,848 B L,
+  headers, CP-200/CP740, no-printer error); update docs screenshots; bump 2.0
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9.1-1
 - Redraw TABLE 35 mm film strips for clear first-glance visibility on the
   pure #000000 table: 7 px gap between strips; #161616 film body; crisp 1 px

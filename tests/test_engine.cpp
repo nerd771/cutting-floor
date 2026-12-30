@@ -8,6 +8,7 @@
 #include "histogramdata.h"
 #include "imageio.h"
 #include "imagepipeline.h"
+#include "printprofile.h"
 
 #include <exiv2/exiv2.hpp>
 #include <jpeglib.h>
@@ -3449,6 +3450,42 @@ static void testDngSupport()
         CHECK(psr.ok);
         CHECK(psr.format == "png");
         CHECK(IO::decodeFull(outPng).size() == QSize(64, 48));
+
+        // Print full-res render path uses libraw_r + all edits (DAIDO/Clarity)
+        // and feeds the parametric calibration LUT / 3-zone gray balance.
+        {
+            EditParams printParams;
+            printParams.bw = true;
+            printParams.clarity = 20;
+            printParams.contrast = 10;
+            printParams.brightness = 5;
+            QString printErr;
+            const QImage printRendered = IO::renderEditedFull(dngPlain, printParams, &printErr);
+            CHECK(!printRendered.isNull());
+            CHECK(printErr.isEmpty());
+            CHECK(printRendered.size() == QSize(64, 48));
+            CHECK(printRendered.format() == QImage::Format_RGB888);
+            PrintProfile printProfile;
+            printProfile.density = 9;
+            printProfile.gamma = 1.12;
+            printProfile.blackLift = 4;
+            printProfile.shadowR = 12;
+            printProfile.shadowG = -10;
+            printProfile.shadowB = 8;
+            printProfile.globalB = 4;
+            printProfile.saturation = -10;
+            QString calErr;
+            const QImage calibrated = applyProfile(printRendered, printProfile, &calErr);
+            CHECK(!calibrated.isNull());
+            CHECK(calErr.isEmpty());
+            CHECK(calibrated != printRendered);
+            const QImage neutralCheck = applyProfile(printRendered, PrintProfile{}, &calErr);
+            CHECK(calErr.isEmpty());
+            CHECK(neutralCheck == printRendered);
+            const QImage soft = applySoftProof(calibrated);
+            CHECK(!soft.isNull());
+            CHECK(soft != calibrated);
+        }
 
         // DNG is read-only: overwriting the source path is rejected and leaves
         // the original bytes untouched.

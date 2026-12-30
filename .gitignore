@@ -49,6 +49,8 @@ tests/tmp/
 !docs/quick-look.png
 !docs/export-as.png
 !docs/context-menu.png
+!docs/print.png
+!docs/print-calibrate.png
 
 # Credentials, tokens, caches
 .env

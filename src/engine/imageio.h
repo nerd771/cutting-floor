@@ -87,6 +87,12 @@ SaveResult saveJpeg(const QImage& image, const QString& sourcePath, const QStrin
 // a new _edited.jpg; overwriting the .dng is rejected.
 SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath);
 
+// Full-resolution Cutting Floor render for Print: decode original (JPEG, PNG,
+// WebP, BMP or DNG via libraw_r), apply geometry + colour/DAIDO at full size
+// with grainScale matched to export. Returns RGB888 (empty + error on failure).
+QImage renderEditedFull(const QString& sourcePath, const EditParams& params,
+                        QString* error = nullptr);
+
 // Full-resolution export with detailed format / quality / resize / target-size
 // options. Decodes and processes in the background caller's thread. JPEG, PNG,
 // WebP and TIFF are supported when the corresponding Qt image writer plugin is
