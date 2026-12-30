@@ -418,7 +418,7 @@ QString buildRebateLeft(const cf::ExifInfo& exif)
     return parts.join(QStringLiteral(" · "));
 }
 
-// High-contrast Tri-X / Moriyama-style monochrome rendition, computed in the
+// High-contrast Tri-X-style monochrome rendition, computed in the
 // worker from the already DCT-scaled RGB888 colour image. Returns a compact
 // 1-byte-per-pixel Format_Grayscale8 image (4x smaller than RGB32).
 QImage makeMonoImage(const QImage& src)

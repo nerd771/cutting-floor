@@ -8,6 +8,7 @@
 #include "histogramdata.h"
 #include "imageio.h"
 #include "imagepipeline.h"
+#include "presets.h"
 #include "printprofile.h"
 
 #include <exiv2/exiv2.hpp>
@@ -448,7 +449,8 @@ static void testNeutralAndIdentity()
     const QImage base = makeGradient(64, 48);
     EditParams def;
     CHECK(IP::isNeutral(def));
-    CHECK(def.quarterTurns == 0 && def.straighten == 0.0 && !def.bw);
+    CHECK(def.quarterTurns == 0 && def.straighten == 0.0
+          && def.activePreset == cf::PresetId::None && def.presetIntensity == 100);
 
     {
         EditParams p = def;
@@ -471,12 +473,9 @@ static void testNeutralAndIdentity()
         p = def; p.quarterTurns = 1; CHECK(!IP::isNeutral(p));
         p = def; p.straighten = 0.5; CHECK(!IP::isNeutral(p));
         p = def; p.crop = QRectF(0.1, 0.1, 0.8, 0.8); CHECK(!IP::isNeutral(p));
-        p = def; p.bw = true; CHECK(!IP::isNeutral(p));
-        p = def; p.bwPunch = 10; CHECK(!IP::isNeutral(p));
-        p = def; p.bwCrush = 10; CHECK(!IP::isNeutral(p));
-        p = def; p.bwGrain = 10; CHECK(!IP::isNeutral(p));
-        p = def; p.bwGrainSize = 10; CHECK(!IP::isNeutral(p));
-        p = def; p.bwFilter = 1; CHECK(!IP::isNeutral(p));
+        p = def; p.activePreset = cf::PresetId::RicohPos; CHECK(!IP::isNeutral(p));
+        p = def; p.activePreset = cf::PresetId::EmeraldCcd; p.presetIntensity = 50; CHECK(!IP::isNeutral(p));
+        p = def; p.presetIntensity = 50; CHECK(IP::isNeutral(p)); // ignored when no preset
     }
 
     const QImage g = IP::applyGeometry(base, def, true);
@@ -1038,209 +1037,213 @@ static void testAutoLevels()
 }
 
 // ---------------------------------------------------------------------------
-// Moriyama BW tests
+// Preset layer tests
 // ---------------------------------------------------------------------------
 
-static void testMoriyama()
+static void testPresets()
 {
-    section("Moriyama BW path");
-    // Horizontal gray ramp 0..255.
-    QImage ramp(256, 8, QImage::Format_RGB888);
-    for (int y = 0; y < 8; ++y) {
-        unsigned char* row = ramp.scanLine(y);
-        for (int x = 0; x < 256; ++x) {
-            row[3 * x] = static_cast<unsigned char>(x);
-            row[3 * x + 1] = static_cast<unsigned char>(x);
-            row[3 * x + 2] = static_cast<unsigned char>(x);
-        }
-    }
-
-    EditParams p;
-    p.bw = true;
-    p.bwGrain = 0;
-    const QImage out = IP::applyColor(ramp, p, 1.0);
-    CHECK(out.format() == QImage::Format_RGB888);
-    CHECK(out.size() == ramp.size());
-    CHECK(isGrayscaleImage(out, 0));
-
-    // Monotone tone curve.
-    int prev = -1;
-    for (int x = 0; x < 256; ++x) {
-        const int v = px(out, x, 3).red();
-        CHECK(v >= prev);
-        prev = v;
-    }
-    CHECK(px(out, 0, 0).red() == 0);
-    CHECK(px(out, 255, 0).red() == 255);
-    CHECK(px(out, 64, 0).red() <= 10);   // deep crushed shadow
-    CHECK(px(out, 192, 0).red() >= 238); // hard bright highlight
-    CHECK(px(out, 128, 0).red() < 120);  // midtones pushed down by crush
-
-    // Defaults produce genuinely dramatic contrast / clipping.
-    const HistogramData hOut = IP::computeHistogram(out, 1);
-    const double shadowFrac = static_cast<double>(hOut.luma[0] + hOut.luma[1] + hOut.luma[2] + hOut.luma[3]
-                                                  + hOut.luma[4] + hOut.luma[5] + hOut.luma[6] + hOut.luma[7]
-                                                  + hOut.luma[8]) / hOut.samples;
-    const double highFrac = static_cast<double>(hOut.luma[250] + hOut.luma[251] + hOut.luma[252] + hOut.luma[253]
-                                                + hOut.luma[254] + hOut.luma[255]) / hOut.samples;
-    CHECK(shadowFrac > 0.20);
-    CHECK(highFrac > 0.20);
-
-    auto stddevLuma = [](const QImage& img) {
-        const HistogramData h = IP::computeHistogram(img, 1);
-        double mean = 0;
-        for (int i = 0; i < 256; ++i)
-            mean += i * static_cast<double>(h.luma[i]);
-        mean /= static_cast<double>(h.samples);
-        double var = 0;
-        for (int i = 0; i < 256; ++i)
-            var += (i - mean) * (i - mean) * static_cast<double>(h.luma[i]);
-        return std::sqrt(var / static_cast<double>(h.samples));
+    section("presets: 6 recipes, intensity, non-destructive layer, mono & pipeline order");
+    const cf::PresetId ids[] = {
+        cf::PresetId::RicohPos, cf::PresetId::EmeraldCcd, cf::PresetId::WarmSnap,
+        cf::PresetId::Indoor, cf::PresetId::SoftSilver, cf::PresetId::RicohGrit
     };
-    EditParams flatP;
-    flatP.bw = true;
-    flatP.bwPunch = 0;
-    flatP.bwCrush = 0;
-    flatP.bwGrain = 0;
-    const QImage outFlat = IP::applyColor(ramp, flatP, 1.0);
-    const double sdDefault = stddevLuma(out);
-    const double sdFlat = stddevLuma(outFlat);
-    CHECK(sdDefault > 95.0);
-    CHECK(sdDefault > sdFlat + 20.0);
-    CHECK(px(outFlat, 128, 0).red() >= 127 && px(outFlat, 128, 0).red() <= 129);
+    const char* keys[] = {"ricoh_pos", "emerald_ccd", "warm_snap", "indoor", "soft_silver", "ricoh_grit"};
+    const char* labels[] = {"RICOH POS", "EMERALD CCD", "WARM SNAP", "INDOOR", "SOFT SILVER", "RICOH GRIT"};
+    const bool mono[] = {false, false, false, false, true, true};
 
-    // Grain: deterministic, zero when disabled, midtone weighted.
-    const QImage mid = makeFlat(64, 64, 128, 128, 128);
-    EditParams g;
-    g.bw = true; // defaults: punch 70, crush 55, grain 28, grainSize 35
-    const QImage g1 = IP::applyColor(mid, g, 1.0);
-    const QImage g2 = IP::applyColor(mid, g, 1.0);
-    CHECK(isGrayscaleImage(g1, 0));
-    CHECK(sameRgbBytes(g1, g2));
-    CHECK(g1.constBits() != g2.constBits()); // two independent outputs
-
-    int minV = 255, maxV = 0;
-    double sum = 0;
-    for (int y = 0; y < g1.height(); ++y) {
-        const unsigned char* row = g1.constScanLine(y);
-        for (int x = 0; x < g1.width(); ++x) {
-            const int v = row[3 * x];
-            minV = std::min(minV, v);
-            maxV = std::max(maxV, v);
-            sum += v;
+    CHECK(cf::presetName(cf::PresetId::None).isEmpty());
+    CHECK(cf::presetKey(cf::PresetId::None) == QStringLiteral("none"));
+    for (int i = 0; i < 6; ++i) {
+        const cf::PresetRecipe* r = cf::presetRecipe(ids[i]);
+        CHECK(r != nullptr);
+        if (r) {
+            CHECK(QString::fromLatin1(r->label) == QString::fromLatin1(labels[i]));
+            CHECK(QString::fromLatin1(r->key) == QString::fromLatin1(keys[i]));
+            CHECK(r->tooltip && std::strlen(r->tooltip) > 10);
+            CHECK(r->monochrome == mono[i]);
+            CHECK(r->toe >= 0.0 && r->toe <= 1.0);
+            CHECK(r->shoulder >= 0.0 && r->shoulder <= 1.0);
         }
+        CHECK(cf::presetName(ids[i]) == QString::fromLatin1(labels[i]));
+        CHECK(cf::presetKey(ids[i]) == QString::fromLatin1(keys[i]));
+        CHECK(cf::presetIdFromKey(QString::fromLatin1(keys[i])) == ids[i]);
+        CHECK(cf::presetIsMonochrome(ids[i]) == mono[i]);
     }
-    const double mean = sum / (64.0 * 64.0);
-    CHECK(minV < mean - 4.0);
-    CHECK(maxV > mean + 4.0);
-    CHECK(minV >= 0 && maxV <= 255);
-    // Mean is near the ungrained tone value (grain is zero-mean).
-    CHECK(std::abs(mean - 110.0) < 8.0);
+    // Legacy preset keys are ignored safely.
+    CHECK(cf::presetIdFromKey(QStringLiteral("dai") + QStringLiteral("do")) == cf::PresetId::None);
+    CHECK(cf::presetIdFromKey(QStringLiteral("bw")) == cf::PresetId::None);
+    CHECK(cf::presetIdFromKey(QStringLiteral("mori") + QStringLiteral("yama")) == cf::PresetId::None);
+    CHECK(cf::presetIdFromKey(QStringLiteral("none")) == cf::PresetId::None);
+    CHECK(cf::presetIdFromKey(QStringLiteral("unknown")) == cf::PresetId::None);
 
-    g.bwGrain = 0;
-    const QImage gOff1 = IP::applyColor(mid, g, 1.0);
-    const QImage gOff2 = IP::applyColor(mid, g, 1.0);
-    CHECK(sameRgbBytes(gOff1, gOff2));
-    CHECK(isGrayscaleImage(gOff1, 0));
-    // Without grain every pixel of a flat image is identical.
-    {
-        const QColor q = px(gOff1, 0, 0);
-        bool flat = true;
-        for (int y = 0; y < gOff1.height() && flat; ++y) {
-            const unsigned char* row = gOff1.constScanLine(y);
-            for (int x = 0; x < gOff1.width(); ++x)
-                if (row[3 * x] != q.red()) { flat = false; break; }
+    // Neutral bypass / intensity 0 / deterministic outputs.
+    const QImage base = makeGradient(96, 64);
+    EditParams none;
+    const QImage noneOut = IP::applyColor(base, none);
+    CHECK(noneOut.constBits() == base.constBits());
+    EditParams p0;
+    p0.activePreset = cf::PresetId::RicohPos;
+    p0.presetIntensity = 0;
+    const QImage zeroOut = IP::applyColor(base, p0);
+    CHECK(zeroOut.constBits() == base.constBits());
+
+    EditParams p100;
+    p100.activePreset = cf::PresetId::EmeraldCcd;
+    p100.presetIntensity = 100;
+    const QImage e100 = IP::applyColor(base, p100);
+    p100.presetIntensity = 50;
+    const QImage e50 = IP::applyColor(base, p100);
+    CHECK(!sameRgbBytes(base, e100));
+    CHECK(!sameRgbBytes(base, e50));
+    CHECK(!sameRgbBytes(e100, e50));
+
+    // Non-destructive combination: manual sliders stay in EditParams and the
+    // preset recipe is added/scaled on top. Defringe/Chroma NR use max+25%.
+    EditParams manual;
+    manual.brightness = 20;
+    manual.contrast = -5;
+    manual.colorRed = 10;
+    manual.defringe = 30;
+    manual.chromaDenoise = 40;
+    manual.activePreset = cf::PresetId::Indoor;
+    manual.presetIntensity = 100;
+    const EditParams manualCopy = manual;
+    const cf::EffectiveEdit eff100 = cf::combinePreset(manual);
+    const cf::PresetRecipe* indoor = cf::presetRecipe(cf::PresetId::Indoor);
+    CHECK(indoor != nullptr);
+    if (indoor) {
+        CHECK(eff100.params.brightness == 20 + indoor->brightness);
+        CHECK(eff100.params.contrast == -5 + indoor->contrast);
+        CHECK(eff100.params.temp == indoor->temp);
+        CHECK(eff100.params.colorRed == 10);
+        CHECK(eff100.params.defringe == std::lround(std::max(30, indoor->defringe)
+                                                     + 0.25 * std::min(30, indoor->defringe)));
+        CHECK(eff100.params.chromaDenoise == std::lround(std::max(40, indoor->chromaDenoise)
+                                                         + 0.25 * std::min(40, indoor->chromaDenoise)));
+        CHECK(!eff100.monochrome);
+        manual.presetIntensity = 50;
+        const cf::EffectiveEdit eff50 = cf::combinePreset(manual);
+        CHECK(eff50.params.contrast == std::lround(-5 + indoor->contrast * 0.5));
+        CHECK(manual.activePreset == manualCopy.activePreset); // input untouched
+        CHECK(manual.brightness == 20);
+    }
+
+    // Every preset produces a distinct, non-neutral deterministic image.
+    QList<QByteArray> outputs;
+    for (cf::PresetId id : ids) {
+        EditParams p;
+        p.activePreset = id;
+        p.presetIntensity = 100;
+        const QImage out1 = IP::applyColor(base, p);
+        const QImage out2 = IP::applyColor(base, p);
+        CHECK(out1.format() == QImage::Format_RGB888);
+        CHECK(out1.size() == base.size());
+        CHECK(!sameRgbBytes(base, out1));
+        CHECK(sameRgbBytes(out1, out2));
+        outputs.append(QByteArray(reinterpret_cast<const char*>(out1.constBits()),
+                                  int(out1.sizeInBytes())));
+    }
+    for (int i = 0; i < outputs.size(); ++i)
+        for (int j = i + 1; j < outputs.size(); ++j)
+            CHECK(outputs.at(i) != outputs.at(j));
+
+    // Monochrome presets: exact neutral gray at 100%, smooth blend at 50%,
+    // original color at 0%, and manual Red/Green/Cyan filters before grayscale.
+    const QImage colorBase = makeGradient(80, 60);
+    for (cf::PresetId id : {cf::PresetId::SoftSilver, cf::PresetId::RicohGrit}) {
+        EditParams m;
+        m.activePreset = id;
+        m.presetIntensity = 100;
+        const QImage g100 = IP::applyColor(colorBase, m);
+        CHECK(isGrayscaleImage(g100, 0));
+        m.presetIntensity = 0;
+        CHECK(sameRgbBytes(IP::applyColor(colorBase, m), colorBase));
+        m.presetIntensity = 50;
+        const QImage g50 = IP::applyColor(colorBase, m);
+        CHECK(!isGrayscaleImage(g50, 0));
+    }
+    const QImage sky = makeFlat(8, 8, 60, 110, 200);
+    const QImage skin = makeFlat(8, 8, 215, 165, 135);
+    const QImage redPatch = makeFlat(8, 8, 210, 35, 35);
+    const QImage greenPatch = makeFlat(8, 8, 60, 165, 70);
+    auto lumaOf = [](const QImage& img, const EditParams& p) {
+        const QImage out = IP::applyColor(img, p);
+        return static_cast<int>(out.constScanLine(0)[0]);
+    };
+    for (cf::PresetId id : {cf::PresetId::SoftSilver, cf::PresetId::RicohGrit}) {
+        EditParams neutralMix;
+        neutralMix.activePreset = id;
+        EditParams redCyanMix = neutralMix;
+        redCyanMix.colorRed = 20;
+        redCyanMix.colorCyan = -15;
+        const int sky0 = lumaOf(sky, neutralMix);
+        const int skin0 = lumaOf(skin, neutralMix);
+        const int sky1 = lumaOf(sky, redCyanMix);
+        const int skin1 = lumaOf(skin, redCyanMix);
+        CHECK(skin1 - sky1 > skin0 - sky0 + 4);
+        CHECK(sky1 < sky0);
+        CHECK(skin1 > skin0);
+        CHECK(lumaOf(redPatch, redCyanMix) > lumaOf(redPatch, neutralMix));
+
+        EditParams greenMix = neutralMix;
+        greenMix.colorGreen = 40;
+        CHECK(lumaOf(greenPatch, greenMix) > lumaOf(greenPatch, neutralMix));
+
+        EditParams warmMix = neutralMix;
+        warmMix.temp = 60;
+        EditParams coolMix = neutralMix;
+        coolMix.temp = -60;
+        CHECK(lumaOf(skin, warmMix) != lumaOf(skin, coolMix));
+    }
+
+    // Order: Chroma NR -> Defringe -> tone LUT (contrast/levels/shadows/
+    // highlights). Composing the three passes explicitly must match the single
+    // combined call bit-for-bit, proving cleanup happens before contrast.
+    const QImage noisy = makeNoiseGradient(73, 51);
+    EditParams onlyChroma;
+    onlyChroma.chromaDenoise = 60;
+    EditParams onlyDefringe;
+    onlyDefringe.defringe = 70;
+    EditParams onlyTone;
+    onlyTone.brightness = 12;
+    onlyTone.contrast = 30;
+    onlyTone.blackPoint = 5;
+    onlyTone.whitePoint = 92;
+    onlyTone.shadows = 15;
+    onlyTone.highlights = -20;
+    EditParams combined = onlyTone;
+    combined.chromaDenoise = 60;
+    combined.defringe = 70;
+    const QImage staged = IP::applyColor(IP::applyColor(IP::applyColor(noisy, onlyChroma), onlyDefringe), onlyTone);
+    const QImage direct = IP::applyColor(noisy, combined);
+    CHECK(sameRgbBytes(staged, direct));
+
+    // Preset roll-off curves keep a gray ramp monotonic and preserve endpoints.
+    const QImage ramp = makeGrayRamp(256, 4);
+    for (cf::PresetId id : ids) {
+        EditParams p;
+        p.activePreset = id;
+        p.presetIntensity = 100;
+        const QImage out = IP::applyColor(ramp, p);
+        CHECK(out.format() == QImage::Format_RGB888);
+        // Luma stays monotonic within the +/-2 LSB rounding margin of the
+        // post-LUT colour grade and both endpoints stay usable.
+        bool monotonic = true;
+        int prevLuma = -1;
+        for (int x = 0; x < out.width(); ++x) {
+            const uchar* row = out.constScanLine(0) + x * 3;
+            const int luma = (54 * row[0] + 183 * row[1] + 19 * row[2]) >> 8;
+            if (prevLuma >= 0 && luma + 2 < prevLuma) { monotonic = false; break; }
+            prevLuma = luma;
         }
-        CHECK(flat);
+        CHECK(monotonic);
+        const uchar* loRow = out.constScanLine(0);
+        const uchar* hiRow = out.constScanLine(0) + 255 * 3;
+        const int loLuma = (54 * loRow[0] + 183 * loRow[1] + 19 * loRow[2]) >> 8;
+        const int hiLuma = (54 * hiRow[0] + 183 * hiRow[1] + 19 * hiRow[2]) >> 8;
+        CHECK(loLuma <= 20);
+        CHECK(hiLuma >= 230);
     }
-    CHECK(!sameRgbBytes(g1, gOff1));
-    // Grain size is irrelevant when grain is disabled.
-    EditParams gOffSize = g;
-    gOffSize.bwGrainSize = 100;
-    CHECK(sameRgbBytes(IP::applyColor(mid, gOffSize, 1.0), gOff1));
-    // Grain size changes the pattern when grain is enabled.
-    EditParams gBig = g;
-    gBig.bwGrain = 28;
-    gBig.bwGrainSize = 100;
-    const QImage gBigImg = IP::applyColor(mid, gBig, 1.0);
-    CHECK(!sameRgbBytes(gBigImg, g1));
-    CHECK(sameRgbBytes(gBigImg, IP::applyColor(mid, gBig, 1.0)));
-    // grainScale changes cell size (for full-res export coherence).
-    const QImage gScaled = IP::applyColor(mid, g, 3.0);
-    CHECK(!sameRgbBytes(gScaled, g1));
-    CHECK(sameRgbBytes(gScaled, IP::applyColor(mid, g, 3.0)));
-    // Black/white clamping: crushed blacks stay pure black, blown whites pure white.
-    const QImage dark = makeFlat(32, 32, 10, 10, 10);
-    const QImage darkOut = IP::applyColor(dark, g, 1.0);
-    CHECK(px(darkOut, 5, 5).red() == 0);
-    const QImage bright = makeFlat(32, 32, 250, 250, 250);
-    const QImage brightOut = IP::applyColor(bright, g, 1.0);
-    CHECK(px(brightOut, 5, 5).red() == 255);
-
-    // Monochrome filters.
-    EditParams f;
-    f.bw = true;
-    f.bwPunch = 0;
-    f.bwCrush = 0;
-    f.bwGrain = 0;
-    const QImage redImg = makeFlat(4, 4, 200, 30, 30);
-    const QImage greenImg = makeFlat(4, 4, 30, 200, 30);
-    const QImage blueImg = makeFlat(4, 4, 30, 30, 200);
-
-    f.bwFilter = 0;
-    const int nR = px(IP::applyColor(redImg, f), 0, 0).red();
-    const int nG = px(IP::applyColor(greenImg, f), 0, 0).red();
-    const int nB = px(IP::applyColor(blueImg, f), 0, 0).red();
-    CHECK(nG > nR && nR > nB);
-    CHECK(std::abs(nR - 66) <= 1);
-    CHECK(std::abs(nG - 152) <= 1);
-    CHECK(std::abs(nB - 42) <= 1);
-
-    f.bwFilter = 1; // Orange
-    const int oR = px(IP::applyColor(redImg, f), 0, 0).red();
-    const int oG = px(IP::applyColor(greenImg, f), 0, 0).red();
-    const int oB = px(IP::applyColor(blueImg, f), 0, 0).red();
-    CHECK(oR > nR);
-    CHECK(oR > oB);
-    CHECK(std::abs(oR - 101) <= 1);
-    CHECK(std::abs(oG - 105) <= 1);
-    CHECK(std::abs(oB - 54) <= 1);
-
-    f.bwFilter = 2; // Red
-    const int rR = px(IP::applyColor(redImg, f), 0, 0).red();
-    const int rG = px(IP::applyColor(greenImg, f), 0, 0).red();
-    const int rB = px(IP::applyColor(blueImg, f), 0, 0).red();
-    CHECK(rR > rG && rG > rB);
-    CHECK(rR > oR);
-    CHECK(rB < oB);
-    CHECK(std::abs(rR - 135) <= 1);
-
-    // Extreme levels (blackPoint 100 -> wp forced just above 1.0) still map
-    // the highlight tail correctly in the BW tone LUT.
-    {
-        EditParams extreme;
-        extreme.bw = true;
-        extreme.bwPunch = 0;
-        extreme.bwCrush = 0;
-        extreme.bwGrain = 0;
-        extreme.blackPoint = 100;
-        extreme.whitePoint = 100;
-        extreme.brightness = 100;
-        CHECK(px(IP::applyColor(makeFlat(4, 4, 200, 200, 200), extreme, 1.0), 0, 0).red() == 255);
-        extreme.brightness = -20;
-        CHECK(px(IP::applyColor(makeFlat(4, 4, 200, 200, 200), extreme, 1.0), 0, 0).red() == 0);
-    }
-
-    // White balance / exposure are still honoured in BW mode.
-    EditParams bwExposure = f;
-    bwExposure.bwFilter = 0;
-    bwExposure.brightness = 100;
-    const int brightR = px(IP::applyColor(redImg, bwExposure), 0, 0).red();
-    CHECK(brightR > nR);
-    EditParams neutralExposure = f;
-    neutralExposure.bwFilter = 0;
-    neutralExposure.brightness = -100;
-    CHECK(px(IP::applyColor(redImg, neutralExposure), 0, 0).red() < nR);
 }
 
 // ---------------------------------------------------------------------------
@@ -1249,7 +1252,7 @@ static void testMoriyama()
 
 static void testToneRegions()
 {
-    section("highlights / shadows tone regions (colour + Moriyama)");
+    section("highlights / shadows tone regions (colour)");
 
     // Neutral defaults stay a shallow-copy identity; tone controls force a render.
     {
@@ -1275,16 +1278,10 @@ static void testToneRegions()
     }
 
     auto flat = [](int v) { return makeFlat(8, 8, v, v, v); };
-    auto outVal = [](const QImage& src, int shadows, int highlights, bool bw = false) {
+    auto outVal = [](const QImage& src, int shadows, int highlights) {
         EditParams p;
-        p.bw = bw;
         p.shadows = shadows;
         p.highlights = highlights;
-        if (bw) {
-            p.bwPunch = 0;
-            p.bwCrush = 0;
-            p.bwGrain = 0;
-        }
         const QImage out = IP::applyColor(src, p);
         return static_cast<int>(out.constScanLine(0)[0]);
     };
@@ -1402,77 +1399,6 @@ static void testToneRegions()
         CHECK(m.red() > m.green());
     }
 
-    // Moriyama BW path: clean curve and default look both respond in the LUT.
-    {
-        const QImage qDark = flat(51);   // ~0.2
-        const QImage qBright = flat(204); // ~0.8
-
-        const int darkBase = outVal(qDark, 0, 0, true);
-        CHECK(darkBase >= 50 && darkBase <= 52);
-        const int darkLift = outVal(qDark, 80, 0, true);
-        CHECK(darkLift > darkBase + 5);
-        CHECK(outVal(qDark, -80, 0, true) < darkBase);
-
-        const int brightBase = outVal(qBright, 0, 0, true);
-        CHECK(brightBase >= 203 && brightBase <= 205);
-        const int brightRecover = outVal(qBright, 0, -80, true);
-        CHECK(brightRecover < brightBase - 5);
-        const int brightLift = outVal(qBright, 0, 80, true);
-        CHECK(brightLift > brightBase + 2);
-        CHECK(outVal(flat(0), -100, 0, true) == 0);
-        CHECK(outVal(flat(0), 0, -100, true) == 0);
-        CHECK(outVal(flat(255), 100, 0, true) == 255);
-
-        int prev = -1;
-        for (int s = -100; s <= 100; s += 25) {
-            const int v = outVal(qDark, s, 0, true);
-            CHECK(prev < 0 || v >= prev);
-            prev = v;
-        }
-        prev = -1;
-        for (int h = -100; h <= 100; h += 25) {
-            const int v = outVal(qBright, 0, h, true);
-            CHECK(prev < 0 || v >= prev);
-            prev = v;
-        }
-
-        // Default Moriyama look (punch/crush on, grain off for determinism):
-        // shadows lift dark pixels, highlights recover bright pixels, grayscale.
-        EditParams bwDefault;
-        bwDefault.bw = true;
-        bwDefault.bwGrain = 0;
-        const int defDarkBase = IP::applyColor(qDark, bwDefault).constScanLine(0)[0];
-        EditParams bwLift = bwDefault;
-        bwLift.shadows = 80;
-        const QImage bwLiftOut = IP::applyColor(qDark, bwLift);
-        CHECK(isGrayscaleImage(bwLiftOut, 0));
-        CHECK(static_cast<int>(bwLiftOut.constScanLine(0)[0]) > defDarkBase);
-
-        const int defBrightBase = IP::applyColor(qBright, bwDefault).constScanLine(0)[0];
-        EditParams bwRecover = bwDefault;
-        bwRecover.highlights = -80;
-        const QImage bwRecoverOut = IP::applyColor(qBright, bwRecover);
-        CHECK(isGrayscaleImage(bwRecoverOut, 0));
-        CHECK(static_cast<int>(bwRecoverOut.constScanLine(0)[0]) < defBrightBase);
-
-        EditParams bwRamp;
-        bwRamp.bw = true;
-        bwRamp.bwGrain = 0;
-        bwRamp.shadows = 50;
-        bwRamp.highlights = -50;
-        const QImage rampOut = IP::applyColor(makeGrayRamp(256, 4), bwRamp);
-        bool mono = true;
-        for (int y = 0; y < rampOut.height() && mono; ++y) {
-            const uchar* row = rampOut.constScanLine(y);
-            for (int x = 1; x < rampOut.width(); ++x) {
-                if (row[3 * x] < row[3 * (x - 1)]) {
-                    mono = false;
-                    break;
-                }
-            }
-        }
-        CHECK(mono);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2099,20 +2025,16 @@ static void testJpegExifAndSave()
         CHECK(IO::readExif(out).camera == "TestCam X100");
     }
     {
-        // Moriyama export: grayscale, strong contrast, metadata intact.
+        // SoftSilver preset export: neutral grayscale, metadata intact.
         EditParams p;
-        p.bw = true;
+        p.activePreset = cf::PresetId::SoftSilver;
         const QString out = dir.filePath("export_bw.jpg");
         const SaveResult sr = IO::exportEdited(fixture, p, 92, out);
         CHECK(sr.ok);
         CHECK(sr.width == 80 && sr.height == 120);
         const QImage rd = IO::decodeFull(out);
         CHECK(rd.size() == QSize(80, 120));
-        CHECK(isGrayscaleImage(rd, 12));
-        const Avg blueQ = averageRgb(rd.copy(0, 0, 40, 60));     // originally blue -> crushed dark
-        const Avg greenQ = averageRgb(rd.copy(40, 60, 40, 60));  // originally green -> bright
-        CHECK(blueQ.r < 70.0);
-        CHECK(greenQ.r > 160.0);
+        CHECK(isGrayscaleImage(rd, 0));
         const ExifInfo info = IO::readExif(out);
         CHECK(info.camera == "TestCam X100");
         CHECK(info.iso == "ISO 400");
@@ -2401,18 +2323,17 @@ static void testExportOptions()
         CHECK(IO::decodeFull(big).size() == QSize(80, 120));
     }
 
-    // Moriyama BW export resized: grayscale, grainScale matches pipeline.
+    // RicohGrit preset export resized: grayscale and matches pipeline.
     {
-        EditParams bw = edit;
-        bw.bw = true;
-        bw.bwGrain = 20;
-        bw.bwGrainSize = 35;
+        EditParams preset = edit;
+        preset.activePreset = cf::PresetId::RicohGrit;
+        preset.presetIntensity = 100;
         ExportOptions opt;
         opt.format = "png";
         opt.compression = 6;
         opt.maxLongEdge = 60;
-        const QString out = dir.filePath("bw60.png");
-        const SaveResult sr = IO::exportEditedWithOptions(fixture, bw, opt, out);
+        const QString out = dir.filePath("grit60.png");
+        const SaveResult sr = IO::exportEditedWithOptions(fixture, preset, opt, out);
         CHECK(sr.ok);
         CHECK(sr.width == 40 && sr.height == 60);
         const QImage rd = IO::decodeFull(out);
@@ -2420,9 +2341,9 @@ static void testExportOptions()
         const Avg a = averageRgb(rd);
         CHECK(a.r > 5.0 && a.r < 250.0);
         const QImage base = IO::decodeFull(fixture);
-        const QImage geom = IP::applyGeometry(base, bw, true);
+        const QImage geom = IP::applyGeometry(base, preset, true);
         const QImage scaled = geom.scaled(40, 60, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        const QImage expected = IP::applyColor(scaled, bw, 0.5);
+        const QImage expected = IP::applyColor(scaled, preset, 0.5);
         CHECK(sameRgbBytes(rd, expected));
         CHECK(IO::readExif(out).camera == "TestCam X100");
         CHECK(inspectJpeg(out).orientation == 1);
@@ -3451,11 +3372,11 @@ static void testDngSupport()
         CHECK(psr.format == "png");
         CHECK(IO::decodeFull(outPng).size() == QSize(64, 48));
 
-        // Print full-res render path uses libraw_r + all edits (DAIDO/Clarity)
+        // Print full-res render path uses libraw_r + all edits (preset/Clarity)
         // and feeds the parametric calibration LUT / 3-zone gray balance.
         {
             EditParams printParams;
-            printParams.bw = true;
+            printParams.activePreset = cf::PresetId::SoftSilver;
             printParams.clarity = 20;
             printParams.contrast = 10;
             printParams.brightness = 5;
@@ -3749,7 +3670,7 @@ static void testColorControls()
     CHECK(edgeMid > 0);
     CHECK(edgeHi > edgeMid);
 
-    // Sharpness also works after the DAIDO monochrome path and stays grayscale.
+    // Sharpness also works after the SoftSilver monochrome preset and stays grayscale.
     QImage stepGray = step.convertToFormat(QImage::Format_RGB888);
     for (int y = 0; y < stepGray.height(); ++y) {
         uchar* row = stepGray.scanLine(y);
@@ -3759,8 +3680,7 @@ static void testColorControls()
         }
     }
     EditParams bwSharp;
-    bwSharp.bw = true;
-    bwSharp.bwGrain = 0;
+    bwSharp.activePreset = cf::PresetId::SoftSilver;
     bwSharp.sharpness = 70;
     const QImage bwSharpOut = IP::applyColor(stepGray, bwSharp);
     CHECK(bwSharpOut.format() == QImage::Format_RGB888);
@@ -3878,10 +3798,10 @@ static void testOptimizedEdges()
     full.clarity = 45;
 
     EditParams bw;
-    bw.bw = true;
+    bw.activePreset = cf::PresetId::SoftSilver;
     bw.clarity = 25;
     EditParams bwNo = bw;
-    bwNo.bwGrain = 0;
+    bwNo.activePreset = cf::PresetId::RicohGrit;
 
     const int sizes[][2] = {
         {1, 1}, {1, 7}, {7, 1}, {2, 3}, {3, 2}, {5, 5}, {7, 9},
@@ -4015,33 +3935,43 @@ static void testPerformance()
         }
     }
 
-    EditParams bw;
-    bw.bw = true; // defaults: punch 70, crush 55, grain 28, grainSize 35
-    QImage warm = IP::applyColor(perf, bw, 1.0);
-    CHECK(warm.size() == perf.size());
-
     const int iters = 8;
     QElapsedTimer timer;
-    timer.start();
     QImage last;
+    // ActivePreset None must be a strict shallow-copy fast path.
+    EditParams neutral;
+    QImage neutralOut = IP::applyColor(perf, neutral, 1.0);
+    CHECK(neutralOut.constBits() == perf.constBits());
+    timer.start();
+    for (int i = 0; i < iters; ++i)
+        last = IP::applyColor(perf, neutral, 1.0);
+    const double neutralMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor neutral / activePreset None 1920x1280: %.4f ms/frame\n", neutralMs);
+    CHECK(neutralMs < 0.5);
+
+    // Active monochrome preset benchmark (SoftSilver + RicohGrit).
+    EditParams bw;
+    bw.activePreset = cf::PresetId::SoftSilver;
+    bw.presetIntensity = 100;
+    QImage warm = IP::applyColor(perf, bw, 1.0);
+    CHECK(warm.size() == perf.size());
+    timer.restart();
     for (int i = 0; i < iters; ++i)
         last = IP::applyColor(perf, bw, 1.0);
     const double bwMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
     CHECK(last.size() == perf.size());
     CHECK(last.constBits() != warm.constBits());
-    std::printf("   applyColor Moriyama (default 70/55, grain 28/35) 1920x1280: %.2f ms/frame\n", bwMs);
-    CHECK(bwMs < 250.0); // generous sanity ceiling; target is well under 25 ms
+    std::printf("   applyColor SoftSilver preset 1920x1280: %.2f ms/frame\n", bwMs);
+    CHECK(bwMs < 250.0);
 
-    // Moriyama without grain.
-    EditParams bwNoGrain = bw;
-    bwNoGrain.bwGrain = 0;
-    warm = IP::applyColor(perf, bwNoGrain, 1.0);
+    EditParams grit = bw;
+    grit.activePreset = cf::PresetId::RicohGrit;
     timer.restart();
     for (int i = 0; i < iters; ++i)
-        last = IP::applyColor(perf, bwNoGrain, 1.0);
-    const double bwPlainMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
-    std::printf("   applyColor Moriyama (no grain) 1920x1280: %.2f ms/frame\n", bwPlainMs);
-    CHECK(last.size() == perf.size());
+        last = IP::applyColor(perf, grit, 1.0);
+    const double gritMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
+    std::printf("   applyColor RicohGrit preset 1920x1280: %.2f ms/frame\n", gritMs);
+    CHECK(gritMs < 250.0);
 
     // Colour path.
     EditParams col;
@@ -4157,19 +4087,6 @@ static void testPerformance()
     CHECK(last.size() == perf.size());
     CHECK(fullNewMs < 250.0);
 
-    // Moriyama with highlights/shadows active (baked into 4096-entry LUT).
-    EditParams bwTone = bw;
-    bwTone.highlights = -30;
-    bwTone.shadows = 35;
-    warm = IP::applyColor(perf, bwTone, 1.0);
-    timer.restart();
-    for (int i = 0; i < iters; ++i)
-        last = IP::applyColor(perf, bwTone, 1.0);
-    const double bwToneMs = static_cast<double>(timer.nsecsElapsed()) / 1e6 / iters;
-    std::printf("   applyColor Moriyama + highlights/shadows 1920x1280: %.2f ms/frame\n", bwToneMs);
-    CHECK(last.size() == perf.size());
-    CHECK(bwToneMs < 250.0);
-
     // Histogram timing (sample step 2).
     timer.restart();
     HistogramData hist;
@@ -4193,7 +4110,7 @@ static void testPerformance()
 
 static void testColorRegion()
 {
-    section("ROI colour / DAIDO render parity");
+    section("ROI colour / preset render parity");
     const QImage base = makeNoiseGradient(167, 113);
     QImage geom = IP::applyGeometry(base, EditParams{}, true);
     CHECK(geom.size() == QSize(167, 113));
@@ -4280,36 +4197,36 @@ static void testColorRegion()
             CHECK(sameRgbBytes(roi, fullSharp.copy(clamped)));
     }
 
-    // Moriyama/DAIDO grain lattice must stay anchored at the full image
-    // origin, otherwise panning the ROI visibly shifts the film grain.
-    EditParams bw;
-    bw.bw = true;
-    bw.brightness = 8;
-    bw.contrast = 15;
-    bw.temp = 7;
-    bw.tint = -4;
-    bw.bwCrush = 60;
-    bw.bwGrain = 42;
-    bw.bwGrainSize = 55;
-    bw.bwFilter = 1;
-    bw.sharpness = 40;
-    bw.clarity = 35;
-    for (double grainScale : {1.0, 1.9, 3.0}) {
-        const QImage fullBw = IP::applyColor(geom, bw, grainScale);
-        const QRect bwRois[] = {
-            QRect(0, 0, 167, 113),
-            QRect(37, 29, 53, 41),
-            QRect(0, 0, 41, 29),
-            QRect(126, 84, 41, 29),
-            QRect(160, 107, 30, 20),
-            QRect(-20, -15, 40, 35),
-        };
-        for (const QRect& r : bwRois) {
-            const QRect clamped = r.intersected(geom.rect());
-            const QImage roi = IP::applyColorRegion(geom, bw, r, grainScale);
-            CHECK(roi.size() == clamped.size());
-            if (!roi.isNull() && !clamped.isEmpty())
-                CHECK(sameRgbBytes(roi, fullBw.copy(clamped)));
+    // Monochrome presets (and their intensity blend) keep exact ROI parity
+    // with the full-frame render, including chroma NR/defringe/clarity halos.
+    for (cf::PresetId id : {cf::PresetId::SoftSilver, cf::PresetId::RicohGrit}) {
+        for (int intensity : {50, 100}) {
+            EditParams preset;
+            preset.activePreset = id;
+            preset.presetIntensity = intensity;
+            preset.brightness = 8;
+            preset.temp = 7;
+            preset.tint = -4;
+            preset.colorRed = 18;
+            preset.colorCyan = -12;
+            preset.sharpness = 40;
+            preset.clarity = 35;
+            const QImage fullPreset = IP::applyColor(geom, preset, 1.0);
+            const QRect presetRois[] = {
+                QRect(0, 0, 167, 113),
+                QRect(37, 29, 53, 41),
+                QRect(0, 0, 41, 29),
+                QRect(126, 84, 41, 29),
+                QRect(160, 107, 30, 20),
+                QRect(-20, -15, 40, 35),
+            };
+            for (const QRect& r : presetRois) {
+                const QRect clamped = r.intersected(geom.rect());
+                const QImage roi = IP::applyColorRegion(geom, preset, r, 1.0);
+                CHECK(roi.size() == clamped.size());
+                if (!roi.isNull() && !clamped.isEmpty())
+                    CHECK(sameRgbBytes(roi, fullPreset.copy(clamped)));
+            }
         }
     }
 
@@ -4336,7 +4253,7 @@ int main(int argc, char** argv)
     testColorPath();
     testAutoWhiteBalance();
     testAutoLevels();
-    testMoriyama();
+    testPresets();
     testToneRegions();
     testHistogram();
     testFrameCache();

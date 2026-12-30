@@ -82,13 +82,13 @@ int readOrientation(const QString& path);
 SaveResult saveJpeg(const QImage& image, const QString& sourcePath, const QString& outputPath, int quality);
 
 // Full-resolution export: decodes the original (including DNG via libraw_r),
-// renders geometry + colour / Moriyama pipeline at full resolution and encodes
+// renders geometry + colour/preset pipeline at full resolution and encodes
 // the JPEG with metadata. DNG sources are read-only: Save Copy / Export As write
 // a new _edited.jpg; overwriting the .dng is rejected.
 SaveResult exportEdited(const QString& sourcePath, const EditParams& params, int quality, const QString& outputPath);
 
 // Full-resolution Cutting Floor render for Print: decode original (JPEG, PNG,
-// WebP, BMP or DNG via libraw_r), apply geometry + colour/DAIDO at full size
+// WebP, BMP or DNG via libraw_r), apply geometry + colour/preset at full size
 // with grainScale matched to export. Returns RGB888 (empty + error on failure).
 QImage renderEditedFull(const QString& sourcePath, const EditParams& params,
                         QString* error = nullptr);

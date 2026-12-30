@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "imagepipeline.h"
 #include "histogramdata.h"
+#include "presets.h"
 
 #include <algorithm>
 #include <array>
@@ -18,14 +19,6 @@
 #define CF_HOT_SIMD __attribute__((target_clones("default", "arch=x86-64-v3")))
 #else
 #define CF_HOT_SIMD
-#endif
-
-// Keep the Moriyama linear-luma sum and grain interpolation bit-exact with a
-// scalar mul+add evaluation order across both clones (no FMA contraction).
-#if defined(__GNUC__) && !defined(__clang__)
-#define CF_NO_FMA __attribute__((optimize("fp-contract=off")))
-#else
-#define CF_NO_FMA
 #endif
 
 #define CF_FORCE_INLINE static inline __attribute__((always_inline))
@@ -73,14 +66,6 @@ CF_FORCE_INLINE void storeRgb3(uchar* d, uchar r, uchar g, uchar b)
                     | (static_cast<quint32>(g) << 8)
                     | (static_cast<quint32>(b) << 16);
     std::memcpy(d, &v, 4);
-}
-
-CF_FORCE_INLINE void storeGrayRgb(uchar* d, uchar v)
-{
-    const quint32 p = static_cast<quint32>(v)
-                    | (static_cast<quint32>(v) << 8)
-                    | (static_cast<quint32>(v) << 16);
-    std::memcpy(d, &p, 4);
 }
 
 inline QImage toRgb888(const QImage& img)
@@ -269,10 +254,10 @@ inline double scurve(double x, double exponent)
     return 1.0 - 0.5 * std::pow(2.0 * (1.0 - x), exponent);
 }
 
-// Shadow / highlight tone regions, baked into the 8-bit (colour) or 12-bit
-// (Moriyama) tone LUTs so there is no per-pixel cost. Both masks use the
-// original x: shadows lift or deepen shadows when s > 0 / s < 0, highlights
-// recover (darken) bright areas when h < 0 and brighten them when h > 0.
+// Shadow / highlight tone regions, baked into the 8-bit per-channel tone LUTs
+// so there is no per-pixel cost. Both masks use the original x: shadows lift
+// or deepen shadows when s > 0 / s < 0, highlights recover (darken) bright
+// areas when h < 0 and brighten them when h > 0.
 inline double applyToneRegions(double x, int shadows, int highlights)
 {
     const double s = std::clamp(shadows, -100, 100) / 100.0;
@@ -282,6 +267,27 @@ inline double applyToneRegions(double x, int shadows, int highlights)
     return std::clamp(y, 0.0, 1.0);
 }
 
+// Smooth filmic toe/shoulder used inside the preset layer. Both ends stay
+// monotonic with continuous slope at the knees and exact 0/1 endpoints.
+inline double applyPresetRolloff(double x, double toe, double shoulder)
+{
+    x = std::clamp(x, 0.0, 1.0);
+    toe = std::clamp(toe, 0.0, 1.0);
+    shoulder = std::clamp(shoulder, 0.0, 1.0);
+    constexpr double kKnee = 0.28;
+    if (toe > 0.0 && x < kKnee) {
+        const double u = x / kKnee;
+        const double eased = kKnee * u * u * (2.0 - u);
+        x = x * (1.0 - toe) + eased * toe;
+    }
+    if (shoulder > 0.0 && x > 1.0 - kKnee) {
+        const double v = (1.0 - x) / kKnee;
+        const double eased = 1.0 - kKnee * v * v * (2.0 - v);
+        x = x * (1.0 - shoulder) + eased * shoulder;
+    }
+    return x;
+}
+
 inline void wbGains(const EditParams& p, double& wbR, double& wbG, double& wbB)
 {
     const double t = std::clamp(p.temp, -100, 100) / 100.0;
@@ -289,17 +295,6 @@ inline void wbGains(const EditParams& p, double& wbR, double& wbG, double& wbB)
     wbR = (1.0 + 0.32 * t) * (1.0 + 0.10 * u);
     wbG = 1.0 - 0.25 * u;
     wbB = (1.0 - 0.32 * t) * (1.0 + 0.10 * u);
-}
-
-CF_FORCE_INLINE float latticeNoise(int x, int y)
-{
-    quint32 h = static_cast<quint32>(x) * 0x9E3779B1u + static_cast<quint32>(y) * 0x85EBCA77u;
-    h ^= h >> 16;
-    h *= 0x85EBCA6Bu;
-    h ^= h >> 13;
-    h *= 0xC2B2AE35u;
-    h ^= h >> 16;
-    return static_cast<float>(h) * (2.0f / 4294967296.0f) - 1.0f;
 }
 
 // Shared solver for grey-world averages and sampled colours.
@@ -798,7 +793,7 @@ void applyToneLutRows(const uchar* __restrict src, uchar* __restrict dst,
 // Luminance unsharp mask: a 3x3 Gaussian blur of luma is subtracted from the
 // original luma and the resulting signed detail is added equally to R/G/B.
 // That sharpens edges/letters without colour fringing and works identically
-// for colour and DAIDO monochrome output. Amount is 0..1.75 at 0..100.
+// for colour and monochrome output. Amount is 0..1.75 at 0..100.
 CF_HOT_SIMD
 void renderSharpnessRow(const uchar* __restrict src, uchar* __restrict dst, int w,
                         const uchar* __restrict midLuma,
@@ -1033,22 +1028,73 @@ QImage applyClarity(const QImage& src, int strength, int radiusOverride = 0)
     return out;
 }
 
-QImage applyColorPath(const QImage& src, const EditParams& p)
+QImage applyPresetHeadroom(const QImage& src, double shoulder)
 {
+    if (shoulder <= 0.0 || src.isNull())
+        return src;
     const int w = src.width();
     const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    const double cap = 0.992;
+    const double knee = 0.95;
+    const double span = cap - knee;
+    QImage out(w, h, QImage::Format_RGB888);
+    if (out.isNull())
+        return src;
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict s = src.constScanLine(y);
+        uchar* __restrict d = out.scanLine(y);
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            for (int ch = 0; ch < 3; ++ch) {
+                const double v = s[ch] / 255.0;
+                if (v <= knee) {
+                    d[ch] = s[ch];
+                } else {
+                    const double yv = knee + span * (1.0 - std::exp(-(v - knee) / span));
+                    d[ch] = clampByteFromDouble(yv * 255.0);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+QImage applyColorPath(const QImage& src, const EffectiveEdit& eff)
+{
+    const EditParams& p = eff.params;
+    const int w = src.width();
+    const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+
+    QImage work = src;
+
+    // Colour-noise cleanup and edge defringe run FIRST, on the source colour
+    // data: contrast/levels/clarity and monochrome conversion must not amplify
+    // chroma speckle or purple/green F828 fringes into dirty clumps.
+    if (p.chromaDenoise > 0) {
+        QImage next = applyChromaDenoise(work, p.chromaDenoise);
+        if (next.isNull())
+            return QImage();
+        work = std::move(next);
+    }
+    if (p.defringe > 0) {
+        QImage next = applyDefringe(work, p.defringe);
+        if (next.isNull())
+            return QImage();
+        work = std::move(next);
+    }
+
     // All-neutral tone/WB/levels parameters map every byte to itself; skip
-    // the LUT setup and full-image pass so grade/defringe/chroma-only edits
-    // start directly from the source pixels.
+    // the LUT setup and full-image pass so grade-only edits start directly
+    // from the cleaned pixels.
     const bool toneNeutral = p.brightness == 0 && p.contrast == 0
         && p.highlights == 0 && p.shadows == 0
         && p.blackPoint == 0 && p.whitePoint == 100
         && p.temp == 0 && p.tint == 0;
 
-    QImage graded;
-    if (toneNeutral) {
-        graded = src;
-    } else {
+    if (!toneNeutral) {
         const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
         const double contrast = std::clamp(p.contrast, -100, 100) / 100.0;
 
@@ -1067,9 +1113,24 @@ QImage applyColorPath(const QImage& src, const EditParams& p)
             std::array<uchar, 256> lut{};
             for (int i = 0; i < 256; ++i) {
                 double x = (i / 255.0) * gain * expGain;
-                x = std::clamp((x - bp) * invRange, 0.0, 1.0);
+                x = (x - bp) * invRange;
+                if (x < 0.0)
+                    x = 0.0;
+                // Preset highlight headroom: a very high, C1-continuous knee
+                // compresses channel overrange before the tone curve so warm
+                // WB/channel gains do not hard-burn red/blue highlights.
+                if (eff.shoulder > 0.0) {
+                    const double cap = 0.985;
+                    const double knee = cap - 0.02 * eff.shoulder;
+                    if (x > knee) {
+                        const double span = cap - knee;
+                        x = knee + span * (1.0 - std::exp(-(x - knee) / span));
+                    }
+                }
+                x = std::clamp(x, 0.0, 1.0);
                 x = applyToneRegions(x, p.shadows, p.highlights);
-                const double y = scurve(x, exponent);
+                double y = scurve(x, exponent);
+                y = applyPresetRolloff(y, eff.toe, eff.shoulder);
                 lut[static_cast<size_t>(i)] = clampByteFromDouble(y * 255.0);
             }
             return lut;
@@ -1083,323 +1144,85 @@ QImage applyColorPath(const QImage& src, const EditParams& p)
         if (out.isNull())
             return QImage();
 
-        applyToneLutRows(src.constBits(), out.bits(), w, h,
-                         src.bytesPerLine(), out.bytesPerLine(),
+        applyToneLutRows(work.constBits(), out.bits(), w, h,
+                         work.bytesPerLine(), out.bytesPerLine(),
                          lutR.data(), lutG.data(), lutB.data());
-        graded = std::move(out);
+        work = std::move(out);
     }
 
-    if (p.chromaDenoise > 0) {
-        QImage next = applyChromaDenoise(graded, p.chromaDenoise);
+    // White balance (Temp/Tint) was baked into the tone LUT above. For
+    // monochrome presets the Red/Green/Cyan controls are applied as a true
+    // channel mixer inside applyMonochrome() (before grayscale conversion);
+    // for colour output the regular colour grade applies them before any
+    // optional preset conversion as well.
+    if (!eff.monochrome
+        && (p.saturation != 0 || p.vibrance != 0 || p.colorCyan != 0 || p.colorGreen != 0 || p.colorRed != 0)) {
+        QImage next = applyColorGrade(work, p);
         if (next.isNull())
             return QImage();
-        graded = std::move(next);
+        work = std::move(next);
     }
-    if (p.defringe > 0) {
-        QImage next = applyDefringe(graded, p.defringe);
+    if (eff.shoulder > 0.0) {
+        QImage next = applyPresetHeadroom(work, eff.shoulder);
         if (next.isNull())
             return QImage();
-        graded = std::move(next);
+        work = std::move(next);
     }
-    if (p.saturation != 0 || p.vibrance != 0 || p.colorCyan != 0 || p.colorGreen != 0 || p.colorRed != 0) {
-        QImage next = applyColorGrade(graded, p);
-        if (next.isNull())
-            return QImage();
-        graded = std::move(next);
-    }
-    return graded;
+    return work;
 }
 
-constexpr int kMoriyamaToneSize = 4096;
-constexpr int kMoriyamaToneMax = kMoriyamaToneSize - 1;
-
-// Per-channel linear LUTs evaluated directly: gX * float(byte) is bit-identical
-// to the prebuilt lutX[byte], but can be auto-vectorised across the row. The
-// fp-contract=off guard keeps the exact mul/add evaluation order of the
-// original scalar implementation.
-CF_NO_FMA CF_FORCE_INLINE void moriyamaIdxRow(const uchar* __restrict s, int w,
-                                              int* __restrict idxRow,
-                                              float gR, float gG, float gB,
-                                              float toneIndexScale)
+QImage applyMonochrome(const QImage& src, double blend, const EditParams& p)
 {
-    for (int x = 0; x < w; ++x, s += 3) {
-        const float luma = (gR * static_cast<float>(s[0]) + gG * static_cast<float>(s[1]))
-                         + gB * static_cast<float>(s[2]);
-        int idx = static_cast<int>(luma * toneIndexScale + 0.5f);
-        idx = idx > kMoriyamaToneMax ? kMoriyamaToneMax : idx;
-        idxRow[x] = idx;
-    }
-}
-
-CF_NO_FMA CF_HOT_SIMD
-void renderMoriyamaNoGrain(const uchar* __restrict src, uchar* __restrict dst,
-                           int w, int h, qsizetype srcStride, qsizetype dstStride,
-                           float gR, float gG, float gB,
-                           const uchar* __restrict toneLut,
-                           float toneIndexScale,
-                           int* __restrict idxRow)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    const int bulk = w - 1;
-    for (int y = 0; y < h; ++y) {
-        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
-        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
-        moriyamaIdxRow(s, w, idxRow, gR, gG, gB, toneIndexScale);
-        const int* __restrict idx = idxRow;
-        int x = 0;
-        for (; x + 4 <= bulk; x += 4) {
-            const uchar v0 = toneLut[idx[x]];
-            const uchar v1 = toneLut[idx[x + 1]];
-            const uchar v2 = toneLut[idx[x + 2]];
-            const uchar v3 = toneLut[idx[x + 3]];
-            storeGrayRgb(d, v0);
-            storeGrayRgb(d + 3, v1);
-            storeGrayRgb(d + 6, v2);
-            storeGrayRgb(d + 9, v3);
-            d += 12;
-        }
-        for (; x < bulk; ++x, d += 3)
-            storeGrayRgb(d, toneLut[idx[x]]);
-        if (w > 0) {
-            const uchar v = toneLut[idx[w - 1]];
-            d[0] = v;
-            d[1] = v;
-            d[2] = v;
-        }
-    }
-}
-
-struct MoriyamaGrainScratch {
-    float* sx;
-    float* rowA;
-    float* rowB;
-    float* hA;
-    float* hB;
-    int* ixTable;
-    int* idxRow;
-    uchar* toneRow;
-    uchar* grayRow;
-};
-
-CF_NO_FMA CF_FORCE_INLINE void moriyamaHInterpRow(const float* __restrict row,
-                                                  const int* __restrict ixTable,
-                                                  const float* __restrict sxTable,
-                                                  float* __restrict out, int w)
-{
-    for (int x = 0; x < w; ++x) {
-        const int ix = ixTable[x];
-        const float a = row[ix];
-        out[x] = a + (row[ix + 1] - a) * sxTable[x];
-    }
-}
-
-CF_NO_FMA CF_HOT_SIMD
-void renderMoriyamaGrain(const uchar* __restrict src, uchar* __restrict dst,
-                         int w, int h, qsizetype srcStride, qsizetype dstStride,
-                         float gR, float gG, float gB,
-                         const uchar* __restrict toneLut,
-                         float toneIndexScale, float grainCoeff,
-                         float invCell, int nCols, int originX, int originY,
-                         const MoriyamaGrainScratch& sc)
-{
-    if (w <= 0 || h <= 0)
-        return;
-    float* __restrict sxTable = sc.sx;
-    float* rowA = sc.rowA;
-    float* rowB = sc.rowB;
-    float* hA = sc.hA;
-    float* hB = sc.hB;
-    int* __restrict ixTable = sc.ixTable;
-    int* __restrict idxRow = sc.idxRow;
-    uchar* __restrict toneRow = sc.toneRow;
-    uchar* __restrict grayRow = sc.grayRow;
-
-    // Horizontal lattice coordinate and smoothstep weight depend only on x.
-    // Reproduce the exact incremental gx the full-frame pass reaches at
-    // originX, then keep local lattice indices relative to that first cell so
-    // an ROI has bit-identical grain phase to the corresponding full frame.
-    float gxStart = 0.0f;
-    for (int k = 0; k < originX; ++k)
-        gxStart += invCell;
-    const int ixBase = static_cast<int>(gxStart);
-    {
-        float gx = gxStart;
-        for (int x = 0; x < w; ++x, gx += invCell) {
-            const int ixAbs = static_cast<int>(gx);
-            const float fx = gx - static_cast<float>(ixAbs);
-            ixTable[x] = ixAbs - ixBase;
-            sxTable[x] = fx * fx * (3.0f - 2.0f * fx);
-        }
-    }
-
-    int curIy = std::numeric_limits<int>::min();
-    for (int y = 0; y < h; ++y) {
-        const float gy = static_cast<float>(originY + y) * invCell;
-        const int iy = static_cast<int>(gy);
-        const float fy = gy - static_cast<float>(iy);
-        if (iy != curIy) {
-            if (iy == curIy + 1) {
-                std::swap(rowA, rowB);
-                std::swap(hA, hB);
-            } else {
-                float* __restrict ra = rowA;
-                const int ay = iy;
-                for (int j = 0; j < nCols; ++j)
-                    ra[j] = latticeNoise(ixBase + j, ay);
-                moriyamaHInterpRow(rowA, ixTable, sxTable, hA, w);
-            }
-            float* __restrict rb = rowB;
-            const int by = iy + 1;
-            for (int j = 0; j < nCols; ++j)
-                rb[j] = latticeNoise(ixBase + j, by);
-            moriyamaHInterpRow(rowB, ixTable, sxTable, hB, w);
-            curIy = iy;
-        }
-        const float sy = fy * fy * (3.0f - 2.0f * fy);
-
-        const uchar* __restrict s = src + static_cast<qsizetype>(y) * srcStride;
-        uchar* __restrict d = dst + static_cast<qsizetype>(y) * dstStride;
-        moriyamaIdxRow(s, w, idxRow, gR, gG, gB, toneIndexScale);
-        for (int x = 0; x < w; ++x)
-            toneRow[x] = toneLut[idxRow[x]];
-
-        // Vertical lattice interpolation is linear, so the horizontal
-        // interpolation is hoisted to lattice-row changes (hA/hB) and only a
-        // contiguous vectorised blend remains per pixel. The arithmetic loop
-        // then evaluates the tone-amplitude polynomial and writes a contiguous
-        // grayscale row before packed RGB888 expansion.
-        for (int x = 0; x < w; ++x) {
-            const float a = hA[x];
-            const float n = a + (hB[x] - a) * sy;
-            const float ft = static_cast<float>(toneRow[x]);
-            const float amp = grainCoeff * ft * (255.0f - ft);
-            int v = static_cast<int>((ft + n * amp) + 0.5f);
-            v = v < 0 ? 0 : (v > 255 ? 255 : v);
-            grayRow[x] = static_cast<uchar>(v);
-        }
-        for (int x = 0; x < w; ++x) {
-            const uchar o = grayRow[x];
-            d[3 * x] = o;
-            d[3 * x + 1] = o;
-            d[3 * x + 2] = o;
-        }
-    }
-}
-
-QImage applyMoriyamaPath(const QImage& src, const EditParams& p, double grainScale,
-                         int originX = 0, int originY = 0)
-{
-    const double brightness = std::clamp(p.brightness, -100, 100) / 100.0;
-    const double contrast = std::clamp(p.contrast, -100, 100) / 100.0;
-    const double punch = std::clamp(p.bwPunch, 0, 100) / 100.0;
-    const double crush = std::clamp(p.bwCrush, 0, 100) / 100.0;
-    const double grain = std::clamp(p.bwGrain, 0, 100) / 100.0;
-    const double grainSize = std::clamp(p.bwGrainSize, 0, 100) / 100.0;
-    const int filter = std::clamp(p.bwFilter, 0, 2);
-
-    double wbR, wbG, wbB;
-    wbGains(p, wbR, wbG, wbB);
-    const double expGain = std::pow(2.0, brightness * 1.5);
-
-    // Monochrome filter weights (normalised).
-    double fw[3];
-    switch (filter) {
-    case 1: // Orange
-        fw[0] = 0.42; fw[1] = 0.44; fw[2] = 0.14;
-        break;
-    case 2: // Red
-        fw[0] = 0.62; fw[1] = 0.30; fw[2] = 0.08;
-        break;
-    default: // Neutral (Rec.709)
-        fw[0] = 0.2126; fw[1] = 0.7152; fw[2] = 0.0722;
-        break;
-    }
-    const double fwSum = fw[0] + fw[1] + fw[2];
-    fw[0] /= fwSum;
-    fw[1] /= fwSum;
-    fw[2] /= fwSum;
-
-    // Per-channel linear weights: weight * WB gain * exposure gain / 255.
-    // Applied as gX * float(byte) in the render pass (identical to a 256-entry
-    // float LUT, but auto-vectorisable).
-    const float gR = static_cast<float>(fw[0] * wbR * expGain / 255.0);
-    const float gG = static_cast<float>(fw[1] * wbG * expGain / 255.0);
-    const float gB = static_cast<float>(fw[2] * wbB * expGain / 255.0);
-
-    // Baked tone curve: levels -> shadow/highlight regions -> general contrast
-    // -> Moriyama crush -> punch.
-    const double bp = std::clamp(p.blackPoint, 0, 100) / 100.0;
-    double wp = std::clamp(p.whitePoint, 0, 100) / 100.0;
-    if (wp <= bp + 0.01)
-        wp = bp + 0.01;
-    const double invRange = 1.0 / (wp - bp);
-    const double contrastExp = std::pow(2.0, 1.6 * contrast);
-    const double crushOffset = 0.10 * crush;
-    const double invCrushRange = 1.0 / (1.0 - 0.13 * crush);
-    const double punchExp = 1.0 + 4.0 * punch;
-
-    constexpr int kToneSize = 4096;
-    // LUT input domain: linear luma normally lives in [0, 1]; if the levels
-    // range extends past 1.0 (blackPoint near 100) widen the domain so the
-    // highlight tail is still mapped faithfully.
-    const double toneDomain = std::max(1.0, wp);
-    const float toneIndexScale = static_cast<float>((kToneSize - 1) / toneDomain);
-    std::array<uchar, kToneSize> tone{};
-    for (int k = 0; k < kToneSize; ++k) {
-        double x = (k / static_cast<double>(kToneSize - 1)) * toneDomain;
-        x = std::clamp((x - bp) * invRange, 0.0, 1.0);
-        x = applyToneRegions(x, p.shadows, p.highlights);
-        x = scurve(x, contrastExp);
-        x = std::clamp((x - crushOffset) * invCrushRange, 0.0, 1.0);
-        x = scurve(x, punchExp);
-        tone[static_cast<size_t>(k)] = clampByteFromDouble(x * 255.0);
-    }
-
-    // Film grain parameters: anchored to pixel coordinates via hashed lattice.
-    const bool grainOn = grain > 0.0;
-    const double scale = std::max(0.5, grainScale);
-    const float cell = static_cast<float>((1.0 + grainSize * 4.0) * scale);
-    // Midtone grain amplitude gain: amp * 4 * t/255 * (1 - t/255)
-    // = grainCoeff * t * (255 - t), with t the 0..255 tone byte.
-    const float grainCoeff = static_cast<float>(grain * (0.88 / 255.0));
-
+    const double b = std::clamp(blend, 0.0, 1.0);
+    if (b <= 0.0)
+        return src;
     const int w = src.width();
     const int h = src.height();
+    if (w <= 0 || h <= 0)
+        return src;
+    // Panchromatic channel mixer driven by the same manual Red/Green/Cyan
+    // sliders as the colour path. Positive Red and negative Cyan both act like
+    // a warm red glass filter (brighter skin/reds, darker blue sky); positive
+    // Green favours foliage, negative Green suppresses green/magenta casts.
+    const double r = std::clamp(p.colorRed, -100, 100) / 100.0;
+    const double c = std::clamp(p.colorCyan, -100, 100) / 100.0;
+    const double g = std::clamp(p.colorGreen, -100, 100) / 100.0;
+    const double warm = r - 0.8 * c;
+    double wr = 0.2126 * (1.0 + 1.25 * warm - 0.15 * g);
+    double wg = 0.7152 * (1.0 - 0.22 * warm + 0.50 * g);
+    double wb = 0.0722 * (1.0 - 0.65 * warm - 0.25 * g);
+    wr = std::max(0.02, wr);
+    wg = std::max(0.02, wg);
+    wb = std::max(0.02, wb);
+    const double wsum = wr + wg + wb;
+    wr /= wsum;
+    wg /= wsum;
+    wb /= wsum;
+    const int wR = std::clamp(static_cast<int>(std::lround(wr * 256.0)), 1, 254);
+    const int wG = std::clamp(static_cast<int>(std::lround(wg * 256.0)), 1, 255 - wR);
+    const int wB = 256 - wR - wG;
+
     QImage out(w, h, QImage::Format_RGB888);
     if (out.isNull())
-        return QImage();
-
-    const uchar* toneLut = tone.data();
-    const uchar* srcBits = src.constBits();
-    uchar* dstBits = out.bits();
-    const qsizetype srcStride = src.bytesPerLine();
-    const qsizetype dstStride = out.bytesPerLine();
-
-    if (!grainOn) {
-        std::vector<int> idxRow(static_cast<size_t>(w));
-        renderMoriyamaNoGrain(srcBits, dstBits, w, h, srcStride, dstStride,
-                              gR, gG, gB, toneLut, toneIndexScale, idxRow.data());
-        return out;
+        return src;
+    const int blendQ8 = std::clamp(static_cast<int>(std::lround(b * 256.0)), 0, 256);
+    for (int y = 0; y < h; ++y) {
+        const uchar* __restrict s = src.constScanLine(y);
+        uchar* __restrict d = out.scanLine(y);
+        for (int x = 0; x < w; ++x, s += 3, d += 3) {
+            const int gray = std::clamp((wR * int(s[0]) + wG * int(s[1]) + wB * int(s[2]) + 128) >> 8, 0, 255);
+            if (blendQ8 >= 256) {
+                d[0] = static_cast<uchar>(gray);
+                d[1] = static_cast<uchar>(gray);
+                d[2] = static_cast<uchar>(gray);
+            } else {
+                const int keep = 256 - blendQ8;
+                d[0] = static_cast<uchar>((gray * blendQ8 + int(s[0]) * keep + 128) >> 8);
+                d[1] = static_cast<uchar>((gray * blendQ8 + int(s[1]) * keep + 128) >> 8);
+                d[2] = static_cast<uchar>((gray * blendQ8 + int(s[2]) * keep + 128) >> 8);
+            }
+        }
     }
-
-    const float invCell = 1.0f / cell;
-    const int nCols = static_cast<int>(static_cast<float>(w) * invCell) + 3;
-    std::vector<float> sxTable(static_cast<size_t>(w));
-    std::vector<float> rowA(static_cast<size_t>(nCols), 0.0f);
-    std::vector<float> rowB(static_cast<size_t>(nCols), 0.0f);
-    std::vector<float> hA(static_cast<size_t>(w));
-    std::vector<float> hB(static_cast<size_t>(w));
-    std::vector<int> ixTable(static_cast<size_t>(w));
-    std::vector<int> idxRow(static_cast<size_t>(w));
-    std::vector<uchar> toneRow(static_cast<size_t>(w));
-    std::vector<uchar> grayRow(static_cast<size_t>(w));
-    MoriyamaGrainScratch sc{sxTable.data(), rowA.data(), rowB.data(),
-                            hA.data(), hB.data(), ixTable.data(), idxRow.data(),
-                            toneRow.data(), grayRow.data()};
-    renderMoriyamaGrain(srcBits, dstBits, w, h, srcStride, dstStride,
-                        gR, gG, gB, toneLut, toneIndexScale, grainCoeff,
-                        invCell, nCols, originX, originY, sc);
     return out;
 }
 
@@ -1432,6 +1255,7 @@ QImage applyGeometry(const QImage& base, const EditParams& p, bool applyCrop)
 
 QImage applyColor(const QImage& geometryImage, const EditParams& p, double grainScale)
 {
+    (void)grainScale;
     if (geometryImage.isNull() || geometryImage.width() <= 0 || geometryImage.height() <= 0)
         return QImage();
 
@@ -1439,29 +1263,38 @@ QImage applyColor(const QImage& geometryImage, const EditParams& p, double grain
     if (src.isNull())
         return QImage();
 
-    QImage rendered;
-    if (!p.bw) {
-        if (p.brightness == 0 && p.contrast == 0 && p.highlights == 0 && p.shadows == 0
-            && p.blackPoint == 0 && p.whitePoint == 100 && p.temp == 0 && p.tint == 0
-            && p.saturation == 0 && p.vibrance == 0 && p.colorCyan == 0 && p.colorGreen == 0
-            && p.colorRed == 0 && p.defringe == 0 && p.chromaDenoise == 0
-            && p.sharpness == 0 && p.clarity == 0) {
-            return src; // shallow copy, already RGB888
-        }
-        rendered = applyColorPath(src, p);
-    } else {
-        rendered = applyMoriyamaPath(src, p, grainScale);
+    if (p == EditParams{})
+        return src; // neutral: shallow copy, no work
+
+    const EffectiveEdit eff = combinePreset(p);
+    if (eff.params == EditParams{} && !eff.monochrome && eff.toe <= 0.0 && eff.shoulder <= 0.0)
+        return src;
+
+    QImage rendered = applyColorPath(src, eff);
+    if (rendered.isNull())
+        return QImage();
+    if (eff.monochrome && eff.monochromeBlend > 0.0) {
+        rendered = applyMonochrome(rendered, eff.monochromeBlend, eff.params);
+        if (rendered.isNull())
+            return QImage();
     }
-    if (!rendered.isNull() && p.clarity != 0)
-        rendered = applyClarity(rendered, p.clarity);
-    if (!rendered.isNull() && p.sharpness > 0)
-        rendered = applySharpness(rendered, p.sharpness);
+    if (eff.params.clarity != 0) {
+        rendered = applyClarity(rendered, eff.params.clarity);
+        if (rendered.isNull())
+            return QImage();
+    }
+    if (eff.params.sharpness > 0) {
+        rendered = applySharpness(rendered, eff.params.sharpness);
+        if (rendered.isNull())
+            return QImage();
+    }
     return rendered;
 }
 
 QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
                         const QRect& roi, double grainScale)
 {
+    (void)grainScale;
     if (geometryImage.isNull() || geometryImage.width() <= 0 || geometryImage.height() <= 0)
         return QImage();
     const QRect bounds = geometryImage.rect();
@@ -1473,26 +1306,37 @@ QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
     if (target == bounds)
         return applyColor(geometryImage, p, grainScale);
 
+    const EffectiveEdit eff = combinePreset(p);
+    if (eff.params == EditParams{} && !eff.monochrome && eff.toe <= 0.0 && eff.shoulder <= 0.0)
+        return geometryImage.copy(target);
+
     // Spatial passes need a halo: chroma NR radius 3 (7-tap box), defringe
     // radius 1 (3x3 luminance range), clarity radius (scaled from the full
     // geometry size so ROI and export match) and sharpness radius 1.
-    const int pathMargin = p.bw ? 0
-        : ((p.chromaDenoise > 0 ? 3 : 0) + (p.defringe > 0 ? 1 : 0));
-    const int clarityRadius = p.clarity != 0 ? clarityRadiusFor(bounds.size()) : 0;
-    const int margin = pathMargin + clarityRadius + (p.sharpness > 0 ? 1 : 0);
+    const int pathMargin = (eff.params.chromaDenoise > 0 ? 3 : 0)
+        + (eff.params.defringe > 0 ? 1 : 0);
+    const int clarityRadius = eff.params.clarity != 0 ? clarityRadiusFor(bounds.size()) : 0;
+    const int margin = pathMargin + clarityRadius + (eff.params.sharpness > 0 ? 1 : 0);
     const QRect srcRect = target.adjusted(-margin, -margin, margin, margin).intersected(bounds);
     const QImage patch = (srcRect == bounds) ? geometryImage : geometryImage.copy(srcRect);
-    QImage rendered;
-    if (!p.bw)
-        rendered = applyColorPath(patch, p);
-    else
-        rendered = applyMoriyamaPath(patch, p, grainScale, srcRect.x(), srcRect.y());
-    if (!rendered.isNull() && p.clarity != 0)
-        rendered = applyClarity(rendered, p.clarity, clarityRadius);
-    if (!rendered.isNull() && p.sharpness > 0)
-        rendered = applySharpness(rendered, p.sharpness);
+    QImage rendered = applyColorPath(patch, eff);
     if (rendered.isNull())
         return QImage();
+    if (eff.monochrome && eff.monochromeBlend > 0.0) {
+        rendered = applyMonochrome(rendered, eff.monochromeBlend, eff.params);
+        if (rendered.isNull())
+            return QImage();
+    }
+    if (eff.params.clarity != 0) {
+        rendered = applyClarity(rendered, eff.params.clarity, clarityRadius);
+        if (rendered.isNull())
+            return QImage();
+    }
+    if (eff.params.sharpness > 0) {
+        rendered = applySharpness(rendered, eff.params.sharpness);
+        if (rendered.isNull())
+            return QImage();
+    }
     if (srcRect == target)
         return rendered;
     const QPoint offset = target.topLeft() - srcRect.topLeft();

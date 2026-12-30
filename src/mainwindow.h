@@ -7,6 +7,7 @@
 #include "engine/histogramdata.h"
 #include "engine/imageio.h"
 #include "engine/picksstore.h"
+#include "engine/presets.h"
 #include "engine/savedstore.h"
 #include "ui/contactsheetwidget.h"
 #include "ui/imagecanvas.h"
@@ -296,8 +297,7 @@ private:
     // --- rotate / BW ---
     void rotateQuarter(int direction);
     void onLevelPicked(const QPointF& startNorm, const QPointF& endNorm, double angleDegrees);
-    void onBwToggled(bool checked);
-    void resetDaidoPreset();
+    void togglePreset(cf::PresetId id);
 
     // --- frameless window chrome ---
     void toggleMaximized();
@@ -397,7 +397,6 @@ private:
     CollapsibleSection* m_cropSection = nullptr;
     CollapsibleSection* m_lensSection = nullptr;
     CollapsibleSection* m_presetsSection = nullptr;
-    CollapsibleSection* m_daidoSection = nullptr;
     QWidget* m_cropActionRow = nullptr;
     bool m_soloMode = false;
 
@@ -419,10 +418,8 @@ private:
     ParamSlider* m_chromaDenoise = nullptr;
     ParamSlider* m_sharpness = nullptr;
     ParamSlider* m_straighten = nullptr;
-    ParamSlider* m_bwPunch = nullptr;
-    ParamSlider* m_bwCrush = nullptr;
-    ParamSlider* m_bwGrain = nullptr;
-    ParamSlider* m_bwGrainSize = nullptr;
+    ParamSlider* m_presetIntensity = nullptr;
+    QHash<int, QPushButton*> m_presetButtons;
 
     QPushButton* m_autoLevelsBtn = nullptr;
     QPushButton* m_pickBlackBtn = nullptr;
@@ -440,9 +437,6 @@ private:
     QPushButton* m_rotRightBtn = nullptr;
     QPushButton* m_levelBtn = nullptr;
 
-    QAbstractButton* m_bwToggleBtn = nullptr;
-    QComboBox* m_filterCombo = nullptr;
-    QPushButton* m_bwResetBtn = nullptr;
 
     QSpinBox* m_qualitySpin = nullptr;
     QPushButton* m_saveCopyBtn = nullptr;

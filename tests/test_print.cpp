@@ -252,7 +252,7 @@ static void testParametricLutAndIcc()
     CHECK(toned != bars);
 
     // 3-zone gray balance: shadows vs highlights produce distinct cast
-    // corrections on neutral/DAIDO-like grey ramps.
+    // corrections on neutral/grayscale grey ramps.
     PrintProfile shadowCast;
     shadowCast.shadowR = 20;
     shadowCast.shadowG = -20;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Headless GUI workflow tests for Cutting Floor 1.11:
-//  * copy/paste settings + unified UI sync (labels, crop aspect/rect, DAIDO,
+// Headless GUI workflow tests for Cutting Floor 1.12:
+//  * copy/paste settings + unified UI sync (labels, crop aspect/rect, presets,
 //    dirty dots/reset glyphs, histogram/render, Undo)
 //  * active slider row: nudge keys, Shift steps, Angle 0.1°/1.0°, autorepeat,
 //    Undo coalescing, inline exact numeric input + shortcut blocking, Space
@@ -32,6 +32,7 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QSettings>
 #include <QSlider>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -224,15 +225,6 @@ static QString valueText(ParamSlider* s)
     return l ? l->text() : QString();
 }
 
-static QComboBox* findFilterCombo(MainWindow* w)
-{
-    for (QComboBox* c : w->findChildren<QComboBox*>()) {
-        if (c->count() == 3 && c->itemText(0) == QLatin1String("Neutral"))
-            return c;
-    }
-    return nullptr;
-}
-
 static QComboBox* findCropCombo(MainWindow* w)
 {
     for (QComboBox* c : w->findChildren<QComboBox*>()) {
@@ -243,13 +235,22 @@ static QComboBox* findCropCombo(MainWindow* w)
     return nullptr;
 }
 
-static QAbstractButton* findDaidoToggle(MainWindow* w)
+static QPushButton* findPresetButton(MainWindow* w, const QString& label)
 {
-    for (QAbstractButton* b : w->findChildren<QAbstractButton*>()) {
-        if (b->accessibleName() == QLatin1String("DAIDO preset"))
+    for (QPushButton* b : w->findChildren<QPushButton*>()) {
+        if (b->objectName() == QLatin1String("presetChip") && b->text() == label)
             return b;
     }
     return nullptr;
+}
+
+static QString activePresetLabel(MainWindow* w)
+{
+    for (QPushButton* b : w->findChildren<QPushButton*>()) {
+        if (b->objectName() == QLatin1String("presetChip") && b->isChecked())
+            return b->text();
+    }
+    return {};
 }
 
 static CollapsibleSection* findSection(MainWindow* w, const QString& objectName)
@@ -335,8 +336,9 @@ static void sendUkrainianCtrlZ(MainWindow* w)
 struct UiSnapshot {
     QHash<QString, int> values;
     QHash<QString, QString> labels;
-    bool daido = false;
-    int filter = 0;
+    QString preset;
+    int intensity = 100;
+    QString intensityLabel;
     bool lightDirty = false;
     bool levelsDirty = false;
     bool wbDirty = false;
@@ -357,10 +359,11 @@ static UiSnapshot snapshotUi(MainWindow* w)
         s.values.insert(name, sl->value());
         s.labels.insert(name, valueText(sl));
     }
-    if (QAbstractButton* t = findDaidoToggle(w))
-        s.daido = t->isChecked();
-    if (QComboBox* f = findFilterCombo(w))
-        s.filter = f->currentIndex();
+    s.preset = activePresetLabel(w);
+    if (ParamSlider* sl = findSlider(w, QStringLiteral("Intensity"))) {
+        s.intensity = sl->value();
+        s.intensityLabel = valueText(sl);
+    }
     if (CollapsibleSection* sec = findSection(w, QStringLiteral("sectionLight")))
         s.lightDirty = sec->isDirty();
     if (CollapsibleSection* sec = findSection(w, QStringLiteral("sectionLevels")))
@@ -389,15 +392,15 @@ static void checkNonGeometryMatch(const UiSnapshot& a, const UiSnapshot& b)
     const char* names[] = {"Brightness", "Contrast", "Highlights", "Shadows", "Clarity",
                            "Black point", "White point", "Temp", "Tint",
                            "Saturation", "Vibrance", "Cyan", "Green", "Red",
-                           "Defringe", "Chroma NR", "Sharpness",
-                           "Punch", "Crush", "Grain", "Grain size"};
+                           "Defringe", "Chroma NR", "Sharpness", "Intensity"};
     for (const char* n : names) {
         const QString name = QString::fromLatin1(n);
         CHECK(a.values.value(name) == b.values.value(name));
         CHECK(a.labels.value(name) == b.labels.value(name));
     }
-    CHECK(a.daido == b.daido);
-    CHECK(a.filter == b.filter);
+    CHECK(a.preset == b.preset);
+    CHECK(a.intensity == b.intensity);
+    CHECK(a.intensityLabel == b.intensityLabel);
     CHECK(a.lightDirty == b.lightDirty);
     CHECK(a.levelsDirty == b.levelsDirty);
     CHECK(a.wbDirty == b.wbDirty);
@@ -539,8 +542,8 @@ static void testSliderActiveNudgeAndExactInput(QPointingDevice* dev, const QStri
 
     // While the inline editor has focus all global single-letter shortcuts are
     // blocked (G/C/B/P/R/Backspace/Delete/Space etc.).
-    QAbstractButton* daido = findDaidoToggle(w.get());
-    const bool daidoBefore = daido && daido->isChecked();
+    QPushButton* presetBtn = findPresetButton(w.get(), QStringLiteral("SOFT SILVER"));
+    const bool presetBefore = presetBtn && presetBtn->isChecked();
     const bool cropBefore = canvas->isCropMode();
     auto* stack = w->findChild<QStackedWidget*>(QStringLiteral("contentStack"));
     QLabel* beforeBadge = nullptr;
@@ -558,7 +561,7 @@ static void testSliderActiveNudgeAndExactInput(QPointingDevice* dev, const QStri
     CHECK(stack && stack->currentWidget()->objectName() == QLatin1String("developPage"));
     CHECK(!canvas->isCropMode());
     CHECK(!cropBefore);
-    CHECK(!daido || daido->isChecked() == daidoBefore);
+    CHECK(!presetBtn || presetBtn->isChecked() == presetBefore);
     CHECK(!beforeBadge || !beforeBadge->isVisible());
     CHECK(temp->isEditingValue());
     CHECK(editor->hasFocus());
@@ -726,18 +729,14 @@ static void testCopyPasteAndUiSync(const QString& dir)
         if (s)
             s->setValue(e.second);
     }
-    QAbstractButton* daido = findDaidoToggle(w.get());
-    CHECK(daido != nullptr);
-    if (daido)
-        daido->click();
-    for (const auto& e : QList<QPair<QString, int>>{
-             {QStringLiteral("Punch"), 82}, {QStringLiteral("Crush"), 63},
-             {QStringLiteral("Grain"), 47}, {QStringLiteral("Grain size"), 58}}) {
-        if (ParamSlider* s = findSlider(w.get(), e.first))
-            s->setValue(e.second);
-    }
-    if (QComboBox* f = findFilterCombo(w.get()))
-        f->setCurrentIndex(2);
+    QPushButton* presetChip = findPresetButton(w.get(), QStringLiteral("EMERALD CCD"));
+    CHECK(presetChip != nullptr);
+    if (presetChip)
+        presetChip->click();
+    ParamSlider* intensity = findSlider(w.get(), QStringLiteral("Intensity"));
+    CHECK(intensity != nullptr);
+    if (intensity)
+        intensity->setValue(65);
     waitMs(100);
 
     // Apply a 1:1 crop on A (geometry) to verify copy/paste keeps B's geometry
@@ -758,10 +757,12 @@ static void testCopyPasteAndUiSync(const QString& dir)
 
     const UiSnapshot snapA = snapshotUi(w.get());
     CHECK(snapA.cropDirty);
-    CHECK(snapA.daido);
-    CHECK(snapA.filter == 2);
+    CHECK(snapA.preset == QStringLiteral("EMERALD CCD"));
+    CHECK(snapA.intensity == 65);
+    CHECK(snapA.intensityLabel == QStringLiteral("65%"));
     CHECK(snapA.cropRatio == 5);
-    CHECK(snapA.badge == QStringLiteral("DAIDO"));
+    CHECK(snapA.badge == QStringLiteral("EMERALD CCD"));
+    CHECK(snapA.presetsDirty);
     CHECK(snapA.values.value(QStringLiteral("Angle")) == 65);
     CHECK(snapA.labels.value(QStringLiteral("Angle")) == QStringLiteral("6.5°"));
     CHECK(clipText(w.get()).contains(QStringLiteral("HIGHLIGHTS")));
@@ -777,15 +778,17 @@ static void testCopyPasteAndUiSync(const QString& dir)
     waitForDevelopFrame(w.get());
     const UiSnapshot snapB0 = snapshotUi(w.get());
     CHECK(snapB0.values.value(QStringLiteral("Brightness")) == 0);
-    CHECK(snapB0.daido == false);
-    CHECK(snapB0.filter == 0);
+    CHECK(snapB0.preset.isEmpty());
+    CHECK(snapB0.intensity == 100);
+    CHECK(snapB0.intensityLabel == QStringLiteral("100%"));
+    CHECK(!findSlider(w.get(), QStringLiteral("Intensity"))->isEnabled());
     CHECK(!snapB0.cropDirty);
     CHECK(snapB0.cropRatio == 0);
     CHECK(snapB0.badge.isEmpty());
     CHECK(snapB0.labels.value(QStringLiteral("Brightness")) == QStringLiteral("0"));
 
     // Paste via hotkey into B: all non-geometry params/sliders/labels/dirty
-    // dots/DAIDO/filter match A; B's Angle and crop stay untouched.
+    // dots/preset chip/Intensity match A; B's Angle and crop stay untouched.
     QTest::keyClick(w.get(), Qt::Key_V, Qt::ControlModifier | Qt::ShiftModifier);
     waitMs(140);
     waitForDevelopFrame(w.get());
@@ -799,7 +802,8 @@ static void testCopyPasteAndUiSync(const QString& dir)
     CHECK(!clipText(w.get()).isEmpty());
     CHECK(!snapB0.grab.isNull() && !snapB1.grab.isNull());
     CHECK(snapB0.grab != snapB1.grab);
-    CHECK(findSection(w.get(), QStringLiteral("sectionDaido"))->isExpanded());
+    CHECK(findSection(w.get(), QStringLiteral("sectionPresets"))->isExpanded());
+    CHECK(findSlider(w.get(), QStringLiteral("Intensity"))->isEnabled());
 
     // Ctrl+Z restores B exactly (values, labels, dirty dots, image/histogram).
     QTest::keyClick(w.get(), Qt::Key_Z, Qt::ControlModifier);
@@ -807,14 +811,16 @@ static void testCopyPasteAndUiSync(const QString& dir)
     const UiSnapshot snapB2 = snapshotUi(w.get());
     CHECK(snapB2.values.value(QStringLiteral("Brightness")) == 0);
     CHECK(snapB2.labels.value(QStringLiteral("Brightness")) == QStringLiteral("0"));
-    CHECK(snapB2.daido == false);
-    CHECK(snapB2.filter == 0);
+    CHECK(snapB2.preset.isEmpty());
+    CHECK(snapB2.intensity == 100);
+    CHECK(snapB2.intensityLabel == QStringLiteral("100%"));
     CHECK(!snapB2.lightDirty && !snapB2.levelsDirty && !snapB2.wbDirty
           && !snapB2.colorDirty && !snapB2.lensDirty && !snapB2.presetsDirty);
     CHECK(snapB2.badge.isEmpty());
+    CHECK(!findSlider(w.get(), QStringLiteral("Intensity"))->isEnabled());
     CHECK(snapB2.grab == snapB0.grab);
 
-    // Back to A via Left arrow: all UI incl. Crop aspect, Angle, DAIDO match.
+    // Back to A via Left arrow: all UI incl. Crop aspect, Angle, preset match.
     QTest::keyClick(w.get(), Qt::Key_Left);
     waitMs(260);
     waitForDevelopFrame(w.get());
@@ -825,7 +831,7 @@ static void testCopyPasteAndUiSync(const QString& dir)
     CHECK(snapA2.cropDirty);
     CHECK(snapA2.cropRatio == 5);
     CHECK(snapA2.grab == snapA.grab);
-    CHECK(findSection(w.get(), QStringLiteral("sectionDaido"))->isExpanded());
+    CHECK(findSection(w.get(), QStringLiteral("sectionPresets"))->isExpanded());
 
     // Crop rectangle itself is restored in the canvas.
     QRectF cropBefore;
@@ -858,10 +864,11 @@ static void testCopyPasteAndUiSync(const QString& dir)
     CHECK(snapA3.labels.value(QStringLiteral("Angle")) == QStringLiteral("6.5°"));
     CHECK(snapA3.cropRatio == 5);
     CHECK(snapA3.cropDirty);
-    CHECK(snapA3.daido);
-    CHECK(snapA3.filter == 2);
-    CHECK(snapA3.badge == QStringLiteral("DAIDO"));
-    CHECK(findSection(w.get(), QStringLiteral("sectionDaido"))->isExpanded());
+    CHECK(snapA3.preset == QStringLiteral("EMERALD CCD"));
+    CHECK(snapA3.intensity == 65);
+    CHECK(snapA3.intensityLabel == QStringLiteral("65%"));
+    CHECK(snapA3.badge == QStringLiteral("EMERALD CCD"));
+    CHECK(findSection(w.get(), QStringLiteral("sectionPresets"))->isExpanded());
     CHECK_NEAR(canvas->cropRectNormalized().width(), cropBefore.width(), 1e-4);
     CHECK_NEAR(canvas->cropRectNormalized().height(), cropBefore.height(), 1e-4);
     QTest::keyClick(w.get(), Qt::Key_C);
@@ -897,6 +904,216 @@ static void testCopyPasteAndUiSync(const QString& dir)
         CHECK(snapC.values.value(QStringLiteral("Angle")) == 0);
         CHECK(!snapC.cropDirty);
     }
+}
+
+// ===========================================================================
+// 2b. PRESETS 2x3 grid, Intensity, B/Shift+B EN+UA, reset, Space, legacy keys
+// ===========================================================================
+
+static void testPresetUiAndShortcuts(const QString& dir)
+{
+    section("PRESETS 2x3 grid, Intensity, B/Shift+B EN+UA, reset, Space, legacy key");
+    const QString folder = QDir(dir).filePath(QStringLiteral("preset_ui_folder"));
+    makeJpegSet(folder, 2);
+    // Old legacy preset collapse key must be ignored/removed and never create a dot.
+    const QString legacyKey = QStringLiteral("develop/section/presets_") + QStringLiteral("dai") + QStringLiteral("do");
+    QSettings().setValue(legacyKey, true);
+    QSettings().setValue(QStringLiteral("develop/section/presets"), false);
+    std::unique_ptr<MainWindow> w(createWindow(folder));
+    ensureDevelop(w.get());
+    ImageCanvas* canvas = w->findChild<ImageCanvas*>();
+    CHECK(canvas != nullptr);
+    if (!canvas)
+        return;
+    CollapsibleSection* presets = findSection(w.get(), QStringLiteral("sectionPresets"));
+    CHECK(presets != nullptr);
+    if (!presets)
+        return;
+    CHECK(!presets->isExpanded());
+    CHECK(!presets->isDirty());
+    CHECK(presets->activeBadge().isEmpty());
+    CHECK(!QSettings().contains(legacyKey));
+
+    const QStringList labels = {
+        QStringLiteral("RICOH POS"), QStringLiteral("EMERALD CCD"), QStringLiteral("WARM SNAP"),
+        QStringLiteral("INDOOR"), QStringLiteral("SOFT SILVER"), QStringLiteral("RICOH GRIT")
+    };
+    presets->setExpanded(true);
+    waitMs(100);
+    QList<QPushButton*> buttons;
+    for (const QString& label : labels) {
+        QPushButton* b = findPresetButton(w.get(), label);
+        CHECK(b != nullptr);
+        if (!b)
+            return;
+        buttons.append(b);
+        CHECK(b->isCheckable());
+        CHECK(b->focusPolicy() == Qt::NoFocus);
+        CHECK(b->isVisible());
+        CHECK(b->width() >= b->fontMetrics().horizontalAdvance(b->text()) + 4);
+        CHECK(!b->toolTip().isEmpty());
+    }
+    // 2x3 layout: three chips in each of two rows, second row below the first.
+    CHECK_NEAR(buttons[0]->geometry().center().y(), buttons[1]->geometry().center().y(), 2);
+    CHECK_NEAR(buttons[1]->geometry().center().y(), buttons[2]->geometry().center().y(), 2);
+    CHECK_NEAR(buttons[3]->geometry().center().y(), buttons[4]->geometry().center().y(), 2);
+    CHECK_NEAR(buttons[4]->geometry().center().y(), buttons[5]->geometry().center().y(), 2);
+    CHECK(buttons[3]->geometry().center().y() > buttons[0]->geometry().center().y() + 10);
+    CHECK(buttons[0]->geometry().left() < buttons[1]->geometry().left());
+    CHECK(buttons[1]->geometry().left() < buttons[2]->geometry().left());
+
+    ParamSlider* brightness = findSlider(w.get(), QStringLiteral("Brightness"));
+    ParamSlider* intensity = findSlider(w.get(), QStringLiteral("Intensity"));
+    CHECK(brightness && intensity);
+    if (!brightness || !intensity)
+        return;
+    CHECK(!intensity->isEnabled());
+    brightness->setValue(17);
+    waitMs(30);
+
+    // Clicking a preset is non-destructive: manual sliders stay untouched.
+    QPushButton* warmBtn = findPresetButton(w.get(), QStringLiteral("WARM SNAP"));
+    warmBtn->click();
+    waitMs(80);
+    CHECK(warmBtn->isChecked());
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("WARM SNAP"));
+    CHECK(presets->activeBadge() == QStringLiteral("WARM SNAP"));
+    CHECK(presets->isDirty());
+    CHECK(brightness->value() == 17);
+    CHECK(valueText(brightness) == QStringLiteral("+17"));
+    CHECK(intensity->isEnabled());
+    CHECK(intensity->value() == 100);
+    CHECK(valueText(intensity) == QStringLiteral("100%"));
+
+    // Intensity 100 / 50 / 0 changes render; label stays compact.
+    const QImage g100 = canvas->grab().toImage();
+    intensity->setValue(50);
+    waitMs(120);
+    CHECK(valueText(intensity) == QStringLiteral("50%"));
+    const QImage g50 = canvas->grab().toImage();
+    CHECK(g50 != g100);
+    intensity->setValue(0);
+    waitMs(120);
+    CHECK(valueText(intensity) == QStringLiteral("0%"));
+    const QImage g0 = canvas->grab().toImage();
+    CHECK(g0 != g50);
+    intensity->setValue(100);
+    waitMs(80);
+
+    // Repeat click on active chip turns it off and resets intensity to 100.
+    warmBtn->click();
+    waitMs(60);
+    CHECK(!warmBtn->isChecked());
+    CHECK(activePresetLabel(w.get()).isEmpty());
+    CHECK(!presets->isDirty());
+    CHECK(presets->activeBadge().isEmpty());
+    CHECK(intensity->value() == 100);
+    CHECK(!intensity->isEnabled());
+    CHECK(brightness->value() == 17);
+
+    // Every chip toggles on/off; badge follows the active chip.
+    for (int i = 0; i < buttons.size(); ++i) {
+        buttons[i]->click();
+        waitMs(30);
+        CHECK(buttons[i]->isChecked());
+        CHECK(activePresetLabel(w.get()) == labels.at(i));
+        CHECK(presets->activeBadge() == labels.at(i));
+        CHECK(presets->isDirty());
+        CHECK(intensity->isEnabled());
+        buttons[i]->click();
+        waitMs(30);
+        CHECK(!buttons[i]->isChecked());
+        CHECK(activePresetLabel(w.get()).isEmpty());
+        CHECK(presets->activeBadge().isEmpty());
+    }
+
+    // B / Shift+B in EN and UA layouts; auto-expands PRESETS when collapsed.
+    presets->setExpanded(false);
+    waitMs(30);
+    QTest::keyClick(w.get(), Qt::Key_B);
+    waitMs(60);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("SOFT SILVER"));
+    CHECK(presets->isExpanded());
+    CHECK(presets->activeBadge() == QStringLiteral("SOFT SILVER"));
+    QTest::keyClick(w.get(), Qt::Key_B);
+    waitMs(50);
+    CHECK(activePresetLabel(w.get()).isEmpty());
+    QTest::keyClick(w.get(), Qt::Key_B, Qt::ShiftModifier);
+    waitMs(60);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("RICOH GRIT"));
+    QTest::keyClick(w.get(), Qt::Key_B, Qt::ShiftModifier);
+    waitMs(50);
+    CHECK(activePresetLabel(w.get()).isEmpty());
+
+    QKeyEvent uaB(QEvent::KeyPress, 0x0438, Qt::NoModifier, QStringLiteral("и"));
+    QCoreApplication::sendEvent(w.get(), &uaB);
+    waitMs(60);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("SOFT SILVER"));
+    QCoreApplication::sendEvent(w.get(), &uaB);
+    waitMs(50);
+    CHECK(activePresetLabel(w.get()).isEmpty());
+    QKeyEvent uaShiftB(QEvent::KeyPress, 0x0418, Qt::ShiftModifier, QStringLiteral("И"));
+    QCoreApplication::sendEvent(w.get(), &uaShiftB);
+    waitMs(60);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("RICOH GRIT"));
+    QCoreApplication::sendEvent(w.get(), &uaShiftB);
+    waitMs(50);
+    CHECK(activePresetLabel(w.get()).isEmpty());
+
+    // Reset glyph in PRESETS header resets activePreset -> None, intensity 100.
+    warmBtn->click();
+    waitMs(40);
+    intensity->setValue(40);
+    waitMs(40);
+    CHECK(presets->isDirty());
+    QMetaObject::invokeMethod(presets, "resetRequested", Qt::DirectConnection);
+    waitMs(80);
+    CHECK(activePresetLabel(w.get()).isEmpty());
+    CHECK(intensity->value() == 100);
+    CHECK(valueText(intensity) == QStringLiteral("100%"));
+    CHECK(!presets->isDirty());
+    CHECK(!intensity->isEnabled());
+    CHECK(presets->activeBadge().isEmpty());
+
+    // Space (before/after) works right after clicking a preset or Intensity.
+    QLabel* beforeBadge = nullptr;
+    for (QLabel* l : w->findChildren<QLabel*>()) {
+        if (l->objectName() == QLatin1String("badge") && l->text() == QLatin1String("BEFORE")) {
+            beforeBadge = l;
+            break;
+        }
+    }
+    warmBtn->click();
+    waitMs(50);
+    QTest::keyPress(w.get(), Qt::Key_Space);
+    waitMs(40);
+    CHECK(beforeBadge && beforeBadge->isVisible());
+    QTest::keyRelease(w.get(), Qt::Key_Space);
+    waitMs(30);
+    CHECK(!beforeBadge || !beforeBadge->isVisible());
+
+    // Inline Intensity editor blocks the B shortcut while focused.
+    clickLabel(valueLabel(intensity));
+    QLineEdit* ie = intensity->valueEditor();
+    CHECK(ie && ie->isVisible());
+    QTest::keyClick(ie, Qt::Key_B);
+    waitMs(30);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("WARM SNAP"));
+    QTest::keyClick(ie, Qt::Key_Escape);
+    waitMs(40);
+
+    // Switching presets and Undo restores chip + Intensity.
+    QPushButton* emeraldBtn = findPresetButton(w.get(), QStringLiteral("EMERALD CCD"));
+    emeraldBtn->click();
+    waitMs(40);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("EMERALD CCD"));
+    QTest::keyClick(w.get(), Qt::Key_Z, Qt::ControlModifier);
+    waitMs(80);
+    CHECK(activePresetLabel(w.get()) == QStringLiteral("WARM SNAP"));
+    CHECK(presets->activeBadge() == QStringLiteral("WARM SNAP"));
+    QTest::keyClick(w.get(), Qt::Key_Z, Qt::ControlModifier);
+    waitMs(80);
+    CHECK(activePresetLabel(w.get()).isEmpty());
 }
 
 // ===========================================================================
@@ -1447,6 +1664,7 @@ int main(int argc, char** argv)
 
     testSliderActiveNudgeAndExactInput(dev, tmp.path());
     testCopyPasteAndUiSync(tmp.path());
+    testPresetUiAndShortcuts(tmp.path());
     testCropOriginalCorners(dev);
     testTrashRestore(tmp.path());
 

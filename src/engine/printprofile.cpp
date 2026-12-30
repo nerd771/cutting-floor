@@ -1203,7 +1203,7 @@ QImage renderNeutralReference(const TargetOptions& opt, const QSize& size)
         }
     }
 
-    // Sharpness / text block and small DAIDO B&W gradient block.
+    // Sharpness / text block and small neutral B&W gradient block.
     const int lowerTop = 730;
     const int lowerH = 250;
     const QRect textRect(margin, lowerTop, usable / 2 - 12, lowerH);
@@ -1239,7 +1239,7 @@ QImage renderNeutralReference(const TargetOptions& opt, const QSize& size)
         p.fillRect(QRect(x, patY, 2, 16), QColor(v, v, v));
     }
 
-    // DAIDO-style B&W gradient block (S-curve + deterministic grain).
+    // Neutral B&W / grayscale gradient block (smooth filmic S-curve).
     const QRect bwRect(margin + usable / 2 + 12, lowerTop, usable / 2 - 12, lowerH);
     p.fillRect(bwRect, QColor(0x18, 0x18, 0x18));
     p.setPen(QPen(QColor(0x38, 0x38, 0x38), 1.0));
@@ -1247,11 +1247,11 @@ QImage renderNeutralReference(const TargetOptions& opt, const QSize& size)
     p.setPen(QColor(0xE0, 0xE0, 0xE0));
     p.setFont(targetFont(12, true));
     p.drawText(QRect(bwRect.x() + 12, bwRect.y() + 8, bwRect.width() - 24, 18),
-               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("DAIDO · B&W GRADIENT"));
+               Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("B&W / GRAYSCALE · GRADIENT"));
     const QRect gradRect(bwRect.x() + 12, bwRect.y() + 36, bwRect.width() - 24, 134);
     for (int x = 0; x < gradRect.width(); ++x) {
         const double t = static_cast<double>(x) / std::max(1, gradRect.width() - 1);
-        // Hard Moriyama S-curve.
+        // Smooth filmic S-curve.
         double s = 1.0 / (1.0 + std::exp(-6.0 * (t - 0.5)));
         s = clampDouble((s - 0.05) / 0.9, 0.0, 1.0);
         const int v = static_cast<int>(std::lround(s * 255.0));

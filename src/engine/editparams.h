@@ -7,6 +7,16 @@
 
 namespace cf {
 
+enum class PresetId : int {
+    None = 0,
+    RicohPos,
+    EmeraldCcd,
+    WarmSnap,
+    Indoor,
+    SoftSilver,
+    RicohGrit,
+};
+
 // All interactive edit settings for one photo. The original image on disk is
 // never modified by these parameters; they are re-applied to a proxy for
 // editing and to the full-resolution decode when exporting.
@@ -19,14 +29,14 @@ struct EditParams {
     int blackPoint = 0;   // 0..100  (0 = no clipping)
     int whitePoint = 100; // 0..100  (100 = no clipping)
 
-    int temp = 0; // -100..100  cool/blue .. warm/yellow
-    int tint = 0; // -100..100  green .. magenta
+    int temp = 0; // -100..100  cool/blue (negative) .. warm/yellow (positive)
+    int tint = 0; // -100..100  green (negative) .. magenta (positive)
 
     int saturation = 0; // -100..100  global colour saturation
     int vibrance = 0;   // -100..100  muted-colour weighted saturation
-    int colorCyan = 0;  // -100..100  cyan/blue .. warm/yellow balance
-    int colorGreen = 0; // -100..100  green .. magenta balance
-    int colorRed = 0;   // -100..100  red/skin warmth balance
+    int colorCyan = 0;  // -100..100  negative = warm/yellow/red, positive = cyan/blue
+    int colorGreen = 0; // -100..100  negative = less green (magenta), positive = more green
+    int colorRed = 0;   // -100..100  positive = richer red/skin warmth, negative = cooler
 
     int defringe = 0;      // 0..100 local purple/green edge fringe suppression
     int chromaDenoise = 0; // 0..100 soft Cb/Cr blur in YCbCr, luma untouched
@@ -36,15 +46,14 @@ struct EditParams {
     double straighten = 0.0;  // -45..45 degrees, positive = clockwise
     QRectF crop{0.0, 0.0, 1.0, 1.0}; // normalised rectangle in straightened space
 
-    bool bw = false;       // Daido Moriyama black & white mode
-    int bwPunch = 70;      // 0..100 hard S-curve intensity
-    int bwCrush = 55;      // 0..100 crushed blacks / hard whites
-    int bwGrain = 28;      // 0..100 monochrome film grain strength
-    int bwGrainSize = 35;  // 0..100 grain cell size
-    int bwFilter = 0;      // 0 Neutral, 1 Orange, 2 Red
+    // Non-destructive preset layer on top of the manual sliders above.
+    PresetId activePreset = PresetId::None;
+    int presetIntensity = 100; // 0..100, default 100
 
     bool operator==(const EditParams& o) const
     {
+        const bool samePreset = activePreset == o.activePreset
+            && (activePreset == PresetId::None || presetIntensity == o.presetIntensity);
         return brightness == o.brightness && contrast == o.contrast
             && highlights == o.highlights && shadows == o.shadows && clarity == o.clarity
             && blackPoint == o.blackPoint && whitePoint == o.whitePoint
@@ -58,9 +67,7 @@ struct EditParams {
             && qFuzzyCompare(crop.y() + 1.0, o.crop.y() + 1.0)
             && qFuzzyCompare(crop.width() + 1.0, o.crop.width() + 1.0)
             && qFuzzyCompare(crop.height() + 1.0, o.crop.height() + 1.0)
-            && bw == o.bw && bwPunch == o.bwPunch && bwCrush == o.bwCrush
-            && bwGrain == o.bwGrain && bwGrainSize == o.bwGrainSize
-            && bwFilter == o.bwFilter;
+            && samePreset;
     }
     bool operator!=(const EditParams& o) const { return !(*this == o); }
 };

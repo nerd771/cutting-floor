@@ -18,20 +18,24 @@ namespace ImagePipeline {
 // zoom-to-fill (no empty corners), then optional crop from params.crop.
 QImage applyGeometry(const QImage& base, const EditParams& p, bool applyCrop = true);
 
-// Colour: white balance, exposure, levels, contrast, luminance-only clarity,
-// colour grade, defringe, chroma NR and luminance sharpening; or the Daido
-// Moriyama BW path (WB, filter mix, levels, contrast, crush, hard S-curve,
-// stable grain, clarity, sharpening). The returned image is Format_RGB888.
+// Colour pipeline in strict order: Chroma NR -> Defringe -> per-channel tone
+// LUT (white balance, exposure, levels, highlights/shadows, contrast + preset
+// filmic roll-off) -> colour grade (Cyan/Green/Red casts, saturation,
+// vibrance) -> optional monochrome conversion (presets) -> Clarity ->
+// Sharpness. Active presets combine non-destructively on top of manual sliders;
+// activePreset == None is a zero-cost bypass when all manual fields are neutral.
+// The returned image is Format_RGB888. grainScale is retained for API
+// compatibility (no synthetic grain is generated).
 QImage applyColor(const QImage& geometryImage, const EditParams& p, double grainScale = 1.0);
 
 // Convenience: applyGeometry + applyColor.
 QImage process(const QImage& base, const EditParams& p, bool applyCrop = true, double grainScale = 1.0);
 
-// Colour/DAIDO render of one region of a full-resolution geometry image.
+// Colour/preset render of one region of a full-resolution geometry image.
 // `roi` is in geometry-image pixels; the result is the clamped ROI at the same
 // coordinates (empty if disjoint). Spatial filters get an exact internal halo
-// and the Moriyama grain lattice stays anchored to the full image, so an ROI
-// is pixel-identical to cropping the corresponding `applyColor()` result.
+// so an ROI is pixel-identical to cropping the corresponding `applyColor()`
+// result, including monochrome presets and filmic roll-off curves.
 QImage applyColorRegion(const QImage& geometryImage, const EditParams& p,
                         const QRect& roi, double grainScale = 1.0);
 

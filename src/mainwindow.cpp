@@ -3,6 +3,7 @@
 
 #include "engine/histogramdata.h"
 #include "engine/imagepipeline.h"
+#include "engine/presets.h"
 #include "ui/collapsiblesection.h"
 #include "ui/exiflabel.h"
 #include "ui/exportdialog.h"
@@ -416,7 +417,7 @@ QString helpHtml(bool tableMode)
         row(QStringLiteral("Navigate"),
             QStringLiteral("←/→ previous/next · click the filmstrip below · G or Esc returns to TABLE"));
         row(QStringLiteral("Edit"),
-            QStringLiteral("A Auto Levels · C Crop &amp; Rotate · R or К rotate · B DAIDO"));
+            QStringLiteral("A Auto Levels · C Crop &amp; Rotate · R or К rotate · B SOFT SILVER · Shift+B RICOH GRIT"));
         row(QStringLiteral("Sliders &amp; sections"),
             QStringLiteral("Double-click a slider to reset · • marks changes · ↺ resets one section · "
                            "right-click a section header for Solo Mode / Expand All / Collapse All"));
@@ -912,6 +913,22 @@ MainWindow::~MainWindow()
 void MainWindow::loadSettings()
 {
     QSettings s;
+    // Silently drop unknown/retired section keys on upgrade so stale layout
+    // state can never produce phantom dirty dots or badges.
+    {
+        const QStringList knownSections = {
+            QStringLiteral("light"), QStringLiteral("levels"),
+            QStringLiteral("white_balance"), QStringLiteral("color"),
+            QStringLiteral("crop_rotate"), QStringLiteral("lens_sensor"),
+            QStringLiteral("presets"),
+        };
+        const QStringList keys = s.allKeys();
+        for (const QString& key : keys) {
+            const QString prefix = QStringLiteral("develop/section/");
+            if (key.startsWith(prefix) && !knownSections.contains(key.mid(prefix.size())))
+                s.remove(key);
+        }
+    }
     const bool migrated = s.value(QStringLiteral("jpegQualityMigratedV19"), false).toBool();
     bool ok = false;
     int q = s.value(QStringLiteral("jpegQuality"), 100).toInt(&ok);
@@ -1062,7 +1079,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.11.1"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.12.0"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -1273,7 +1290,7 @@ QWidget* MainWindow::buildHeaderTable()
     m_tableSheetLabel = sheetLabel;
     l->addWidget(sheetLabel, 0);
     m_sheetColorBtn = makeTableToggle(QStringLiteral("Color"), QStringLiteral("Colour contact sheet"), w);
-    m_sheetBwBtn = makeTableToggle(QStringLiteral("BW Sheet"), QStringLiteral("High-contrast DAIDO-style monochrome look for the whole sheet (visual only)"), w);
+    m_sheetBwBtn = makeTableToggle(QStringLiteral("BW Sheet"), QStringLiteral("High-contrast B&W monochrome look for the whole sheet (visual only)"), w);
     l->addWidget(m_sheetColorBtn, 0);
     l->addWidget(m_sheetBwBtn, 0);
     connect(m_sheetColorBtn, &QPushButton::clicked, this, [this]() { setTableSheetMode(ContactSheetWidget::SheetMode::Color); });
@@ -1914,75 +1931,49 @@ QWidget* MainWindow::buildLeftPanel()
     bindSlider(m_chromaDenoise, [](cf::EditParams& p, int v) { p.chromaDenoise = v; }, false, fmtPlain);
     bindSlider(m_sharpness, [](cf::EditParams& p, int v) { p.sharpness = v; }, false, fmtPlain);
 
-    // 7. PRESETS — collapsed by default; extensible container of preset cards.
-    // Currently holds one compact collapsible card: DAIDO (formerly the
-    // former standalone BW preset block). New presets can be added to
-    // this same vertical layout in future versions.
+    // 7. PRESETS — collapsed by default; compact 2x3 preset grid + shared
+    // Intensity slider. Presets are a non-destructive layer on top of manual
+    // sliders (EditParams.activePreset / presetIntensity).
     m_presetsSection = addSection(QStringLiteral("PRESETS"), QStringLiteral("develop/section/presets"),
                                   false, QStringLiteral("sectionPresets"));
     auto* presetsLay = m_presetsSection->contentLayout();
-    presetsLay->setContentsMargins(4, 2, 4, 0);
-    presetsLay->setSpacing(2);
+    presetsLay->setContentsMargins(4, 2, 4, 4);
+    presetsLay->setSpacing(4);
+    QWidget* presetsParent = m_presetsSection->contentWidget();
 
-    m_daidoSection = new CollapsibleSection(QStringLiteral("DAIDO"), false,
-                                            QStringLiteral("develop/section/presets_daido"), 28,
-                                            m_presetsSection->contentWidget());
-    m_daidoSection->setObjectName(QStringLiteral("sectionDaido"));
-    m_daidoSection->setShowResetIndicator(false);
-    m_daidoSection->setContextMenuEnabled(false);
-    presetsLay->addWidget(m_daidoSection);
+    auto* presetGrid = new QGridLayout;
+    presetGrid->setContentsMargins(0, 0, 0, 0);
+    presetGrid->setHorizontalSpacing(4);
+    presetGrid->setVerticalSpacing(4);
+    const cf::PresetId presetIds[6] = {
+        cf::PresetId::RicohPos, cf::PresetId::EmeraldCcd, cf::PresetId::WarmSnap,
+        cf::PresetId::Indoor, cf::PresetId::SoftSilver, cf::PresetId::RicohGrit
+    };
+    for (int i = 0; i < 6; ++i) {
+        const cf::PresetId id = presetIds[i];
+        const cf::PresetRecipe* recipe = cf::presetRecipe(id);
+        auto* b = new QPushButton(QString::fromLatin1(recipe ? recipe->label : ""), presetsParent);
+        b->setObjectName(QStringLiteral("presetChip"));
+        b->setCheckable(true);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFixedHeight(29);
+        b->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        b->setToolTip(recipe ? QString::fromLatin1(recipe->tooltip) : QString());
+        b->setAccessibleName(QString::fromLatin1(recipe ? recipe->label : ""));
+        presetGrid->addWidget(b, i / 3, i % 3);
+        m_presetButtons.insert(static_cast<int>(id), b);
+        connect(b, &QPushButton::clicked, this, [this, id]() { togglePreset(id); });
+    }
+    presetsLay->addLayout(presetGrid);
 
-    m_bwToggleBtn = new ToggleSwitch(m_daidoSection);
-    m_bwToggleBtn->setToolTip(QStringLiteral("DAIDO preset on/off — high-contrast black & white with film grain (B)"));
-    m_bwToggleBtn->setAccessibleName(QStringLiteral("DAIDO preset"));
-    m_daidoSection->addHeaderWidget(m_bwToggleBtn);
-
-    auto* daidoLay = m_daidoSection->contentLayout();
-    daidoLay->setContentsMargins(4, 2, 4, 5);
-    daidoLay->setSpacing(2);
-    QWidget* daidoParent = m_daidoSection->contentWidget();
-    m_bwPunch = new ParamSlider(QStringLiteral("Punch"), 0, 100, 70, daidoParent);
-    m_bwPunch->setFixedHeight(kRow);
-    m_bwPunch->setToolTip(QStringLiteral("DAIDO hard S-curve intensity"));
-    daidoLay->addWidget(m_bwPunch);
-    m_bwCrush = new ParamSlider(QStringLiteral("Crush"), 0, 100, 55, daidoParent);
-    m_bwCrush->setFixedHeight(kRow);
-    m_bwCrush->setToolTip(QStringLiteral("DAIDO crushed blacks and hard whites"));
-    daidoLay->addWidget(m_bwCrush);
-    m_bwGrain = new ParamSlider(QStringLiteral("Grain"), 0, 100, 28, daidoParent);
-    m_bwGrain->setFixedHeight(kRow);
-    m_bwGrain->setToolTip(QStringLiteral("DAIDO monochrome film grain strength"));
-    daidoLay->addWidget(m_bwGrain);
-    m_bwGrainSize = new ParamSlider(QStringLiteral("Grain size"), 0, 100, 35, daidoParent);
-    m_bwGrainSize->setFixedHeight(kRow);
-    m_bwGrainSize->setToolTip(QStringLiteral("DAIDO film grain cell size"));
-    daidoLay->addWidget(m_bwGrainSize);
-
-    auto* filterRow = new QHBoxLayout;
-    filterRow->setSpacing(6);
-    auto* filterLabel = new QLabel(QStringLiteral("Filter"), daidoParent);
-    filterLabel->setObjectName(QStringLiteral("sliderLabel"));
-    filterLabel->setFixedWidth(90);
-    m_filterCombo = new QComboBox(daidoParent);
-    m_filterCombo->addItems({QStringLiteral("Neutral"), QStringLiteral("Orange"), QStringLiteral("Red")});
-    m_filterCombo->setFixedHeight(27);
-    m_filterCombo->setFocusPolicy(Qt::NoFocus);
-    m_filterCombo->setToolTip(QStringLiteral("DAIDO colour filter mix before monochrome conversion"));
-    cf::touch::enableTouchComboBox(m_filterCombo);
-    m_bwResetBtn = new QPushButton(QStringLiteral("Reset"), daidoParent);
-    m_bwResetBtn->setFixedSize(60, 27);
-    m_bwResetBtn->setFocusPolicy(Qt::NoFocus);
-    m_bwResetBtn->setCursor(Qt::PointingHandCursor);
-    m_bwResetBtn->setToolTip(QStringLiteral("Reset DAIDO preset to defaults"));
-    filterRow->addWidget(filterLabel, 0);
-    filterRow->addWidget(m_filterCombo, 1);
-    filterRow->addWidget(m_bwResetBtn, 0);
-    daidoLay->addLayout(filterRow);
-
-    bindSlider(m_bwPunch, [](cf::EditParams& p, int v) { p.bwPunch = v; }, false, fmtPlain);
-    bindSlider(m_bwCrush, [](cf::EditParams& p, int v) { p.bwCrush = v; }, false, fmtPlain);
-    bindSlider(m_bwGrain, [](cf::EditParams& p, int v) { p.bwGrain = v; }, false, fmtPlain);
-    bindSlider(m_bwGrainSize, [](cf::EditParams& p, int v) { p.bwGrainSize = v; }, false, fmtPlain);
+    m_presetIntensity = new ParamSlider(QStringLiteral("Intensity"), 0, 100, 100, presetsParent);
+    m_presetIntensity->setFixedHeight(kRow);
+    m_presetIntensity->setToolTip(QStringLiteral("Preset intensity 0–100% · double-click resets to 100 · click value for exact input"));
+    m_presetIntensity->setAccessibleName(QStringLiteral("Preset Intensity"));
+    presetsLay->addWidget(m_presetIntensity);
+    bindSlider(m_presetIntensity, [](cf::EditParams& p, int v) { p.presetIntensity = v; },
+               false, [](int v) { return QString::number(v) + QStringLiteral("%"); });
 
     cl->addStretch(1);
     m_controlsScroll->setWidget(content);
@@ -2102,8 +2093,6 @@ void MainWindow::resetSectionLayout()
         if (sections[i])
             sections[i]->setExpanded(defaults[i]);
     }
-    if (m_daidoSection)
-        m_daidoSection->setExpanded(false);
     if (m_controlsScroll)
         m_controlsScroll->verticalScrollBar()->setValue(0);
 }
@@ -2115,7 +2104,6 @@ void MainWindow::resetSection(CollapsibleSection* section)
     cf::EditParams def;
     cf::EditParams next = m_params;
     bool geometry = false;
-    bool presetsReset = false;
 
     if (section == m_lightSection) {
         next.brightness = def.brightness;
@@ -2145,13 +2133,8 @@ void MainWindow::resetSection(CollapsibleSection* section)
         next.chromaDenoise = def.chromaDenoise;
         next.sharpness = def.sharpness;
     } else if (section == m_presetsSection) {
-        next.bw = def.bw;
-        next.bwFilter = def.bwFilter;
-        next.bwPunch = def.bwPunch;
-        next.bwCrush = def.bwCrush;
-        next.bwGrain = def.bwGrain;
-        next.bwGrainSize = def.bwGrainSize;
-        presetsReset = true;
+        next.activePreset = def.activePreset;
+        next.presetIntensity = def.presetIntensity;
     } else {
         return;
     }
@@ -2174,8 +2157,6 @@ void MainWindow::resetSection(CollapsibleSection* section)
 
     pushDiscreteUndo();
     m_params = next;
-    if (presetsReset && m_daidoSection)
-        m_daidoSection->setExpanded(false);
     if (geometry && m_canvas)
         m_canvas->setGridVisible(false);
     applyParamsToUi(m_params);
@@ -2205,11 +2186,11 @@ void MainWindow::updateSectionIndicators()
     m_lensSection->setDirty(m_params.defringe != def.defringe
                             || m_params.chromaDenoise != def.chromaDenoise
                             || m_params.sharpness != def.sharpness);
-    const bool presetDirty = m_params.bw != def.bw || m_params.bwFilter != def.bwFilter
-                             || m_params.bwPunch != def.bwPunch || m_params.bwCrush != def.bwCrush
-                             || m_params.bwGrain != def.bwGrain || m_params.bwGrainSize != def.bwGrainSize;
+    const bool presetDirty = m_params.activePreset != cf::PresetId::None
+                             || m_params.presetIntensity != 100;
     m_presetsSection->setDirty(presetDirty);
-    m_presetsSection->setActiveBadge(m_params.bw ? QStringLiteral("DAIDO") : QString());
+    m_presetsSection->setActiveBadge(m_params.activePreset != cf::PresetId::None
+                                         ? cf::presetName(m_params.activePreset) : QString());
 }
 
 void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::EditParams&, int)>& setter,
@@ -2841,13 +2822,13 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     copyAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
-    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
+    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, B&W/preset, lens and sharpness settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
     copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+V")));
     pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
-    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
+    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, B&W/preset, lens and sharpness settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
     pasteNoCropAct->setEnabled(m_hasNoCropClipboard || m_hasClipboard);
     pasteNoCropAct->setToolTip(QStringLiteral("Paste settings while always keeping this photo's crop and rotation"));
@@ -2966,21 +2947,6 @@ void MainWindow::connectDevelopSignals()
     connect(m_rotRightBtn, &QPushButton::clicked, this, [this]() { rotateQuarter(+1); });
     connect(m_levelBtn, &QPushButton::clicked, this, [this]() { togglePick(ImageCanvas::PickMode::Level); });
 
-    // BW
-    connect(m_bwToggleBtn, &QAbstractButton::clicked, this, &MainWindow::onBwToggled);
-    connect(m_bwResetBtn, &QPushButton::clicked, this, &MainWindow::resetDaidoPreset);
-    connect(m_filterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
-        if (m_syncingUi || !m_frame.ok)
-            return;
-        if (m_params.bwFilter == idx)
-            return;
-        pushDiscreteUndo();
-        m_params.bwFilter = idx;
-        m_lastCommittedParams = m_params;
-        m_lastCommittedRatio = currentRatioIndex();
-        rebuildImage(false);
-        updateActionStates();
-    });
 
     // save footer
     connect(m_qualitySpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { saveQualitySetting(); });
@@ -4149,14 +4115,14 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
     copyAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
-    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
+    copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, B&W/preset, lens and sharpness settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
     copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
     copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
     pasteAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+V")));
     pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
-    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
+    pasteAct->setToolTip(QStringLiteral("Paste tone, colour, B&W/preset, lens and sharpness settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
     pasteNoCropAct->setEnabled(m_hasNoCropClipboard || m_hasClipboard);
     pasteNoCropAct->setToolTip(QStringLiteral("Paste settings while always keeping this photo's crop and rotation"));
@@ -5138,19 +5104,12 @@ void MainWindow::updateActionStates()
         if (s)
             s->setEnabled(loaded);
     }
-    const bool bwEnabled = loaded;
-    if (m_bwToggleBtn)
-        m_bwToggleBtn->setEnabled(bwEnabled);
-    // DAIDO parameters stay editable when its card is opened manually while
-    // the preset is off, so values can be prepared before switching it on.
-    for (ParamSlider* s : {m_bwPunch, m_bwCrush, m_bwGrain, m_bwGrainSize}) {
-        if (s)
-            s->setEnabled(loaded);
+    for (auto it = m_presetButtons.constBegin(); it != m_presetButtons.constEnd(); ++it) {
+        if (it.value())
+            it.value()->setEnabled(loaded);
     }
-    if (m_filterCombo)
-        m_filterCombo->setEnabled(loaded);
-    if (m_bwResetBtn)
-        m_bwResetBtn->setEnabled(loaded);
+    if (m_presetIntensity)
+        m_presetIntensity->setEnabled(loaded && m_params.activePreset != cf::PresetId::None);
     if (m_cropActionRow)
         m_cropActionRow->setVisible(m_cropMode);
 
@@ -5392,7 +5351,7 @@ void MainWindow::resetAll()
 void MainWindow::applyParamsToUi(const cf::EditParams& params, int ratioIndex)
 {
     // Single UI application path used by frame load, Copy/Paste, Undo and
-    // session restore: sliders + value labels, DAIDO toggle/filter, Crop
+    // session restore: sliders + value labels, preset chip/Intensity, Crop
     // aspect/rect, Angle, dirty dots / reset glyphs. Callers then render the
     // preview/full-res ROI and histogram from the same canonical params.
     const bool prevSyncing = m_syncingUi;
@@ -5405,12 +5364,8 @@ void MainWindow::applyParamsToUi(const cf::EditParams& params, int ratioIndex)
     if (m_undoTimer)
         m_undoTimer->stop();
     syncControlsFromParams(ratio);
-    if (params.bw) {
-        if (m_presetsSection)
-            m_presetsSection->setExpanded(true);
-        if (m_daidoSection)
-            m_daidoSection->setExpanded(true);
-    }
+    if (params.activePreset != cf::PresetId::None && m_presetsSection)
+        m_presetsSection->setExpanded(true);
     if (m_canvas) {
         if (m_cropMode)
             m_canvas->setCropMode(true, params.crop);
@@ -5451,18 +5406,17 @@ void MainWindow::syncControlsFromParams(int ratioIndex)
     setSlider(m_defringe, m_params.defringe);
     setSlider(m_chromaDenoise, m_params.chromaDenoise);
     setSlider(m_sharpness, m_params.sharpness);
-    setSlider(m_bwPunch, m_params.bwPunch);
-    setSlider(m_bwCrush, m_params.bwCrush);
-    setSlider(m_bwGrain, m_params.bwGrain);
-    setSlider(m_bwGrainSize, m_params.bwGrainSize);
+    setSlider(m_presetIntensity, m_params.presetIntensity);
     setSlider(m_straighten, qRound(m_params.straighten * 10.0));
 
-    if (m_bwToggleBtn)
-        m_bwToggleBtn->setChecked(m_params.bw);
-    if (m_filterCombo) {
-        const QSignalBlocker b(m_filterCombo);
-        m_filterCombo->setCurrentIndex(std::clamp(m_params.bwFilter, 0, 2));
+    for (auto it = m_presetButtons.constBegin(); it != m_presetButtons.constEnd(); ++it) {
+        if (!it.value())
+            continue;
+        const QSignalBlocker b(it.value());
+        it.value()->setChecked(it.key() == static_cast<int>(m_params.activePreset));
     }
+    if (m_presetIntensity)
+        m_presetIntensity->setEnabled(m_frame.ok && m_params.activePreset != cf::PresetId::None);
     const int ratio = ratioIndex >= 0 ? std::clamp(ratioIndex, 0, 6) : committedRatioIndex();
     if (m_cropRatioCombo) {
         const QSignalBlocker b(m_cropRatioCombo);
@@ -5913,48 +5867,29 @@ void MainWindow::onLevelPicked(const QPointF& startNorm, const QPointF& endNorm,
         showToast(QStringLiteral("Horizon leveled · straighten %1°").arg(QString::number(target, 'f', 1)), 2300);
 }
 
-void MainWindow::onBwToggled(bool checked)
+void MainWindow::togglePreset(cf::PresetId id)
 {
-    if (m_syncingUi || !m_frame.ok)
+    if (m_syncingUi || !m_frame.ok || id == cf::PresetId::None)
         return;
+    const bool turningOff = (m_params.activePreset == id);
+    const cf::PresetId next = turningOff ? cf::PresetId::None : id;
     pushDiscreteUndo();
-    m_params.bw = checked;
-    // DAIDO lives inside PRESETS. Switching it on reveals both the preset
-    // group and its parameter card; switching it off tucks the sliders away
-    // while leaving the PRESETS group open (no visual jump).
+    m_params.activePreset = next;
+    if (turningOff)
+        m_params.presetIntensity = 100;
     applyParamsToUi(m_params);
-    if (m_daidoSection)
-        m_daidoSection->setExpanded(checked);
-    if (m_presetsSection && checked)
-        m_presetsSection->setExpanded(true);
-    rebuildImage(false);
-    updateActionStates();
-    if (checked)
+    if (next != cf::PresetId::None) {
+        if (m_presetsSection)
+            m_presetsSection->setExpanded(true);
         ensureSectionVisible(m_presetsSection);
-    showToast(checked ? QStringLiteral("DAIDO preset on") : QStringLiteral("DAIDO preset off"), 1600);
-}
-
-void MainWindow::resetDaidoPreset()
-{
-    if (!m_frame.ok)
-        return;
-    cf::EditParams def;
-    if (m_params.bwPunch == def.bwPunch && m_params.bwCrush == def.bwCrush
-        && m_params.bwGrain == def.bwGrain && m_params.bwGrainSize == def.bwGrainSize
-        && m_params.bwFilter == def.bwFilter) {
-        showToast(QStringLiteral("DAIDO preset already at defaults"), 1800);
-        return;
     }
-    pushDiscreteUndo();
-    m_params.bwPunch = def.bwPunch;
-    m_params.bwCrush = def.bwCrush;
-    m_params.bwGrain = def.bwGrain;
-    m_params.bwGrainSize = def.bwGrainSize;
-    m_params.bwFilter = def.bwFilter;
-    applyParamsToUi(m_params);
     rebuildImage(false);
     updateActionStates();
-    showToast(QStringLiteral("DAIDO preset restored"), 1800);
+    updateActiveThumbnailNow();
+    if (next != cf::PresetId::None)
+        showToast(QStringLiteral("Preset · %1").arg(cf::presetName(next)), 1500);
+    else
+        showToast(QStringLiteral("Preset off"), 1200);
 }
 
 // ===========================================================================
@@ -6867,12 +6802,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
         return false;
     }
-    if (key == Qt::Key_B && !shift) {
-        if (m_bwToggleBtn) {
-            m_bwToggleBtn->click();
+    if (keyMatchesWithCyrillic(ke, Qt::Key_B, 0x0438, 0x0418)) {
+        if (autoRepeat)
             return true;
-        }
-        return false;
+        togglePreset(shift ? cf::PresetId::RicohGrit : cf::PresetId::SoftSilver);
+        return true;
     }
     if (key == Qt::Key_C && !shift) {
         if (m_cropMode) {

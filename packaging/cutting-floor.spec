@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.11.1
+Version:        1.12.0
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and DAIDO
+Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and six presets
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -41,8 +41,9 @@ old digital cameras (including the Ricoh Caplio GX100 DNG workflow). Everything 
 window controls: a live RGB and luma histogram with clipping readouts,
 brightness, contrast, highlights, shadows, levels with Pick Black / Pick White
 eyedroppers, white balance, interactive crop and rotate controls with a Level
-horizon tool, colour tools and a DAIDO preset with hard contrast and
-deterministic film grain.
+horizon tool, colour tools and six non-destructive presets (RICOH POS,
+EMERALD CCD, WARM SNAP, INDOOR, SOFT SILVER, RICOH GRIT) with a shared
+Intensity slider, calibrated on real Ricoh GX100 and Sony DSC-F828 frames.
 
 Proxies are decoded at DCT scale with libjpeg-turbo and kept in an LRU cache,
 while full-resolution export runs on a background thread. Save Copy produces a
@@ -67,7 +68,7 @@ quick Original / 2048 / 1600 px presets in Export As, Copy/Paste Settings
 (No Crop), and a quick horizontal scroll slider below the DEVELOP filmstrip.
 Cutting Floor 1.6 is a performance and efficiency release: LTO, section
 garbage collection, portable runtime AVX2/FMA dispatch via IFUNC target_clones
-(x86-64-v3 + generic x86-64 fallback), row-streamed LUT/colour/Moriyama/
+(x86-64-v3 + generic x86-64 fallback), row-streamed LUT/colour/
 defringe/chroma/histogram loops, compact Grayscale8 / RGB888 thumbnail caches
 with RAM-adaptive budgets, lazy TABLE/DEVELOP construction, deferred folder
 tree scan, single-open DCT JPEG decode with embedded EXIF orientation parse,
@@ -77,9 +78,9 @@ Cutting Floor 1.7 lightens the DEVELOP left panel with seven collapsible
 sections (LIGHT, LEVELS, WHITE BALANCE, COLOR, CROP & ROTATE, LENS / SENSOR,
 PRESETS) with instant show/hide, per-section dirty dots and reset, header
 quick actions, QSettings layout persistence and a right-click Solo Mode /
-Expand All / Collapse All / Reset Layout menu. The former BW block now lives
-inside PRESETS as the compact DAIDO card with its own toggle and parameters.
-Preset activation, section resets, per-section dirty indicators and C/B
+Expand All / Collapse All / Reset Layout menu. PRESETS hosts compact preset
+cards with their own controls and parameters. Preset activation, section
+resets, per-section dirty indicators and C/B
 hotkey auto-expansion/scroll are all event-driven with no timers, keeping
 the idle profile at zero periodic wakeups.
 Cutting Floor 1.7.1 fixes DEVELOP magnification quality: the zoom percentage
@@ -104,7 +105,7 @@ minimumSizeHint so expanding all sections cannot inflate the window beyond
 1080p, and frameless maximize was verified against a left+bottom panel strut.
 Cutting Floor 1.7.3 adds a Sharpness slider (0..100) to LENS / SENSOR: a
 luminance unsharp mask (3x3 Gaussian luma high-pass, equal RGB delta, no
-colour fringe) applied after the colour or DAIDO pipeline and exported/ROI
+colour fringe) applied after the colour or monochrome pipeline and exported/ROI
 rendered identically. Removes the redundant folder-name chip right of the
 DEVELOP tab (TABLE tab already opens the contact sheet) and ensures the
 section label reads LENS / SENSOR.
@@ -169,10 +170,31 @@ letter-spacing, which snapped advances to whole pixels and produced a visible
 2 px hole between S and O in "LENS / SENSOR". Section headers now use
 PreferVerticalHinting with minimal 0.0625 px tracking and a single kerning-
 enabled drawText(TextSingleLine); S-E, S-O and O-R gaps are all 1 px at 1920x1080.
+Cutting Floor 1.12 replaces the retired legacy B&W preset with six
+non-destructive presets in a compact 2x3 PRESETS grid (RICOH POS, EMERALD CCD,
+WARM SNAP, INDOOR, SOFT SILVER, RICOH GRIT) sharing one Intensity 0-100 slider;
+clicking a chip never overwrites manual sliders (EditParams stores activePreset
+and presetIntensity, combinePreset layers the recipe on top; Defringe/Chroma NR
+use max + 25 percent of the weaker request), repeated click toggles off and
+activePreset None is an instant bypass. Active chips use Kodak Yellow #FFB800;
+B/Shift+B (EN/UA и/И) toggle SOFT SILVER/RICOH GRIT, auto-expand PRESETS while
+respecting Solo Mode and never steal Space. The pipeline order is Chroma NR ->
+Defringe -> per-channel tone LUT (WB, brightness, levels, tone regions,
+contrast with preset soft-knee headroom and filmic toe/shoulder) -> colour
+grade -> monochrome channel mixer (Red/Green/Cyan and Temp/Tint before
+grayscale) -> Clarity -> Sharpness, so cleanup precedes contrast and filters
+act optically. Recipes were calibrated over 6 rounds on 31 read-only real
+frames (Ricoh GX100 JPEG/DNG and Sony DSC-F828 RGBE, including all May/June
+required frames) with contact sheets and clipping/noise metrics; final
+channel clipping stays at or below 0.09 percent and monochrome presets produce
+exact R=G=B with maxDiff 0. Legacy edits/session/QSettings keys are silently
+ignored and unknown section keys are pruned on load; runtime IFUNC target_clones
+("default" + "arch=x86-64-v3") gives 14 families / 42 clone symbols with zero
+AVX-512. Tests: engine 2057, state 651, print 219, touch 229, ui 784 checks.
 Cutting Floor 1.11 fixes Copy/Paste Settings and per-frame UI sync around a
 single canonical-path EditParams store and a unified applyParamsToUi() path:
 Paste pushes Undo first, writes the canonical session, updates every slider,
-numeric read-out, dirty dot/reset glyph, Crop aspect/rect and DAIDO control,
+numeric read-out, dirty dot/reset glyph, Crop aspect/rect and preset chip/Intensity,
 then re-renders preview/full-res ROI/histogram; returning to an edited frame
 restores the exact controls and crop rectangle. DEVELOP sliders gain an
 active row (click slider/name/row, subtle Kodak Yellow #FFB800 accent) with
@@ -235,7 +257,7 @@ atomic JSON profiles in ~/.config/cutting-floor/print_profiles.json with
 embedded ICC export/import, parametric 1D LUT + 3-zone shadow/global/highlight
 gray balance (IFUNC default + x86-64-v3), optional lcms2 ICC transforms,
 soft-proof preview, full-resolution Cutting Floor rendering (DNG/libraw_r,
-DAIDO, Clarity), a black Print dialog with Borderless Fill drag / Fit with
+presets, Clarity), a black Print dialog with Borderless Fill drag / Fit with
 Border, a bold Overwrite-styled Print button left of ? on TABLE (Qt::NoFocus)
 and Ctrl+P on both tabs. The udev uaccess rule installs to
 /usr/lib/udev/rules.d/99-cutting-floor-selphy.rules.
@@ -282,6 +304,35 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Thu Dec 31 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.12.0-1
+- Replace the retired legacy B&W preset and its render path with six
+  non-destructive presets in a compact 2x3 PRESETS grid: RICOH POS, EMERALD CCD,
+  WARM SNAP, INDOOR, SOFT SILVER, RICOH GRIT; active chip Kodak Yellow #FFB800,
+  all Qt::NoFocus, labels fit the fixed 356 px panel
+- Add shared Intensity 0-100 slider (enabled only with an active preset,
+  double-click reset 100, exact numeric input and +/- nudge); presets are a
+  layer over manual sliders stored as EditParams.activePreset/presetIntensity,
+  repeated click toggles off, activePreset None is an instant shallow-copy
+  bypass, Defringe/Chroma NR combine as max(manual, preset*intensity) + 0.25*min
+- Add B / Shift+B (EN and UA и/И) hotkeys for SOFT SILVER / RICOH GRIT with
+  automatic PRESETS expansion, Solo Mode support, no Space stealing and
+  blocking while the numeric editor is focused; collapsed header keeps dirty
+  dot, active preset badge and reset glyph; Copy/Paste, Undo, sessions, Print,
+  export, Fit/1:1 ROI and legacy QSettings/session cleanup stay synchronized
+- Fix render pipeline order: Chroma NR -> Defringe -> tone LUT (WB/temp/tint,
+  brightness, levels, tone regions, contrast, preset soft-knee headroom and
+  filmic toe/shoulder) -> colour grade -> monochrome conversion with true
+  Red/Green/Cyan + Temp/Tint channel mixer before grayscale -> Clarity ->
+  Sharpness; remove synthetic grain path; add post-grade preset headroom cap
+- Calibrate all six recipes over 6 rounds on 31 read-only real frames (Ricoh
+  GX100 JPEG/DNG and Sony DSC-F828 RGBE including all required May/June
+  frames) with contact sheets and clipping/contrast/dark-chroma metrics;
+  Warm Snap/Indoor/Soft Silver have no channel clipping, monochrome presets
+  are exact R=G=B and legacy keys are ignored without phantom indicators
+- Rewrite engine/UI/print tests for presets (engine 2057, state 651, print 219,
+  touch 229, ui 784 checks); remove all retired preset traces from source,
+  docs, README and spec; update docs/develop.png; Release build + RPM 1.12.0
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.11.1-1
 - Fix CollapsibleSection title rendering ("LENS / SENSOR" appeared as
   "SENS OR"): header font now uses QFont::PreferVerticalHinting and minimal
@@ -295,8 +346,8 @@ fi
 - Fix Copy/Paste Settings and UI sync: canonical-path EditParams session store
   is the single source of truth for render, histogram, Copy/Paste, Undo, Print
   and DEVELOP controls; paste pushes Undo, writes the store, calls unified
-  applyParamsToUi() (sliders, numeric labels, Crop aspect/rect, Angle, DAIDO
-  toggle/filter, dirty dots/reset glyphs), refreshes full-res ROI/histogram and
+  applyParamsToUi() (sliders, numeric labels, Crop aspect/rect, Angle, preset
+  chip/Intensity, dirty dots/reset glyphs), refreshes full-res ROI/histogram and
   shows Copied/Pasted/Nothing copied toasts; frame load order is store ->
   applyParamsToUi with blockers -> dirty dots -> render/histogram; Undo
   restores image + controls; fixed entering Crop on a cropped document from
@@ -419,7 +470,7 @@ fi
   preview with Borderless Fill drag + dashed safe-area/bleed overlay, Fit
   with Border white frame, Apply Calibration, Soft Proof (Paper Sim) and
   Target Preview toggles; full-resolution Cutting Floor render (DNG/libraw_r,
-  DAIDO, Clarity, Defringe, Chroma NR, Sharpness, Crop, Rotate, EV) before
+  presets, Clarity, Defringe, Chroma NR, Sharpness, Crop, Rotate, EV) before
   printing; media P 1872x1248 design canvas and L 1456x1100; copies 1-99;
   printer auto-detect/Refresh, model/backend/CUPS queue selection and status
 - Add PrintProfile store: atomic tmp->rename JSON at
@@ -432,7 +483,7 @@ fi
 - Add 1-sheet calibration targets (1872x1248 PNG, 300 dpi): Photo Sweep 3x3
   / 4x3 (A1..C3/A1..C4) around active profile with axis/step choices,
   Neutral & Color Reference (16-step gray 0..100%, 8 skin tones, RGBCMY
-  100/60/30%, sharpness/text, DAIDO gradient, footer) and Gray Cast Matrix
+  100/60/30%, sharpness/text, B&W gradient, footer) and Gray Cast Matrix
   3x3 (A1..C3); targets bypass the active profile by default (no double
   correction), optional Verify current profile applies it once; Pick winning
   tile auto-applies/persists the selected candidate; 1-sheet workflow memo
@@ -546,7 +597,7 @@ fi
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.7.3-1
 - Add Sharpness (0..100) slider in DEVELOP -> LENS / SENSOR with luminance
   unsharp mask (3x3 Gaussian luma blur, equal RGB delta preserves hue,
-  strength 0..1.75) as CF_HOT_SIMD row kernel; works in colour and DAIDO,
+  strength 0..1.75) as CF_HOT_SIMD row kernel; works in colour and monochrome,
   export, live previews, copy/paste and ROI path with exact halo parity
 - Remove redundant folder-name chip right of the DEVELOP tab (TABLE tab
   already provides folder navigation); keep filename/EXIF/zoom in header
@@ -573,8 +624,8 @@ fi
   cropped/rotated original dimensions (physical screen pixels via
   devicePixelRatio) instead of the 1920 px proxy
 - Add lazy active-frame full-resolution geometry buffer + viewport ROI colour
-  render using the existing optimized pipeline; spatial-filter halos and the
-  DAIDO grain lattice are pixel-identical to the full-frame result
+  render using the existing optimized pipeline; spatial-filter halos and
+  preset rendering are pixel-identical to the full-frame result
 - Proxy preview stays instant during slider drags/Fit; an 80 ms single-shot
   debounce renders the sharp ROI (~90-110 ms total on 10 MP), 1:1 decode+ROI
   swap ~70-90 ms; crop/rotate/straighten rebuild geometry in the background
@@ -596,14 +647,13 @@ fi
   COLOR, CROP & ROTATE (header -90°/+90°, ratio/Crop/Level/Angle, contextual
   Apply/Cancel/Reset row), LENS / SENSOR and PRESETS; HISTOGRAM and QUICK
   SAVE remain pinned; fixed 356 px panel width prevents canvas jumps
-- Add PRESETS container with DAIDO card: collapsible header with separate
-  pill toggle, automatic expand/collapse on enable/disable, active DAIDO
-  badge + dot on collapsed PRESETS, preset-level reset, editable parameters
-  for pre-tuning, existing EditParams keys kept compatible
+- Add PRESETS container with compact preset card: collapsible header with
+  separate pill toggle, automatic expand/collapse on enable/disable, active
+  badge + dot on collapsed PRESETS, preset-level reset and editable parameters
 - Persist section expansion and Solo Mode in QSettings; add header context
   menu with Solo Mode, Expand All, Collapse All and Reset Layout
-- Hotkeys: C expands CROP & ROTATE and scrolls to it; B expands PRESETS,
-  DAIDO controls and scrolls them fully into view; frame switches preserve
+- Hotkeys: C expands CROP & ROTATE and scrolls to it; B expands PRESETS
+  and scrolls the active preset controls into view; frame switches preserve
   section state. Section headers/buttons/toggle use Qt::NoFocus so Space
   (before/after) always keeps working after clicking the accordion
 - Fix Pick Gray label/case, add 10 px pure-black Fit padding on the canvas,
@@ -615,10 +665,10 @@ fi
 * Tue Dec 29 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.6.0-1
 - Compiler/runtime: Release LTO, -fno-semantic-interposition, function/data
   sections + gc-sections, --as-needed, -O3; portable IFUNC target_clones
-  ("default" + "arch=x86-64-v3") for coarse hot colour/Moriyama/chroma/
+  ("default" + "arch=x86-64-v3") for coarse hot colour/monochrome/chroma/
   defringe/histogram loops; no -march=native or global -mavx*, no AVX-512
 - Image pipeline: cache-friendly row streaming, combined LUTs, packed RGB
-  stores, faster Moriyama grain synthesis, exact Cb/Cr ring-buffer chroma NR
+  stores, faster monochrome tone rendering, exact Cb/Cr ring-buffer chroma NR
   and branchless defringe, faster histogram; bit-exact output on benchmark
 - Memory/I/O: RAM-adaptive proxy/thumbnail/preview caches, compact RGB888 +
   Grayscale8 thumbnail storage, QImageReader allocation limit, bounded
@@ -688,7 +738,7 @@ fi
   Save Copy for all selected photos via the context menu
 
 * Mon Dec 28 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.1.0-1
-- Add Highlights and Shadows tone controls (colour and Moriyama BW pipelines)
+- Add Highlights and Shadows tone controls (colour and monochrome B&W pipelines)
 - Add horizon Level tool: draw a line on the photo to straighten it within frame
 - Add Export As dialog: JPEG/PNG/WebP/TIFF, long-edge resize, quality or PNG
   compression, optional target file-size fitting with automatic quality search

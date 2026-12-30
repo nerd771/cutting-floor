@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.11.1 LANGUAGES CXX)
+project(cutting-floor VERSION 1.12.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,6 +51,7 @@ add_library(cf_engine STATIC
     src/engine/imageio.cpp
     src/engine/imagepipeline.cpp
     src/engine/picksstore.cpp
+    src/engine/presets.cpp
     src/engine/printprofile.cpp
     src/engine/savedstore.cpp
     src/engine/selphybackend.cpp
@@ -65,6 +66,7 @@ add_library(cf_ui STATIC
     src/engine/editparams.h
     src/engine/folderscanner.h
     src/engine/histogramdata.h
+    src/engine/presets.h
     src/engine/imageio.h
     src/engine/imagepipeline.h
     src/engine/framecache.h
