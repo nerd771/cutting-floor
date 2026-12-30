@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.11.0
+Version:        1.11.1
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and DAIDO
 
@@ -163,6 +163,12 @@ text) and shows the exact cause in the PRINTER status instead of hiding it
 behind "not found"; Print auto-selects the connected Model (CP740 when a
 CP740 is found, even with Dry Run selected). printDirect() reports exact
 libusb error descriptions as well.
+Cutting Floor 1.11.1 fixes the remaining CollapsibleSection header spacing bug:
+Noto Sans Bold at 11 px inherited PreferFullHinting and 0.3 px absolute
+letter-spacing, which snapped advances to whole pixels and produced a visible
+2 px hole between S and O in "LENS / SENSOR". Section headers now use
+PreferVerticalHinting with minimal 0.0625 px tracking and a single kerning-
+enabled drawText(TextSingleLine); S-E, S-O and O-R gaps are all 1 px at 1920x1080.
 Cutting Floor 1.11 fixes Copy/Paste Settings and per-frame UI sync around a
 single canonical-path EditParams store and a unified applyParamsToUi() path:
 Paste pushes Undo first, writes the canonical session, updates every slider,
@@ -276,6 +282,15 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.11.1-1
+- Fix CollapsibleSection title rendering ("LENS / SENSOR" appeared as
+  "SENS OR"): header font now uses QFont::PreferVerticalHinting and minimal
+  AbsoluteSpacing 0.0625 px instead of 0.3 px under inherited
+  PreferFullHinting; single QPainter::drawText with kerning and TextSingleLine.
+  Verified at 1920x1080: S-E, S-O and O-R gaps all 1 px (was 1/2/1 px).
+- Rebuild Release and RPM; tests engine 2215, state 651, print 219, touch 229,
+  ui 651; update docs/develop.png
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.11.0-1
 - Fix Copy/Paste Settings and UI sync: canonical-path EditParams session store
   is the single source of truth for render, histogram, Copy/Paste, Undo, Print
