@@ -387,6 +387,15 @@ void ImageCanvas::resetCropRect()
     update();
 }
 
+void ImageCanvas::setCropRectNormalized(const QRectF& crop)
+{
+    const QRectF normalized = sanitizeCrop(crop);
+    if (m_cropNorm == normalized)
+        return;
+    m_cropNorm = normalized;
+    update();
+}
+
 QRectF ImageCanvas::cropRectNormalized() const
 {
     return sanitizeCrop(m_cropNorm);
@@ -423,10 +432,10 @@ ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos, bool touchInput) c
     const QRectF cr = screenCropRect();
     if (cr.width() <= 0.0 || cr.height() <= 0.0)
         return Handle::None;
-    // Comfortable 14 px corner radius and 12 px edge strips for mouse /
+    // Comfortable 18 px corner radius and 14 px edge strips for mouse /
     // TrackPoint; touchscreen fingers get an invisible 26/24 px hit zone.
-    const double kCornerHit = touchInput ? 26.0 : 14.0;
-    const double kEdgeHit = touchInput ? 24.0 : 12.0;
+    const double kCornerHit = touchInput ? 26.0 : 18.0;
+    const double kEdgeHit = touchInput ? 24.0 : 14.0;
     const QPointF c = cr.center();
     struct Hit {
         Handle h;
@@ -476,6 +485,26 @@ ImageCanvas::Handle ImageCanvas::handleAt(const QPointF& pos, bool touchInput) c
     if (cr.contains(pos))
         return Handle::Move;
     return Handle::None;
+}
+
+ImageCanvas::Handle ImageCanvas::resolveCropPressHandle(const QPointF& widgetPos,
+                                                        bool touchInput) const
+{
+    if (!m_cropMode || m_image.isNull() || m_documentSize.isEmpty())
+        return Handle::None;
+    // Handles (especially the four corners of a full-frame "Original" crop)
+    // win even when the pointer is slightly outside imageRect().
+    const Handle hit = handleAt(widgetPos, touchInput);
+    if (hit != Handle::None)
+        return hit;
+    const QRectF ir = imageRect();
+    if (touchInput) {
+        if (!ir.adjusted(-26.0, -26.0, 26.0, 26.0).contains(widgetPos))
+            return Handle::None;
+    } else if (!ir.contains(widgetPos)) {
+        return Handle::None;
+    }
+    return normToScreen(m_cropNorm).contains(widgetPos) ? Handle::Move : Handle::NewRect;
 }
 
 void ImageCanvas::updateHoverCursor(const QPointF& widgetPos)
@@ -1146,8 +1175,8 @@ void ImageCanvas::handleTouchEvent(QTouchEvent* event)
         m_touchPointCount = 1;
 
         if (m_cropMode) {
-            const QRectF ir = imageRect();
-            if (!ir.adjusted(-26.0, -26.0, 26.0, 26.0).contains(pos)) {
+            Handle h = resolveCropPressHandle(pos, true);
+            if (h == Handle::None) {
                 m_touchMode = TouchMode::Blocked;
                 return;
             }
@@ -1162,9 +1191,6 @@ void ImageCanvas::handleTouchEvent(QTouchEvent* event)
             m_touchDragStartRect = m_cropNorm;
             m_dragMoved = false;
             m_touchCropMoved = false;
-            Handle h = handleAt(pos, true);
-            if (h == Handle::None)
-                h = normToScreen(m_cropNorm).contains(pos) ? Handle::Move : Handle::NewRect;
             m_dragHandle = h;
             m_touchDragHandle = h;
             m_hoverHandle = h;
@@ -1536,8 +1562,11 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
     }
 
     if (m_cropMode) {
-        const QRectF ir = imageRect();
-        if (!ir.contains(pos)) {
+        // Hit-test crop handles before the imageRect() gate: full-frame
+        // "Original" corners sit exactly on the image boundary and a
+        // TrackPoint/mouse click a few pixels outside must still grab them.
+        Handle h = resolveCropPressHandle(pos, false);
+        if (h == Handle::None) {
             event->accept();
             return;
         }
@@ -1548,9 +1577,6 @@ void ImageCanvas::mousePressEvent(QMouseEvent* event)
         m_pressWidgetPos = pos;
         m_dragStartRect = m_cropNorm;
         m_dragMoved = false;
-        Handle h = handleAt(pos);
-        if (h == Handle::None)
-            h = normToScreen(m_cropNorm).contains(pos) ? Handle::Move : Handle::NewRect;
         m_dragHandle = h;
         m_hoverHandle = h;
         m_draggingCrop = true;

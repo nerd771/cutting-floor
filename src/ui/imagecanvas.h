@@ -49,6 +49,8 @@ public:
     void setCropAspect(double aspect); // 0 = free, otherwise pixel W/H
     double cropAspect() const { return m_cropAspect; }
     void resetCropRect();
+    // Keeps the stored crop rectangle in sync even while Crop is not active.
+    void setCropRectNormalized(const QRectF& crop);
     QRectF cropRectNormalized() const;
 
     void setGridVisible(bool visible);
@@ -106,6 +108,9 @@ private:
     QRectF normToScreen(const QRectF& norm) const;
     QRectF screenToNorm(const QRectF& screen) const;
     Handle handleAt(const QPointF& widgetPos, bool touchInput = false) const;
+    // Shared hit-test priority for mouse/TrackPoint and touch:
+    // corners -> sides -> move -> new rect.
+    Handle resolveCropPressHandle(const QPointF& widgetPos, bool touchInput) const;
     bool shouldIgnoreSynthesizedMouse(const QMouseEvent* event) const;
     void handleTouchEvent(QTouchEvent* event);
     void beginTouchPinch(const QList<QEventPoint>& points);

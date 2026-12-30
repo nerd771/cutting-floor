@@ -72,12 +72,28 @@ struct FullGeomResult {
 };
 
 // Per-photo editing session kept in memory for the lifetime of the app, keyed
-// by absolute source path. Restored when the user navigates back to a photo.
+// by canonical source path. Restored when the user navigates back to a photo.
 struct EditSession {
     cf::EditParams params;
     cf::EditParams lastCommitted;
     QList<cf::EditParams> undoStack;
+    QList<int> undoRatioStack;
     int ratioIndex = 0;
+};
+
+// One entry in the TABLE deletion (Trash) LIFO buffer. Metadata only: the
+// pixels stay in the desktop Trash until the user presses Ctrl+Z.
+struct DeletedPhotoEntry {
+    QString originalCanonicalPath;
+    QString trashPath;
+    QString trashInfoPath;
+    int originalRow = -1;
+    cf::EditParams savedEditParams;
+    QList<int> savedUndoRatioStack;
+    int savedRatioIndex = 0;
+    bool wasPicked = false;
+    bool wasSaved = false;
+    QString savedState; // "saved" / "overwritten" / empty
 };
 
 struct ExportJob {
@@ -213,6 +229,10 @@ private:
     bool restoreSession(const QString& path);
     void eraseSession(const QString& path);
     cf::EditParams paramsForPath(const QString& path);
+    void storeSessionForPath(const QString& path, const cf::EditParams& params,
+                             const cf::EditParams& lastCommitted,
+                             const QList<cf::EditParams>& undoStack,
+                             const QList<int>& undoRatioStack, int ratioIndex);
     void scheduleActiveThumbnailUpdate();
     void updateActiveThumbnailNow();
     void refreshThumbnailForPath(const QString& path);
@@ -225,6 +245,7 @@ private:
     void showCurrentPhotoActions();
     void execPhotoMenu(int clickedRow, const QList<int>& targetRows, const QPoint& globalPos, int anchorAboveRow = -1);
     void removePhotos(const QList<int>& rows, bool deleteSourceFiles);
+    bool restoreLastDeletedPhoto();
     void saveSelectedCopies(const QList<int>& rows);
 
     // --- pixel pipeline ---
@@ -241,6 +262,8 @@ private:
     double currentGeometryAspect() const;
     double aspectForRatio(int comboIndex) const;
     int committedRatioIndex() const;
+    int committedRatioIndexFor(const cf::EditParams& params) const;
+    int currentRatioIndex() const;
     QRectF sanitizedCrop(const QRectF& crop) const;
     bool cropIsFull(const QRectF& crop) const;
 
@@ -251,8 +274,12 @@ private:
     void undo();
     void undoTableCurrent();
     void resetAll();
-    void syncControlsFromParams();
+    void applyParamsToUi(const cf::EditParams& params, int ratioIndex = -1);
+    void syncControlsFromParams(int ratioIndex = -1);
     void syncCropRatioFromParams();
+    void setActiveParamSlider(ParamSlider* slider);
+    void clearActiveParamSlider();
+    bool nudgeActiveParamSlider(int direction);
     void autoLevels();
     void autoWhiteBalance();
     void setPickMode(ImageCanvas::PickMode mode);
@@ -507,9 +534,13 @@ private:
     cf::EditParams m_params;
     cf::EditParams m_lastCommittedParams;
     QList<cf::EditParams> m_undoStack;
+    QList<int> m_undoRatioStack;
+    int m_lastCommittedRatio = 0;
+    ParamSlider* m_activeSlider = nullptr;
     QHash<const ParamSlider*, std::function<QString(int)>> m_sliderFormatters;
     QHash<QString, EditSession> m_sessions;
     QHash<QString, cf::EditParams> m_sessionEdits; // canonical path -> live EditParams
+    QList<DeletedPhotoEntry> m_deletedPhotos;     // TABLE Trash restore LIFO (max 10)
     bool m_hasClipboard = false;
     cf::EditParams m_clipboardParams;
     int m_clipboardRatioIndex = 0;

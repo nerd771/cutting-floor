@@ -548,8 +548,9 @@ static void testFolderScanner()
     CHECK(!isSupportedImageSuffix(QString()));
     CHECK(!isSupportedImageSuffix(QStringLiteral(".")));
     CHECK(!isSupportedImageSuffix(QStringLiteral("gif")));
-    CHECK(!isSupportedImageSuffix(QStringLiteral("tif")));
-    CHECK(!isSupportedImageSuffix(QStringLiteral("tiff")));
+    CHECK(isSupportedImageSuffix(QStringLiteral("tif")));
+    CHECK(isSupportedImageSuffix(QStringLiteral("tiff")));
+    CHECK(isSupportedImageSuffix(QStringLiteral(".TIFF")));
     CHECK(!isSupportedImageSuffix(QStringLiteral("jpgx")));
     CHECK(!isSupportedImageSuffix(QStringLiteral("txt")));
 
@@ -599,15 +600,15 @@ static void testFolderScanner()
     CHECK(res.error.isEmpty());
     CHECK(!res.canceled);
     CHECK(res.folder == cleanPhotoDir);
-    CHECK(res.files.size() == 6);
+    CHECK(res.files.size() == 7);
     for (const QString& name : supportedNames) {
         const QString abs = QDir(photoDir).filePath(name);
         CHECK(res.files.contains(abs));
     }
+    CHECK(res.files.contains(QDir(photoDir).filePath(QStringLiteral("scan.tiff"))));
     CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral(".hidden.jpg"))));
     CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral("notes.txt"))));
     CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral("clip.gif"))));
-    CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral("scan.tiff"))));
     CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral("sub/IMG_6.jpg"))));
     CHECK(!res.files.contains(QDir(photoDir).filePath(QStringLiteral("folder.jpg"))));
     for (const QString& path : res.files) {
@@ -619,7 +620,7 @@ static void testFolderScanner()
     CHECK(cleaned.error.isEmpty());
     CHECK(!cleaned.canceled);
     CHECK(cleaned.folder == cleanPhotoDir);
-    CHECK(cleaned.files.size() == 6);
+    CHECK(cleaned.files.size() == 7);
 
     const QString emptyDir = tmp.filePath(QStringLiteral("empty"));
     CHECK(QDir().mkpath(emptyDir));

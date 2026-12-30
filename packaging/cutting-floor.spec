@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.10.1
+Version:        1.11.0
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and DAIDO
 
@@ -48,7 +48,7 @@ Proxies are decoded at DCT scale with libjpeg-turbo and kept in an LRU cache,
 while full-resolution export runs on a background thread. Save Copy produces a
 JPEG copy; Export As supports JPEG, PNG, WebP and TIFF with long-edge resizing,
 quality / compression control and target file-size fitting. EXIF, IPTC and XMP
-metadata are preserved through Exiv2. Supports JPEG, PNG, WebP, BMP and DNG
+metadata are preserved through Exiv2. Supports JPEG, PNG, WebP, BMP, TIFF and DNG
 RAW input (decoded through thread-safe libraw_r).
 Per-photo edit sessions (including undo history) are remembered while browsing
 folders, edited thumbnails update live, and the filmstrip context menu offers
@@ -163,6 +163,30 @@ text) and shows the exact cause in the PRINTER status instead of hiding it
 behind "not found"; Print auto-selects the connected Model (CP740 when a
 CP740 is found, even with Dry Run selected). printDirect() reports exact
 libusb error descriptions as well.
+Cutting Floor 1.11 fixes Copy/Paste Settings and per-frame UI sync around a
+single canonical-path EditParams store and a unified applyParamsToUi() path:
+Paste pushes Undo first, writes the canonical session, updates every slider,
+numeric read-out, dirty dot/reset glyph, Crop aspect/rect and DAIDO control,
+then re-renders preview/full-res ROI/histogram; returning to an edited frame
+restores the exact controls and crop rectangle. DEVELOP sliders gain an
+active row (click slider/name/row, subtle Kodak Yellow #FFB800 accent) with
++ / = / Numpad+ (+1), - / Numpad- (-1), Shift (+/-5; Angle 0.1 deg / 1.0 deg),
+English/Ukrainian layouts, autorepeat and 380 ms coalesced Undo, while Space
+stays before/after; clicking the value opens a fixed-width inline QLineEdit
+(#141414, #666/#FFB800 border, select-all) accepting +/-, . or comma, clamping
+and applying one Undo on Enter/focus-out, cancelling on Esc, with all global
+single-letter shortcuts (including Backspace/Delete) blocked while focused.
+Crop Original full-frame corners are hit-tested before the imageRect gate with
+shared corner -> side -> move -> new rect priority (mouse/TrackPoint 18/14 px,
+touch 26/24 px) on landscape, portrait, rotated and straightened photos, and
+entering Crop no longer discards a committed crop after a cropped document.
+TABLE gains a 10-deep metadata-only Trash LIFO buffer: Ctrl+Z / Ctrl+я restores
+the last deleted JPEG/TIFF/DNG from trashPath (with Freedesktop .trashinfo
+fallback by Path= and metadata cleanup), refuses overwrite, restores session
+EditParams, picks and saved JSON, inserts in sorted order, selects the frame
+and updates counts; missing trash files prune the stale entry with a clear
+message. DEVELOP Ctrl+Z remains edit-only, deletion toast mentions Ctrl+Z, and
+TIFF (.tif/.tiff) input is now recognized. Help popups document the new keys.
 Cutting Floor 1.10 adds full touchscreen and multitouch control for Fedora
 KDE Plasma/Wayland tablets and touch laptops while preserving mouse and
 TrackPoint behavior: shared QScroller TouchGesture (never mouse gesture)
@@ -252,6 +276,43 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.11.0-1
+- Fix Copy/Paste Settings and UI sync: canonical-path EditParams session store
+  is the single source of truth for render, histogram, Copy/Paste, Undo, Print
+  and DEVELOP controls; paste pushes Undo, writes the store, calls unified
+  applyParamsToUi() (sliders, numeric labels, Crop aspect/rect, Angle, DAIDO
+  toggle/filter, dirty dots/reset glyphs), refreshes full-res ROI/histogram and
+  shows Copied/Pasted/Nothing copied toasts; frame load order is store ->
+  applyParamsToUi with blockers -> dirty dots -> render/histogram; Undo
+  restores image + controls; fixed entering Crop on a cropped document from
+  refitting away the committed crop rectangle
+- DEVELOP active slider row (click slider/name/row, subtle Kodak Yellow accent):
+  +/= /Numpad+ -> +1, -/Numpad- -> -1 (Angle 0.1 deg), Shift -> +/-5 (Angle
+  1.0 deg), EN/UA keys, autorepeat, 380 ms coalesced Undo, Space preserved;
+  click numeric value -> fixed-width inline QLineEdit (#141414, border
+  #666/#FFB800, selectAll) accepting +/-/. /, with parse+clamp, one Undo,
+  render+histogram, compact text, Enter/focus-out commit, Esc cancel, global
+  shortcuts including Backspace/Delete blocked while focused; canvas click
+  clears active row; ? help updated
+- Crop Original full-frame corners: hit-test corners before imageRect.contains
+  gate with shared corners->sides->move->new-rect priority, mouse/TrackPoint
+  18 px corners/14 px edges, touch 26/24 px; verified all four corners on
+  landscape/portrait/rotated/straightened documents with LeftButton/buttons
+  flags and grab/release
+- TABLE Trash restore: DeletedPhotoEntry LIFO buffer up to 10 (canonical path,
+  trashPath via QFile::moveToTrash + XDG/.Trash-$UID .trashinfo fallback by
+  Path=, row, saved EditParams, wasPicked, wasSaved); Ctrl+Z / Ctrl+я restores
+  last deleted JPEG/TIFF/DNG, refuses overwrite, removes paired .trashinfo,
+  restores session/picks/saved JSON, inserts sorted and selects frame, updates
+  counts, toast "Restored <file>"; missing trash file removes stale entry and
+  shows "Cannot restore: file is no longer in Trash"; DEVELOP Ctrl+Z stays
+  edit-only; toast "Moved to Trash Ctrl+Z to undo"; TIFF input recognized
+- Tests: new cutting-floor-ui-tests 651 checks (active slider/inline input/
+  shortcuts, copy/paste/undo/UI sync incl. Crop rect, Original corners for
+  mouse+TrackPoint+touch across orientations, Trash LIFO/pick+saved/session/
+  missing/overwrite/TIFF/DNG/Ukrainian Ctrl+Z/help); engine 2215, state 651,
+  print 219, touch 229 all pass; Release build and RPM 1.11.0
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.10.1-1
 - Verify real Canon SELPHY CP740 on USB: lsusb = 04a9:3171; selphy_print
   backend_canonselphy.c (v0.105) confirms CP-200 0x307C / CP740 0x3171;

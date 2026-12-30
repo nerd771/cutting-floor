@@ -32,6 +32,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLineF>
@@ -64,6 +65,8 @@
 
 #include <algorithm>
 #include <cmath>
+
+#include <unistd.h>
 
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -396,6 +399,8 @@ QString helpHtml(bool tableMode)
             QStringLiteral("R or К = +90° · Shift+R or Shift+К = −90°"));
         row(QStringLiteral("Delete to Trash"),
             QStringLiteral("Backspace / Delete — Enter confirms, Esc cancels"));
+        row(QStringLiteral("Undo delete"),
+            QStringLiteral("Ctrl+Z: Restore deleted — last file moved to Trash (JPEG/TIFF/DNG)"));
         row(QStringLiteral("Markers"),
             QStringLiteral("<span style='color:#E03A32;'>●</span> red = Saved / Overwritten · "
                            "<span style='color:#E6E6E6;'>•</span> white = unsaved edits or an _edited copy"));
@@ -415,6 +420,9 @@ QString helpHtml(bool tableMode)
         row(QStringLiteral("Sliders &amp; sections"),
             QStringLiteral("Double-click a slider to reset · • marks changes · ↺ resets one section · "
                            "right-click a section header for Solo Mode / Expand All / Collapse All"));
+        row(QStringLiteral("Active slider"),
+            QStringLiteral("Click slider/name/row to activate · +/−: Nudge active slider · Click value: Exact input · "
+                           "Shift ±5 (Angle ±0.1° / Shift ±1.0°) · click canvas to clear"));
         row(QStringLiteral("Copy / paste settings"),
             QStringLiteral("Ctrl+Shift+C copies tone/colour/lens/preset (no crop) · Ctrl+Shift+V pastes to the current frame · Ctrl+Z Undo"));
         row(QStringLiteral("Actions"),
@@ -609,6 +617,28 @@ bool isRotateKeyEvent(const QKeyEvent* event)
     return false;
 }
 
+bool isPlusNudgeKey(const QKeyEvent* event)
+{
+    if (!event)
+        return false;
+    const int key = event->key();
+    if (key == Qt::Key_Plus || key == Qt::Key_Equal)
+        return true;
+    const QString text = event->text();
+    return text == QStringLiteral("+") || text == QStringLiteral("=");
+}
+
+bool isMinusNudgeKey(const QKeyEvent* event)
+{
+    if (!event)
+        return false;
+    const int key = event->key();
+    if (key == Qt::Key_Minus || key == Qt::Key_Underscore)
+        return true;
+    const QString text = event->text();
+    return text == QStringLiteral("-") || text == QStringLiteral("_");
+}
+
 // Monochrome folder glyphs for the folder tree (avoids colourful Breeze icons).
 class MonoIconProvider : public QAbstractFileIconProvider {
 public:
@@ -635,6 +665,135 @@ public:
 inline bool isTextInput(QWidget* w)
 {
     return qobject_cast<QLineEdit*>(w) || qobject_cast<QAbstractSpinBox*>(w);
+}
+
+// --- Freedesktop Trash helpers (for TABLE Ctrl+Z restore) -----------------
+
+QStringList trashInfoDirectoriesForPath(const QString& originalAbs)
+{
+    QStringList dirs;
+    QString dataHome = qEnvironmentVariable("XDG_DATA_HOME");
+    if (dataHome.isEmpty())
+        dataHome = QDir(QDir::homePath()).filePath(QStringLiteral(".local/share"));
+    dirs << QDir(dataHome).filePath(QStringLiteral("Trash/info"));
+    const QString genericData = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+    if (!genericData.isEmpty())
+        dirs << QDir(genericData).filePath(QStringLiteral("Trash/info"));
+    const QString uid = QString::number(static_cast<qulonglong>(::getuid()));
+    // Top-directory trash on the same mount: <mount>/.Trash-<uid>/info.
+    const QFileInfo orig(originalAbs);
+    QDir dir = orig.absoluteDir();
+    while (true) {
+        dirs << QDir(dir.filePath(QStringLiteral(".Trash-%1/info").arg(uid))).absolutePath();
+        if (!dir.cdUp())
+            break;
+    }
+    const QString home = QDir::homePath();
+    dirs << QDir(home).filePath(QStringLiteral(".Trash-%1/info").arg(uid));
+    dirs.removeDuplicates();
+    return dirs;
+}
+
+bool originalPathMatches(const QString& candidate, const QString& originalAbs,
+                         const QString& originalCanonical)
+{
+    if (candidate.trimmed().isEmpty())
+        return false;
+    const QString clean = QDir::cleanPath(QFileInfo(candidate).absoluteFilePath());
+    if (clean == originalAbs || clean == originalCanonical)
+        return true;
+    const QString canonical = QFileInfo(clean).canonicalFilePath();
+    return !canonical.isEmpty()
+        && (canonical == originalCanonical || canonical == originalAbs);
+}
+
+QString trashInfoPathForTrashFile(const QString& trashFile)
+{
+    if (trashFile.trimmed().isEmpty())
+        return {};
+    const QFileInfo fi(trashFile);
+    QDir filesDir = fi.absoluteDir();
+    if (filesDir.dirName() != QLatin1String("files"))
+        return {};
+    QDir trashDir = filesDir;
+    if (!trashDir.cdUp())
+        return {};
+    return QDir(trashDir.filePath(QStringLiteral("info")))
+        .filePath(fi.fileName() + QStringLiteral(".trashinfo"));
+}
+
+struct TrashLookupResult {
+    QString trashPath;
+    QString infoPath;
+};
+
+TrashLookupResult lookupTrashEntryByOriginalPath(const QString& originalAbs,
+                                                 const QString& originalCanonical)
+{
+    TrashLookupResult out;
+    const QStringList dirs = trashInfoDirectoriesForPath(originalAbs);
+    for (const QString& infoDirPath : dirs) {
+        QDir infoDir(infoDirPath);
+        if (!infoDir.exists())
+            continue;
+        const QFileInfoList entries = infoDir.entryInfoList(
+            {QStringLiteral("*.trashinfo")}, QDir::Files | QDir::Readable, QDir::Time);
+        for (const QFileInfo& info : entries) {
+            QFile f(info.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly))
+                continue;
+            const QByteArray data = f.read(64 * 1024);
+            f.close();
+            QString decodedPath;
+            const QList<QByteArray> lines = data.split('\n');
+            for (const QByteArray& rawLine : lines) {
+                QByteArray line = rawLine;
+                if (line.endsWith('\r'))
+                    line.chop(1);
+                if (!line.startsWith("Path="))
+                    continue;
+                const QByteArray encoded = line.mid(5);
+                decodedPath = QString::fromUtf8(QByteArray::fromPercentEncoding(encoded));
+                break;
+            }
+            if (decodedPath.isEmpty())
+                continue;
+            if (!decodedPath.startsWith(QLatin1Char('/'))) {
+                // Relative Path in a top-directory .Trash-$UID: resolve against
+                // the mount directory that owns the trash directory.
+                QDir mountDir(infoDirPath);
+                mountDir.cdUp();
+                mountDir.cdUp();
+                // mountDir is now .Trash-$UID; its parent is the mount root.
+                mountDir.cdUp();
+                decodedPath = mountDir.filePath(decodedPath);
+            }
+            if (!originalPathMatches(decodedPath, originalAbs, originalCanonical))
+                continue;
+            QString baseName = info.fileName();
+            if (baseName.endsWith(QStringLiteral(".trashinfo")))
+                baseName.chop(10);
+            QDir filesDir(infoDirPath);
+            filesDir.cdUp();
+            const QString trashFile = QDir(filesDir.filePath(QStringLiteral("files"))).filePath(baseName);
+            if (QFileInfo::exists(trashFile)) {
+                out.trashPath = QDir::cleanPath(trashFile);
+                out.infoPath = QDir::cleanPath(info.absoluteFilePath());
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+QString findTrashInfoPath(const QString& trashPath, const QString& originalAbs,
+                          const QString& originalCanonical)
+{
+    const QString derived = trashInfoPathForTrashFile(trashPath);
+    if (!derived.isEmpty() && QFileInfo::exists(derived))
+        return derived;
+    const TrashLookupResult found = lookupTrashEntryByOriginalPath(originalAbs, originalCanonical);
+    return found.infoPath;
 }
 
 // The DEVELOP controls live in a scroll area: its own minimumSizeHint must
@@ -903,7 +1062,7 @@ QWidget* MainWindow::buildHeaderBar()
     auto* appTitle = new QLabel(QStringLiteral("CUTTING FLOOR"), m_headerBar);
     appTitle->setObjectName(QStringLiteral("appTitle"));
     appTitle->setProperty("headerDrag", true);
-    auto* versionLabel = new QLabel(QStringLiteral("1.10.1"), m_headerBar);
+    auto* versionLabel = new QLabel(QStringLiteral("1.11.0"), m_headerBar);
     versionLabel->setObjectName(QStringLiteral("dimLabel"));
     versionLabel->setProperty("headerDrag", true);
     l->addWidget(iconLabel, 0);
@@ -1378,9 +1537,7 @@ void MainWindow::ensureDevelopPage()
         const QSignalBlocker blocker(m_qualitySpin);
         m_qualitySpin->setValue(m_qualityValue);
     }
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params);
     if (m_filmstrip) {
         m_filmstrip->setFiles(m_files, m_currentIndex);
         refreshFilmstripPicks();
@@ -2017,20 +2174,11 @@ void MainWindow::resetSection(CollapsibleSection* section)
 
     pushDiscreteUndo();
     m_params = next;
-    m_lastCommittedParams = m_params;
-
     if (presetsReset && m_daidoSection)
         m_daidoSection->setExpanded(false);
-    if (geometry) {
-        if (m_canvas)
-            m_canvas->setGridVisible(false);
-        syncCropRatioFromParams();
-        if (m_canvas)
-            m_canvas->setCropAspect(0.0);
-    }
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    if (geometry && m_canvas)
+        m_canvas->setGridVisible(false);
+    applyParamsToUi(m_params);
     rebuildImage(geometry);
     if (geometry)
         updateInfoBar();
@@ -2068,6 +2216,41 @@ void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::Ed
                             bool geometry, const std::function<QString(int)>& formatter, bool isStraighten)
 {
     m_sliderFormatters.insert(slider, formatter);
+    if (isStraighten) {
+        slider->setShiftNudgeStep(10); // 0.1°/unit => Shift = 1.0°
+        slider->setEditScale(10.0, 1);
+    } else {
+        slider->setShiftNudgeStep(5);
+        slider->setEditScale(1.0, 0);
+    }
+    connect(slider, &ParamSlider::activated, this, &MainWindow::setActiveParamSlider);
+    connect(slider, &ParamSlider::exactValueEntered, this,
+            [this, slider, setter, geometry, formatter, isStraighten](int v) {
+        if (m_syncingUi || !m_frame.ok)
+            return;
+        if (isStraighten && m_cropMode)
+            return;
+        const int clamped = std::clamp(v, slider->minimum(), slider->maximum());
+        if (clamped == slider->value())
+            return;
+        pushDiscreteUndo();
+        m_syncingUi = true;
+        slider->setValue(clamped);
+        m_syncingUi = false;
+        setter(m_params, clamped);
+        slider->setDisplayText(formatter(clamped));
+        m_lastCommittedParams = m_params;
+        m_lastCommittedRatio = currentRatioIndex();
+        if (isStraighten && !m_cropMode) {
+            m_canvas->setGridVisible(true);
+            m_gridTimer->start();
+        }
+        rebuildImage(geometry);
+        if (geometry)
+            updateInfoBar();
+        updateActionStates();
+        updateActiveThumbnailNow();
+    });
     connect(slider, &ParamSlider::valueChanged, this, [this, slider, setter, geometry, formatter, isStraighten](int v) {
         if (m_syncingUi)
             return;
@@ -2108,6 +2291,7 @@ void MainWindow::bindSlider(ParamSlider* slider, const std::function<void(cf::Ed
         setter(m_params, def);
         slider->setDisplayText(formatter(def));
         m_lastCommittedParams = m_params;
+        m_lastCommittedRatio = currentRatioIndex();
         if (isStraighten) {
             if (!m_cropMode) {
                 m_canvas->setGridVisible(true);
@@ -2656,10 +2840,12 @@ void MainWindow::showContactSheetMenu(int row, const QPoint& globalPos)
     QAction* pickAct = menu.addAction(picked ? QStringLiteral("Unpick Frame (P)") : QStringLiteral("Pick Frame (P)"));
     menu.addSeparator();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
+    copyAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
     copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
     copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
+    pasteAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+V")));
     pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
     pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -2791,6 +2977,7 @@ void MainWindow::connectDevelopSignals()
         pushDiscreteUndo();
         m_params.bwFilter = idx;
         m_lastCommittedParams = m_params;
+        m_lastCommittedRatio = currentRatioIndex();
         rebuildImage(false);
         updateActionStates();
     });
@@ -2905,9 +3092,12 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     m_cropMode = false;
     m_pickMode = ImageCanvas::PickMode::None;
     m_straightenDragging = false;
+    clearActiveParamSlider();
     m_undoTimer->stop();
     m_gridTimer->stop();
     m_undoStack.clear();
+    m_undoRatioStack.clear();
+    m_lastCommittedRatio = 0;
     if (m_canvas) {
         m_canvas->setPickMode(ImageCanvas::PickMode::None);
         m_canvas->setGridVisible(false);
@@ -2946,6 +3136,8 @@ void MainWindow::openFolder(const QString& folder, const QString& selectFile)
     m_hasPreview = false;
     m_params = cf::EditParams{};
     m_lastCommittedParams = m_params;
+    m_lastCommittedRatio = 0;
+    applyParamsToUi(m_params);
     m_tableEditedPaths.clear();
     if (m_filmstrip)
         m_filmstrip->setFiles({}, -1);
@@ -3130,6 +3322,7 @@ void MainWindow::clearFrame(const QString& placeholder)
     m_compareHeld = false;
     m_compareToggled = false;
     m_straightenDragging = false;
+    clearActiveParamSlider();
     m_undoTimer->stop();
     m_gridTimer->stop();
     m_thumbTimer->stop();
@@ -3138,10 +3331,8 @@ void MainWindow::clearFrame(const QString& placeholder)
     m_renderPending = false;
     m_pendingGeometryDirty = false;
     m_undoStack.clear();
-
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    m_undoRatioStack.clear();
+    applyParamsToUi(cf::EditParams{});
 
     m_placeholderText = placeholder;
     if (m_canvas) {
@@ -3173,6 +3364,8 @@ void MainWindow::showFrame(int index, bool forceReload)
     }
     // Switching photos always drops any lazy full-res buffers first.
     releaseActiveFullRes(true);
+    if (m_cropMode)
+        exitCropMode(false);
 
     const bool tableOnly = (m_mode == AppMode::Table);
 
@@ -3213,10 +3406,9 @@ void MainWindow::showFrame(int index, bool forceReload)
         m_pickWbBtn->setChecked(false);
 
     m_currentIndex = index;
+    clearActiveParamSlider();
     const QString path = m_files.at(index);
-    m_syncingUi = true;
     restoreSession(path);
-    m_syncingUi = false;
     if (m_filmstrip)
         m_filmstrip->setCurrentRow(index, true);
     if (m_contactSheet)
@@ -3340,6 +3532,11 @@ void MainWindow::applyLoadedFrame(const cf::LoadedFrame& frame, int serial)
     if (m_pickBadge)
         m_pickBadge->setVisible(m_picksStore.isPicked(activePathKey()));
 
+    // Frame load order is fixed: load params from the canonical store,
+    // apply every control with blockers, update dirty dots/reset glyphs,
+    // then render the preview/full-res ROI and histogram.
+    restoreSession(frame.path);
+    updateSectionIndicators();
     if (m_canvas)
         m_canvas->resetView();
     rebuildImage(true);
@@ -3439,6 +3636,9 @@ void MainWindow::releaseDevelopFrame()
     m_params = cf::EditParams{};
     m_lastCommittedParams = m_params;
     m_undoStack.clear();
+    m_undoRatioStack.clear();
+    m_lastCommittedRatio = 0;
+    clearActiveParamSlider();
     m_cropMode = false;
     m_pickMode = ImageCanvas::PickMode::None;
     m_compareHeld = false;
@@ -3498,6 +3698,38 @@ QString MainWindow::sessionKeyForPath(const QString& path) const
     return QDir::cleanPath(fi.absoluteFilePath());
 }
 
+void MainWindow::storeSessionForPath(const QString& path, const cf::EditParams& params,
+                                     const cf::EditParams& lastCommitted,
+                                     const QList<cf::EditParams>& undoStack,
+                                     const QList<int>& undoRatioStack, int ratioIndex)
+{
+    if (path.trimmed().isEmpty())
+        return;
+    const QString abs = QFileInfo(path).absoluteFilePath();
+    const QString key = sessionKeyForPath(abs);
+    if (key.isEmpty())
+        return;
+    const int ratio = std::clamp(ratioIndex, 0, 6);
+    const bool neutral = (params == cf::EditParams{});
+    if (neutral && undoStack.isEmpty() && ratio <= 0) {
+        m_sessions.remove(key);
+        m_sessionEdits.remove(key);
+    } else {
+        EditSession s;
+        s.params = params;
+        s.lastCommitted = lastCommitted;
+        s.undoStack = undoStack;
+        s.undoRatioStack = undoRatioStack;
+        s.ratioIndex = ratio;
+        m_sessions.insert(key, s);
+        if (neutral)
+            m_sessionEdits.remove(key);
+        else
+            m_sessionEdits.insert(key, params);
+    }
+    updateEditedIndicatorForPath(abs);
+}
+
 void MainWindow::syncActiveEditState()
 {
     if (!m_frame.ok)
@@ -3505,23 +3737,8 @@ void MainWindow::syncActiveEditState()
     const QString abs = activePathKey();
     if (abs.isEmpty())
         return;
-    const QString key = sessionKeyForPath(abs);
-    if (key.isEmpty())
-        return;
-    if (m_params == cf::EditParams{})
-        m_sessionEdits.remove(key);
-    else
-        m_sessionEdits.insert(key, m_params);
-    auto it = m_sessions.find(key);
-    if (it != m_sessions.end()) {
-        it->params = m_params;
-        it->lastCommitted = m_lastCommittedParams;
-        if (m_cropRatioCombo)
-            it->ratioIndex = std::clamp(m_cropRatioCombo->currentIndex(), 0, 6);
-        if (m_params == cf::EditParams{} && it->undoStack.isEmpty() && it->ratioIndex <= 0)
-            m_sessions.erase(it);
-    }
-    updateEditedIndicatorForPath(abs);
+    storeSessionForPath(abs, m_params, m_lastCommittedParams, m_undoStack,
+                        m_undoRatioStack, m_lastCommittedRatio);
 }
 
 void MainWindow::updateEditedIndicatorForPath(const QString& path)
@@ -3548,23 +3765,8 @@ void MainWindow::saveCurrentSession()
     const QString abs = activePathKey();
     if (abs.isEmpty())
         return;
-    const QString key = sessionKeyForPath(abs);
-    if (key.isEmpty())
-        return;
-    EditSession s;
-    s.params = m_params;
-    s.lastCommitted = m_lastCommittedParams;
-    s.undoStack = m_undoStack;
-    s.ratioIndex = m_cropRatioCombo ? std::clamp(m_cropRatioCombo->currentIndex(), 0, 6) : 0;
-    if (m_params == cf::EditParams{} && s.undoStack.isEmpty() && s.ratioIndex <= 0)
-        m_sessions.remove(key);
-    else
-        m_sessions.insert(key, s);
-    if (m_params == cf::EditParams{})
-        m_sessionEdits.remove(key);
-    else
-        m_sessionEdits.insert(key, m_params);
-    updateEditedIndicatorForPath(abs);
+    storeSessionForPath(abs, m_params, m_lastCommittedParams, m_undoStack,
+                        m_undoRatioStack, m_lastCommittedRatio);
 }
 
 bool MainWindow::restoreSession(const QString& path)
@@ -3574,6 +3776,7 @@ bool MainWindow::restoreSession(const QString& path)
     cf::EditParams p;
     cf::EditParams last;
     QList<cf::EditParams> stack;
+    QList<int> ratioStack;
     int ratio = 0;
     bool restored = false;
     const auto it = m_sessions.constFind(key);
@@ -3581,38 +3784,32 @@ bool MainWindow::restoreSession(const QString& path)
         p = it->params;
         last = it->lastCommitted;
         stack = it->undoStack;
+        ratioStack = it->undoRatioStack;
         ratio = it->ratioIndex;
         restored = true;
     } else if (m_sessionEdits.contains(key)) {
         p = m_sessionEdits.value(key);
         last = p;
         restored = true;
-    } else if (!m_sessionEdits.contains(key)) {
-        // A stale in-memory edit entry may have been reset while the frame was
-        // inactive; a neutral default is the correct snapshot then.
+    } else {
         p = cf::EditParams{};
         last = p;
     }
-    m_params = p;
-    m_lastCommittedParams = last;
+    while (ratioStack.size() < stack.size())
+        ratioStack.prepend(-1);
+    while (ratioStack.size() > stack.size())
+        ratioStack.removeFirst();
+
     m_undoStack = stack;
-    syncControlsFromParams();
-    if (m_cropRatioCombo) {
-        const QSignalBlocker b(m_cropRatioCombo);
-        m_cropRatioCombo->setCurrentIndex(std::clamp(ratio, 0, 6));
-    }
-    if (m_canvas)
-        m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo ? m_cropRatioCombo->currentIndex() : 0));
+    m_undoRatioStack = ratioStack;
+    applyParamsToUi(p, ratio);
+    // Restore the exact committed snapshot recorded in the store.
+    m_lastCommittedParams = last;
+    m_lastCommittedRatio = std::clamp(ratio, 0, 6);
     if (m_frame.ok && !activePathKey().isEmpty()) {
-        // Keep the live store/indicators in sync with the restored session.
         const QString editKey = sessionKeyForPath(activePathKey());
-        if (editKey == key) {
-            if (m_params == cf::EditParams{})
-                m_sessionEdits.remove(key);
-            else
-                m_sessionEdits.insert(key, m_params);
+        if (editKey == key)
             updateEditedIndicatorForPath(abs);
-        }
     }
     return restored;
 }
@@ -3644,8 +3841,10 @@ cf::EditParams MainWindow::paramsForPath(const QString& path)
     const QString key = sessionKeyForPath(abs);
     if (m_frame.ok && !activePathKey().isEmpty() && sessionKeyForPath(activePathKey()) == key) {
         commitPendingUndo();
-        return m_params;
+        syncActiveEditState();
     }
+    // The canonical-path session store is the single source of truth for
+    // render, histogram, Copy/Paste, Undo, Print and the DEVELOP widgets.
     if (m_sessionEdits.contains(key))
         return m_sessionEdits.value(key);
     const auto it = m_sessions.constFind(key);
@@ -3847,24 +4046,20 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn, bool noCrop)
                 ++applied;
                 continue;
             }
+            const int targetRatio = applyGeometry ? pastedRatio : currentRatioIndex();
             pushDiscreteUndo();
-            m_params = target;
-            m_lastCommittedParams = m_params;
             m_pickMode = ImageCanvas::PickMode::None;
             if (m_canvas)
                 m_canvas->setPickMode(ImageCanvas::PickMode::None);
-            m_syncingUi = true;
-            syncControlsFromParams();
-            if (applyGeometry && m_cropRatioCombo) {
-                const QSignalBlocker b(m_cropRatioCombo);
-                m_cropRatioCombo->setCurrentIndex(pastedRatio);
-            }
-            if (applyGeometry && m_canvas)
-                m_canvas->setCropAspect(aspectForRatio(pastedRatio));
-            m_syncingUi = false;
+            applyParamsToUi(target, targetRatio);
+            // Write the pasted state straight into the canonical-path store
+            // (params + undo snapshot + aspect ratio) before rendering.
+            storeSessionForPath(absKey, m_params, m_lastCommittedParams, m_undoStack,
+                                m_undoRatioStack, targetRatio);
             rebuildImage(applyGeometry);
             updateInfoBar();
             updateActionStates();
+            updateActiveThumbnailNow();
             ++applied;
         } else {
             auto it = m_sessions.find(editKey);
@@ -3881,16 +4076,24 @@ void MainWindow::pasteSettingsToRows(const QList<int>& rowsIn, bool noCrop)
                 it = m_sessions.insert(editKey, EditSession{});
             EditSession& s = it.value();
             s.undoStack.append(oldParams);
+            s.undoRatioStack.append(s.ratioIndex);
             while (s.undoStack.size() > kUndoLimit)
                 s.undoStack.removeFirst();
+            while (s.undoRatioStack.size() > kUndoLimit)
+                s.undoRatioStack.removeFirst();
+            while (s.undoRatioStack.size() < s.undoStack.size())
+                s.undoRatioStack.prepend(-1);
             s.params = target;
             s.lastCommitted = target;
             if (applyGeometry)
                 s.ratioIndex = pastedRatio;
-            if (target == cf::EditParams{})
+            if (target == cf::EditParams{}) {
                 m_sessionEdits.remove(editKey);
-            else
+                if (s.undoStack.isEmpty() && s.ratioIndex <= 0)
+                    m_sessions.erase(it);
+            } else {
                 m_sessionEdits.insert(editKey, target);
+            }
             updateEditedIndicatorForPath(absKey);
             refreshThumbnailForPath(absKey);
             ++applied;
@@ -3944,12 +4147,14 @@ void MainWindow::execPhotoMenu(int clickedRow, const QList<int>& targetRowsIn, c
     menu.setObjectName(QStringLiteral("photoMenu"));
     menu.ensurePolished();
     QAction* copyAct = menu.addAction(QStringLiteral("Copy Settings"));
+    copyAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+C")));
     copyAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
     copyAct->setToolTip(QStringLiteral("Copy tone, clarity, colour, BW, lens, sharpness and preset settings — keep each photo's own crop and rotation (Ctrl+Shift+C)"));
     QAction* copyNoCropAct = menu.addAction(QStringLiteral("Copy Settings (With Crop & Rotate)"));
     copyNoCropAct->setEnabled(clickedRow >= 0 && clickedRow < m_files.size());
     copyNoCropAct->setToolTip(QStringLiteral("Also copy crop, rotate and straighten geometry"));
     QAction* pasteAct = menu.addAction(QStringLiteral("Paste Settings"));
+    pasteAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+V")));
     pasteAct->setEnabled(m_hasClipboard || m_hasNoCropClipboard);
     pasteAct->setToolTip(QStringLiteral("Paste tone, colour, BW, lens, sharpness and preset settings (Ctrl+Shift+V)"));
     QAction* pasteNoCropAct = menu.addAction(QStringLiteral("Paste Settings (No Crop)"));
@@ -4043,11 +4248,57 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     for (int r : rows) {
         const QString path = QFileInfo(m_files.at(r)).absoluteFilePath();
         if (deleteSourceFiles) {
+            const QString canonical = QFileInfo(path).canonicalFilePath().isEmpty()
+                ? QDir::cleanPath(path) : QFileInfo(path).canonicalFilePath();
+            // Capture metadata before the file leaves the folder and its
+            // session/pick/saved records are erased.
+            const cf::EditParams savedParams = paramsForPath(path);
+            const bool wasPicked = m_picksStore.isPicked(path);
+            const QString savedState = m_savedStore.stateFor(path);
+            const bool wasSaved = !savedState.isEmpty();
+            const QString editKey = sessionKeyForPath(path);
+            int savedRatio = 0;
+            QList<int> savedRatioStack;
+            const auto sit = m_sessions.constFind(editKey);
+            if (m_frame.ok && !activeKey.isEmpty()
+                && sessionKeyForPath(activeKey) == editKey) {
+                savedRatio = currentRatioIndex();
+                savedRatioStack = m_undoRatioStack;
+            } else if (sit != m_sessions.constEnd()) {
+                savedRatio = sit->ratioIndex;
+                savedRatioStack = sit->undoRatioStack;
+            }
+
             QString trashed;
             if (!QFile::moveToTrash(path, &trashed)) {
                 failedNames << QFileInfo(path).fileName();
                 continue;
             }
+            // Qt normally returns the actual trash file path. If a platform
+            // leaves it empty (or it differs), locate the matching Freedesktop
+            // .trashinfo entry by its Path= field.
+            if (trashed.isEmpty() || !QFileInfo::exists(trashed)) {
+                const TrashLookupResult found = lookupTrashEntryByOriginalPath(path, canonical);
+                if (!found.trashPath.isEmpty())
+                    trashed = found.trashPath;
+            }
+            const QString infoPath = findTrashInfoPath(trashed, path, canonical);
+
+            DeletedPhotoEntry entry;
+            entry.originalCanonicalPath = canonical;
+            entry.trashPath = QDir::cleanPath(trashed);
+            entry.trashInfoPath = infoPath;
+            entry.originalRow = r;
+            entry.savedEditParams = savedParams;
+            entry.savedUndoRatioStack = savedRatioStack;
+            entry.savedRatioIndex = savedRatio;
+            entry.wasPicked = wasPicked;
+            entry.wasSaved = wasSaved;
+            entry.savedState = savedState;
+            m_deletedPhotos.append(entry);
+            while (m_deletedPhotos.size() > 10)
+                m_deletedPhotos.removeFirst();
+
             if (m_savedStore.clearPath(path))
                 savedChanged = true;
         }
@@ -4065,8 +4316,12 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     }
     if (picksChanged)
         m_picksStore.save();
-    if (savedChanged)
-        scheduleSavedStoreSave();
+    if (savedChanged) {
+        // Deletion changes the persistent saved/overwritten marker; write it
+        // immediately so the JSON store is already consistent if restored.
+        m_savedStoreDirty = true;
+        flushSavedStore();
+    }
 
     if (activeRemoved) {
         // The active file is going away: drop its transient state without saving a session.
@@ -4076,13 +4331,13 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
         m_undoTimer->stop();
         m_gridTimer->stop();
         m_undoStack.clear();
-        m_params = cf::EditParams{};
-        m_lastCommittedParams = m_params;
+        m_undoRatioStack.clear();
         m_cropMode = false;
         m_pickMode = ImageCanvas::PickMode::None;
         m_straightenDragging = false;
         m_compareHeld = false;
         m_compareToggled = false;
+        clearActiveParamSlider();
         if (m_beforeBadge)
             m_beforeBadge->hide();
         if (m_renderTimer)
@@ -4101,9 +4356,7 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
         m_hasPreview = false;
         m_loadingFrame = false;
         ++m_loadSerial;
-        m_syncingUi = true;
-        syncControlsFromParams();
-        m_syncingUi = false;
+        applyParamsToUi(cf::EditParams{}, 0);
     } else {
         m_thumbTimer->stop();
         if (m_frame.ok)
@@ -4181,8 +4434,8 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     const int removedCount = removedNames.size();
     QString message;
     if (deleteSourceFiles) {
-        message = removedCount == 1 ? QStringLiteral("Moved \"%1\" + source file to Trash").arg(removedNames.first())
-                                    : QStringLiteral("Moved %1 photos + source files to Trash").arg(removedCount);
+        message = removedCount == 1 ? QStringLiteral("Moved to Trash · Ctrl+Z to undo")
+                                    : QStringLiteral("Moved %1 photos to Trash · Ctrl+Z to undo").arg(removedCount);
     } else {
         message = removedCount == 1 ? QStringLiteral("Removed \"%1\" from filmstrip (source file kept)").arg(removedNames.first())
                                     : QStringLiteral("Removed %1 photos from filmstrip (source files kept)").arg(removedCount);
@@ -4190,6 +4443,118 @@ void MainWindow::removePhotos(const QList<int>& rowsIn, bool deleteSourceFiles)
     if (!failedNames.isEmpty())
         message += QStringLiteral(" · failed: %1").arg(failedNames.join(QStringLiteral(", ")));
     showToast(message, failedNames.isEmpty() ? 3600 : 6000);
+}
+
+bool MainWindow::restoreLastDeletedPhoto()
+{
+    if (m_deletedPhotos.isEmpty()) {
+        showToast(QStringLiteral("Nothing to restore"), 1800);
+        return false;
+    }
+    DeletedPhotoEntry entry = m_deletedPhotos.takeLast();
+    const QString target = entry.originalCanonicalPath;
+    const QString fileName = QFileInfo(target).fileName();
+
+    if (entry.trashPath.isEmpty() || !QFileInfo::exists(entry.trashPath)) {
+        showToast(QStringLiteral("Cannot restore: file is no longer in Trash"), 3600);
+        return false;
+    }
+    if (QFileInfo::exists(target)) {
+        // Never overwrite an existing file; keep the entry so the user can
+        // resolve the conflict and try Ctrl+Z again.
+        m_deletedPhotos.append(entry);
+        showToast(QStringLiteral("Cannot restore: %1 already exists").arg(fileName), 3200);
+        return false;
+    }
+    const QString parentDir = QFileInfo(target).absolutePath();
+    if (!QDir().mkpath(parentDir)) {
+        m_deletedPhotos.append(entry);
+        showToast(QStringLiteral("Cannot restore %1").arg(fileName), 3200);
+        return false;
+    }
+    // Locate the paired .trashinfo before moving the file out of Trash (the
+    // fallback searches by Path= among trash files).
+    QString infoPath = entry.trashInfoPath;
+    if (infoPath.isEmpty() || !QFileInfo::exists(infoPath))
+        infoPath = findTrashInfoPath(entry.trashPath, target, target);
+
+    bool moved = QFile::rename(entry.trashPath, target);
+    if (!moved && QFile::copy(entry.trashPath, target)) {
+        moved = true;
+        QFile::remove(entry.trashPath);
+    }
+    if (!moved) {
+        m_deletedPhotos.append(entry);
+        showToast(QStringLiteral("Cannot restore %1").arg(fileName), 3200);
+        return false;
+    }
+
+    // Remove the paired Freedesktop .trashinfo metadata file.
+    if (!infoPath.isEmpty())
+        QFile::remove(infoPath);
+
+    // Restore the session edit parameters, pick and saved state.
+    storeSessionForPath(target, entry.savedEditParams, entry.savedEditParams, {}, {},
+                        entry.savedRatioIndex);
+    if (entry.wasPicked) {
+        m_picksStore.setPicked(target, true);
+        m_picksStore.save();
+    }
+    if (entry.wasSaved) {
+        m_savedStore.markSaved(target, entry.savedState == QLatin1String("overwritten"));
+        m_savedStore.save();
+        m_savedStoreDirty = false;
+    }
+
+    // Insert back into sorted TABLE / Filmstrip order.
+    bool present = false;
+    for (const QString& raw : m_files) {
+        if (QFileInfo(raw).absoluteFilePath() == target
+            || sessionKeyForPath(raw) == sessionKeyForPath(target)) {
+            present = true;
+            break;
+        }
+    }
+    if (!present)
+        m_files.append(target);
+    m_files = cf::sortImageFiles(m_files);
+    int restoredRow = -1;
+    for (int i = 0; i < m_files.size(); ++i) {
+        if (QFileInfo(m_files.at(i)).absoluteFilePath() == target
+            || sessionKeyForPath(m_files.at(i)) == sessionKeyForPath(target)) {
+            restoredRow = i;
+            break;
+        }
+    }
+    if (restoredRow < 0)
+        restoredRow = 0;
+
+    if (m_contactSheet && m_contactSheet->filterMode() == ContactSheetWidget::FilterMode::Picks
+        && !m_picksStore.isPicked(target)) {
+        setTableFilter(ContactSheetWidget::FilterMode::All);
+    }
+    m_currentIndex = restoredRow;
+    recomputeTableEditedPaths();
+    if (m_filmstrip)
+        m_filmstrip->setFiles(m_files, restoredRow);
+    if (m_contactSheet) {
+        m_contactSheet->setItems(buildContactSheetItems(), restoredRow);
+        m_contactSheet->setCurrentRow(restoredRow, true);
+    }
+    refreshFilmstripPicks();
+    refreshSavedUi();
+    showFrame(restoredRow);
+    updatePicksUi();
+    refreshSavedUi();
+    updateTableHeader();
+    updateTableSideInfo();
+    if (m_contactSheet)
+        m_contactSheet->setCurrentRow(restoredRow, true);
+    if (m_mode == AppMode::Table && m_contactSheet)
+        m_contactSheet->setFocus(Qt::OtherFocusReason);
+    noteActivity();
+    showToast(QStringLiteral("Restored %1").arg(fileName), 2200);
+    return true;
 }
 
 void MainWindow::saveSelectedCopies(const QList<int>& rowsIn)
@@ -4886,10 +5251,18 @@ void MainWindow::commitPendingUndo()
     }
     if (m_params != m_lastCommittedParams) {
         m_undoStack.append(m_lastCommittedParams);
+        m_undoRatioStack.append(m_lastCommittedRatio);
         while (m_undoStack.size() > kUndoLimit)
             m_undoStack.removeFirst();
+        while (m_undoRatioStack.size() > kUndoLimit)
+            m_undoRatioStack.removeFirst();
         m_lastCommittedParams = m_params;
     }
+    while (m_undoRatioStack.size() < m_undoStack.size())
+        m_undoRatioStack.prepend(-1);
+    while (m_undoRatioStack.size() > m_undoStack.size())
+        m_undoRatioStack.removeFirst();
+    syncActiveEditState();
 }
 
 void MainWindow::pushDiscreteUndo()
@@ -4898,8 +5271,11 @@ void MainWindow::pushDiscreteUndo()
     if (!m_frame.ok)
         return;
     m_undoStack.append(m_params);
+    m_undoRatioStack.append(m_lastCommittedRatio);
     while (m_undoStack.size() > kUndoLimit)
         m_undoStack.removeFirst();
+    while (m_undoRatioStack.size() > kUndoLimit)
+        m_undoRatioStack.removeFirst();
     m_lastCommittedParams = m_params;
 }
 
@@ -4925,14 +5301,16 @@ void MainWindow::undo()
     m_straightenDragging = false;
 
     const cf::EditParams prev = m_undoStack.takeLast();
-    m_params = prev;
-    m_lastCommittedParams = prev;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    int prevRatio = -1;
+    if (!m_undoRatioStack.isEmpty())
+        prevRatio = m_undoRatioStack.takeLast();
+    if (prevRatio < 0)
+        prevRatio = committedRatioIndexFor(prev);
+    applyParamsToUi(prev, prevRatio);
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
+    updateActiveThumbnailNow();
     showToast(QStringLiteral("Undo"), 1600);
 }
 
@@ -4953,8 +5331,14 @@ void MainWindow::undoTableCurrent()
         return;
     }
     const cf::EditParams prev = it->undoStack.takeLast();
+    int prevRatio = -1;
+    if (!it->undoRatioStack.isEmpty())
+        prevRatio = it->undoRatioStack.takeLast();
+    if (prevRatio < 0)
+        prevRatio = committedRatioIndexFor(prev);
     it->params = prev;
     it->lastCommitted = prev;
+    it->ratioIndex = std::clamp(prevRatio, 0, 6);
     if (prev == cf::EditParams{}) {
         m_sessionEdits.remove(editKey);
         if (it->undoStack.isEmpty() && it->ratioIndex <= 0)
@@ -4992,14 +5376,11 @@ void MainWindow::resetAll()
     }
     pushDiscreteUndo();
     m_params = cf::EditParams{};
-    m_lastCommittedParams = m_params;
     m_pickMode = ImageCanvas::PickMode::None;
     m_canvas->setPickMode(ImageCanvas::PickMode::None);
     m_gridTimer->stop();
     m_straightenDragging = false;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params, 0);
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
@@ -5008,9 +5389,41 @@ void MainWindow::resetAll()
     showToast(QStringLiteral("All edits reset"), 2000);
 }
 
-void MainWindow::syncControlsFromParams()
+void MainWindow::applyParamsToUi(const cf::EditParams& params, int ratioIndex)
 {
-    // Called with m_syncingUi == true by all callers.
+    // Single UI application path used by frame load, Copy/Paste, Undo and
+    // session restore: sliders + value labels, DAIDO toggle/filter, Crop
+    // aspect/rect, Angle, dirty dots / reset glyphs. Callers then render the
+    // preview/full-res ROI and histogram from the same canonical params.
+    const bool prevSyncing = m_syncingUi;
+    m_syncingUi = true;
+    m_params = params;
+    m_lastCommittedParams = params;
+    const int ratio = ratioIndex >= 0 ? std::clamp(ratioIndex, 0, 6)
+                                      : committedRatioIndexFor(params);
+    m_lastCommittedRatio = ratio;
+    if (m_undoTimer)
+        m_undoTimer->stop();
+    syncControlsFromParams(ratio);
+    if (params.bw) {
+        if (m_presetsSection)
+            m_presetsSection->setExpanded(true);
+        if (m_daidoSection)
+            m_daidoSection->setExpanded(true);
+    }
+    if (m_canvas) {
+        if (m_cropMode)
+            m_canvas->setCropMode(true, params.crop);
+        else
+            m_canvas->setCropRectNormalized(params.crop);
+    }
+    updateSectionIndicators();
+    m_syncingUi = prevSyncing;
+}
+
+void MainWindow::syncControlsFromParams(int ratioIndex)
+{
+    // Called with m_syncingUi == true by applyParamsToUi / legacy callers.
     auto setSlider = [this](ParamSlider* s, int v) {
         if (!s)
             return;
@@ -5050,20 +5463,59 @@ void MainWindow::syncControlsFromParams()
         const QSignalBlocker b(m_filterCombo);
         m_filterCombo->setCurrentIndex(std::clamp(m_params.bwFilter, 0, 2));
     }
+    const int ratio = ratioIndex >= 0 ? std::clamp(ratioIndex, 0, 6) : committedRatioIndex();
     if (m_cropRatioCombo) {
         const QSignalBlocker b(m_cropRatioCombo);
-        m_cropRatioCombo->setCurrentIndex(committedRatioIndex());
+        m_cropRatioCombo->setCurrentIndex(ratio);
     }
     if (m_canvas)
-        m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo ? m_cropRatioCombo->currentIndex() : 0));
+        m_canvas->setCropAspect(aspectForRatio(ratio));
 }
 
 void MainWindow::syncCropRatioFromParams()
 {
     if (!m_cropRatioCombo)
         return;
+    const int ratio = committedRatioIndex();
+    m_lastCommittedRatio = ratio;
     const QSignalBlocker b(m_cropRatioCombo);
-    m_cropRatioCombo->setCurrentIndex(committedRatioIndex());
+    m_cropRatioCombo->setCurrentIndex(ratio);
+}
+
+void MainWindow::setActiveParamSlider(ParamSlider* slider)
+{
+    if (!slider) {
+        clearActiveParamSlider();
+        return;
+    }
+    if (m_activeSlider != slider) {
+        if (m_activeSlider)
+            m_activeSlider->setActive(false);
+        m_activeSlider = slider;
+    }
+    slider->setActive(true);
+}
+
+void MainWindow::clearActiveParamSlider()
+{
+    if (!m_activeSlider)
+        return;
+    ParamSlider* old = m_activeSlider;
+    m_activeSlider = nullptr;
+    old->setActive(false);
+}
+
+bool MainWindow::nudgeActiveParamSlider(int delta)
+{
+    if (!m_frame.ok || !m_activeSlider || !m_activeSlider->isEnabled())
+        return false;
+    if (m_cropMode && m_activeSlider == m_straighten)
+        return false;
+    const int cur = m_activeSlider->value();
+    const int next = std::clamp(cur + delta, m_activeSlider->minimum(), m_activeSlider->maximum());
+    if (next != cur)
+        m_activeSlider->setValue(next);
+    return true;
 }
 
 // ===========================================================================
@@ -5122,9 +5574,20 @@ double MainWindow::aspectForRatio(int comboIndex) const
 
 int MainWindow::committedRatioIndex() const
 {
-    if (!m_frame.ok || cropIsFull(m_params.crop))
+    return committedRatioIndexFor(m_params);
+}
+
+int MainWindow::committedRatioIndexFor(const cf::EditParams& params) const
+{
+    if (!m_frame.ok || cropIsFull(params.crop))
         return 0; // full frame -> Free
-    const double cropAspect = (m_params.crop.width() * currentGeometryAspect()) / m_params.crop.height();
+    double imgAspect = 1.0;
+    if (m_frame.originalWidth > 0.0 && m_frame.originalHeight > 0.0) {
+        const double w = m_frame.originalWidth;
+        const double h = m_frame.originalHeight;
+        imgAspect = (params.quarterTurns % 2 == 0) ? (w / h) : (h / w);
+    }
+    const double cropAspect = (params.crop.width() * imgAspect) / params.crop.height();
     const double candidates[] = {4.0 / 3.0, 3.0 / 2.0, 16.0 / 9.0, 1.0, 4.0 / 5.0};
     const int indices[] = {2, 3, 4, 5, 6};
     for (int i = 0; i < 5; ++i) {
@@ -5132,6 +5595,13 @@ int MainWindow::committedRatioIndex() const
             return indices[i];
     }
     return 0;
+}
+
+int MainWindow::currentRatioIndex() const
+{
+    if (m_cropRatioCombo && m_cropRatioCombo->currentIndex() >= 0)
+        return std::clamp(m_cropRatioCombo->currentIndex(), 0, 6);
+    return committedRatioIndex();
 }
 
 // ===========================================================================
@@ -5154,10 +5624,7 @@ void MainWindow::autoLevels()
     pushDiscreteUndo();
     m_params.blackPoint = b;
     m_params.whitePoint = w;
-    m_lastCommittedParams = m_params;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params);
     rebuildImage(false);
     updateActionStates();
     showToast(QStringLiteral("Auto levels · black %1 · white %2").arg(b).arg(w), 2200);
@@ -5179,10 +5646,7 @@ void MainWindow::autoWhiteBalance()
     pushDiscreteUndo();
     m_params.temp = t;
     m_params.tint = ti;
-    m_lastCommittedParams = m_params;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params);
     rebuildImage(false);
     updateActionStates();
     showToast(QStringLiteral("Auto WB · temp %1 · tint %2").arg(signedInt(t), signedInt(ti)), 2200);
@@ -5247,10 +5711,7 @@ void MainWindow::onColorPicked(const QColor& /*displayed*/, double nx, double ny
             pushDiscreteUndo();
             m_params.temp = t;
             m_params.tint = ti;
-            m_lastCommittedParams = m_params;
-            m_syncingUi = true;
-            syncControlsFromParams();
-            m_syncingUi = false;
+            applyParamsToUi(m_params);
             rebuildImage(false);
             showToast(QStringLiteral("White balance picked · temp %1 · tint %2").arg(signedInt(t), signedInt(ti)), 2200);
         }
@@ -5265,7 +5726,6 @@ void MainWindow::onColorPicked(const QColor& /*displayed*/, double nx, double ny
             }
             pushDiscreteUndo();
             m_params.blackPoint = val;
-            m_lastCommittedParams = m_params;
             showToast(QStringLiteral("Black point set to %1").arg(val), 2000);
         } else {
             val = std::clamp(val, std::min(100, m_params.blackPoint + 5), 100);
@@ -5275,12 +5735,9 @@ void MainWindow::onColorPicked(const QColor& /*displayed*/, double nx, double ny
             }
             pushDiscreteUndo();
             m_params.whitePoint = val;
-            m_lastCommittedParams = m_params;
             showToast(QStringLiteral("White point set to %1").arg(val), 2000);
         }
-        m_syncingUi = true;
-        syncControlsFromParams();
-        m_syncingUi = false;
+        applyParamsToUi(m_params);
         rebuildImage(false);
     }
     updateActionStates();
@@ -5301,10 +5758,14 @@ void MainWindow::enterCropMode()
     m_straightenDragging = false;
 
     m_cropMode = true;
+    // Render the uncropped geometry first so the canvas document size is the
+    // full (possibly rotated) frame before restoring the stored crop rect and
+    // aspect. Otherwise a previously cropped document size makes setCropAspect
+    // refit and discard the committed crop rectangle.
+    rebuildImage(true);
     m_canvas->setCropMode(true, m_params.crop);
     if (m_cropRatioCombo)
         m_canvas->setCropAspect(aspectForRatio(m_cropRatioCombo->currentIndex()));
-    rebuildImage(true);
     updateInfoBar();
     updateActionStates();
     if (m_cropSection)
@@ -5321,6 +5782,7 @@ void MainWindow::exitCropMode(bool apply)
     m_canvas->setCropMode(false);
     m_canvas->setGridVisible(false);
 
+    const int previousRatio = m_lastCommittedRatio;
     if (apply) {
         const QRectF sanitized = sanitizedCrop(newCrop);
         if (sanitized != m_params.crop) {
@@ -5330,9 +5792,10 @@ void MainWindow::exitCropMode(bool apply)
             showToast(QStringLiteral("Crop applied"), 1800);
         }
     }
-    // Normal browsing always restores the committed crop as the active frame.
-    m_canvas->setCropAspect(0.0);
-    syncCropRatioFromParams();
+    // Normal browsing always restores the committed crop/aspect as the active frame.
+    applyParamsToUi(m_params, apply ? currentRatioIndex() : previousRatio);
+    if (apply)
+        m_lastCommittedRatio = currentRatioIndex();
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
@@ -5381,8 +5844,7 @@ void MainWindow::onCropResetClicked()
     }
     pushDiscreteUndo();
     m_params.crop = QRectF(0.0, 0.0, 1.0, 1.0);
-    m_lastCommittedParams = m_params;
-    syncCropRatioFromParams();
+    applyParamsToUi(m_params, 0);
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
@@ -5402,8 +5864,7 @@ void MainWindow::rotateQuarter(int direction)
     pushDiscreteUndo();
     m_params.quarterTurns = (m_params.quarterTurns + step) % 4;
     m_params.crop = cf::ImagePipeline::rotatedCrop(m_params.crop, direction >= 0 ? 1 : -1);
-    m_lastCommittedParams = m_params;
-    syncCropRatioFromParams();
+    applyParamsToUi(m_params);
     rebuildImage(true);
     updateInfoBar();
     updateActionStates();
@@ -5438,10 +5899,7 @@ void MainWindow::onLevelPicked(const QPointF& startNorm, const QPointF& endNorm,
 
     pushDiscreteUndo();
     m_params.straighten = target;
-    m_lastCommittedParams = m_params;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params);
     if (!m_cropMode) {
         m_canvas->setGridVisible(true);
         m_gridTimer->start(900);
@@ -5461,19 +5919,14 @@ void MainWindow::onBwToggled(bool checked)
         return;
     pushDiscreteUndo();
     m_params.bw = checked;
-    m_lastCommittedParams = m_params;
     // DAIDO lives inside PRESETS. Switching it on reveals both the preset
     // group and its parameter card; switching it off tucks the sliders away
     // while leaving the PRESETS group open (no visual jump).
-    if (m_presetsSection) {
-        if (checked) {
-            m_presetsSection->setExpanded(true);
-            if (m_daidoSection)
-                m_daidoSection->setExpanded(true);
-        } else if (m_daidoSection) {
-            m_daidoSection->setExpanded(false);
-        }
-    }
+    applyParamsToUi(m_params);
+    if (m_daidoSection)
+        m_daidoSection->setExpanded(checked);
+    if (m_presetsSection && checked)
+        m_presetsSection->setExpanded(true);
     rebuildImage(false);
     updateActionStates();
     if (checked)
@@ -5498,10 +5951,7 @@ void MainWindow::resetDaidoPreset()
     m_params.bwGrain = def.bwGrain;
     m_params.bwGrainSize = def.bwGrainSize;
     m_params.bwFilter = def.bwFilter;
-    m_lastCommittedParams = m_params;
-    m_syncingUi = true;
-    syncControlsFromParams();
-    m_syncingUi = false;
+    applyParamsToUi(m_params);
     rebuildImage(false);
     updateActionStates();
     showToast(QStringLiteral("DAIDO preset restored"), 1800);
@@ -5615,7 +6065,9 @@ void MainWindow::openPrintDialog()
         }
         commitPendingUndo();
         path = QFileInfo(m_frame.path).absoluteFilePath();
-        params = m_params;
+        // Read from the canonical-path store so Print always agrees with the
+        // render, histogram and DEVELOP widgets.
+        params = paramsForPath(path);
     }
     PrintDialog dlg(path, params, this);
     dlg.exec();
@@ -6137,6 +6589,8 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             QWidget* w = qobject_cast<QWidget*>(watched);
             const bool canvasEvent = m_canvas && w
                 && (w == m_canvas || m_canvas->isAncestorOf(w));
+            if (canvasEvent)
+                clearActiveParamSlider();
             if (!canvasEvent && handleWindowResizePress(event))
                 return true;
         }
@@ -6146,6 +6600,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     if (type != QEvent::KeyPress && type != QEvent::KeyRelease)
         return QMainWindow::eventFilter(watched, event);
     if (QApplication::activeWindow() != this || QApplication::activeModalWidget() || QApplication::activePopupWidget())
+        return QMainWindow::eventFilter(watched, event);
+    // While the inline slider value editor (or any text field) has focus all
+    // global/single-letter shortcuts including Space, Backspace and Delete
+    // must stay with the text input.
+    if (isTextInput(QApplication::focusWidget()))
         return QMainWindow::eventFilter(watched, event);
 
     auto* ke = static_cast<QKeyEvent*>(event);
@@ -6228,11 +6687,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
             exportAs();
             return true;
         }
-        if (key == Qt::Key_Z && !shift) {
-            if (m_mode == AppMode::Develop)
+        if (keyMatchesWithCyrillic(ke, Qt::Key_Z, 0x044F, 0x042F) && !shift) {
+            if (m_mode == AppMode::Develop) {
                 undo();
-            else if (m_mode == AppMode::Table)
-                undoTableCurrent();
+            } else if (m_mode == AppMode::Table) {
+                if (!m_deletedPhotos.isEmpty())
+                    restoreLastDeletedPhoto();
+                else
+                    undoTableCurrent();
+            }
             return true;
         }
         return QMainWindow::eventFilter(watched, event);
@@ -6240,9 +6703,15 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     if (ctrl || alt || meta)
         return QMainWindow::eventFilter(watched, event);
 
-    // Do not steal typing from the quality spin box or other text inputs.
-    if (isTextInput(QApplication::focusWidget()))
-        return QMainWindow::eventFilter(watched, event);
+    // Active DEVELOP slider nudge: + / = / Numpad + and - / Numpad -.
+    // Shift multiplies the step (Angle: 0.1° normal, 1.0° shifted).
+    if (m_mode == AppMode::Develop && m_activeSlider && m_activeSlider->isEnabled()
+        && (isPlusNudgeKey(ke) || isMinusNudgeKey(ke))) {
+        const int step = shift ? m_activeSlider->shiftNudgeStep() : 1;
+        const int direction = isPlusNudgeKey(ke) ? +1 : -1;
+        if (nudgeActiveParamSlider(direction * step))
+            return true;
+    }
 
     if (m_mode == AppMode::Table) {
         if (!m_contactSheet)
@@ -6330,6 +6799,14 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         if (key == Qt::Key_D && !shift) {
             if (m_contactSheet->currentRow() >= 0)
                 setMode(AppMode::Develop);
+            return true;
+        }
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+            if (autoRepeat)
+                return true;
+            const int row = m_contactSheet->currentRow();
+            if (row >= 0)
+                openInDevelop(row);
             return true;
         }
         if (key == Qt::Key_G && !shift)

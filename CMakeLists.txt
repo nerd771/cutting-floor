@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(cutting-floor VERSION 1.10.1 LANGUAGES CXX)
+project(cutting-floor VERSION 1.11.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -141,4 +141,11 @@ if(BUILD_TESTING)
     target_compile_options(cutting-floor-touch-tests PRIVATE -Wall -Wextra)
     add_test(NAME touch COMMAND cutting-floor-touch-tests)
     set_tests_properties(touch PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    add_executable(cutting-floor-ui-tests tests/test_ui.cpp)
+    target_include_directories(cutting-floor-ui-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(cutting-floor-ui-tests PRIVATE cf_ui Qt6::Test)
+    target_compile_options(cutting-floor-ui-tests PRIVATE -Wall -Wextra)
+    add_test(NAME ui COMMAND cutting-floor-ui-tests)
+    set_tests_properties(ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

@@ -258,6 +258,15 @@ QLabel#valueLabel {
     font-size: 9pt;
 }
 
+/* Active slider row: subtle Kodak Yellow accent. */
+QLabel#paramLabel[active="true"] {
+    color: #FFD45C;
+}
+
+QLabel#valueLabel[active="true"] {
+    color: #FFB800;
+}
+
 QLabel#badge {
     background-color: #F0F0F0;
     color: #111111;

@@ -1938,7 +1938,8 @@ bool isDngPath(const QString& path)
 QStringList supportedSuffixes()
 {
     return {QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
-            QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("dng")};
+            QStringLiteral("webp"), QStringLiteral("bmp"), QStringLiteral("dng"),
+            QStringLiteral("tif"), QStringLiteral("tiff")};
 }
 
 } // namespace ImageIO

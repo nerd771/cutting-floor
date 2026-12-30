@@ -1727,7 +1727,7 @@ static void testIoHelpers()
     CHECK(!IO::isJpegPath(""));
 
     const QStringList suffixes = IO::supportedSuffixes();
-    CHECK(suffixes == QStringList({"jpg", "jpeg", "png", "webp", "bmp", "dng"}));
+    CHECK(suffixes == QStringList({"jpg", "jpeg", "png", "webp", "bmp", "dng", "tif", "tiff"}));
     CHECK(IO::isDngPath("a.dng"));
     CHECK(IO::isDngPath("a.DNG"));
     CHECK(!IO::isDngPath("a.jpg"));
