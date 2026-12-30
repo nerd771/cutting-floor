@@ -1,9 +1,9 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        2.0
+Version:        1.9.2
 Release:        1%{?dist}
-Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, 1-sheet calibration, bold 35 mm TABLE film and DAIDO
+Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, 1-sheet calibration, 35 mm TABLE film and DAIDO
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/nerd771/cutting-floor
@@ -149,6 +149,17 @@ incomplete last row while leaving clean black table to the right. The
 sprocket band is rendered once into a small DPR-aware QPixmap cache keyed by
 strip width / COLS / devicePixelRatio and blitted with drawPixmap per row,
 so scrolling keeps 60 FPS and idle stays at 0.0-0.2% CPU.
+Cutting Floor 1.9.2 refines the TABLE contact sheet: the film-slot aspect is
+derived asynchronously from the folder's decoded frames (4:3 default, 3:2 when
+3:2 is the majority) so 4:3 Ricoh GX100/F828 frames fill the slot width with no
+black side bars, while other-aspect/portrait frames sit directly on the #161616
+film body; the 1 px frame, white focus brackets and red Pick wax ring hug the
+actual imageRect. Frame gaps are 14/12/10/8 px for COLS 4/5/6/8 with a 1 px
+#262626 divider, 4 px text insets, per-frame clipRect metadata, >=8 px between
+frame number and middle-elided filename, CF 400 only on COLS 4/5, 3 px vertical
+air and 8 px black row gaps. Perforation is calmer: 16/15 px cached bands, 8x10
+(or 7x9) rounded holes at ~2.35x pitch, #2C2C2C fill, #1F1F1F outline and
+#2E2E2E/#2C2C2C edges.
 Cutting Floor 2.0 adds a compact Print module for Canon SELPHY CP-200
 (04a9:307c) and CP740 (04a9:3171) with an embedded direct USB backend
 (libusb-1.0 + selphy_print canonselphy protocol: 12-byte init + 3 x
@@ -204,6 +215,30 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.9.2-1
+- Fix TABLE contact-sheet geometry: film-slot aspect is chosen from the
+  folder's decoded frames (4:3 default, 3:2 when 3:2 is the clear majority)
+  so 4:3 Ricoh GX100/F828 photos fill the frame width without black side
+  bars; non-matching/portrait/rotated frames sit directly on the #161616
+  film body (no black backing rectangle); frame, white focus brackets and
+  wax Pick ring now hug the actual imageRect (1-2 px clearance)
+- Separate neighbouring frames/text: frameGap 14/12/10/8 px for COLS
+  4/5/6/8 with a subtle 1 px #262626 divider in the middle; textPadX 4 px
+  and per-frame clipRect for upper/lower metadata; >=8 px between frame
+  number and Qt::ElideMiddle filename; CF 400 shown only for COLS 4/5
+  when >=12 px clearance remains (removed for COLS 6/8); 3 px vertical air
+  above/below photos; row gap 8 px #000000
+- Calm realistic 35 mm perforation: body #161616, edges #2E2E2E/#2C2C2C,
+  sprocket bands 16 px (15 px COLS 8), holes 8x10 px (7x9 px COLS 8),
+  radius 2 px, pitch ~2.35x hole width, fill #2C2C2C with #1F1F1F outline
+  (no bright highlight), still cached per width/COLS/DPR in QPixmap;
+  incomplete last row still truncated with clean #2E2E2E vertical cut
+- Verify on real December folder (44 Ricoh GX100 4:3 photos incl _edited):
+  COLS 4/5/6/8, Color/BW Sheet, rotated/portrait frame, no black bars, no
+  text overlap; preserve Print/SELPHY, DNG/libraw_r, DEVELOP, Clarity, EV,
+  Kodak #FFB800, Hold Space, R/К, Backspace, ?-help, IFUNC 16/48, idle
+  0.0-0.2% CPU, malloc_trim and 1.9.1/2.0 features; tests 2215/648/207
+
 * Wed Dec 30 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 2.0-1
 - Add Print module (Ctrl+P / bold Overwrite-styled Print button left of ? on
   TABLE, Qt::NoFocus) for Canon SELPHY CP-200 (04a9:307c) and CP740

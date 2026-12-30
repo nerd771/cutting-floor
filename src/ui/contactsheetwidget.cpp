@@ -46,13 +46,14 @@ constexpr int kPadTop = 18;
 constexpr int kPadBottom = 18;
 // Film strip geometry (logical px; tuned so 3+ complete rows fit at 1920x1080
 // for COLS 5/6 while COLS 8 stays compact).
-constexpr int kRowGap = 7;          // pure #000000 table between strips
-constexpr int kSideMargin = 3;      // 3 px per cell => 6 px between gates
-constexpr int kFilmEdge = 1;        // crisp top/bottom/side strip edges
+constexpr int kRowGap = 8;          // pure #000000 table between strips
+constexpr int kFilmEdge = 1;        // understated 1 px strip edges
 constexpr int kIndexLine = 17;      // upper metadata band
-constexpr int kGateGap = 2;
+// Vertical breathing room between perforation, metadata text and photo edge.
+constexpr int kGateGap = 3;
+constexpr int kRebateGap = 3;
 constexpr int kRebateLine = 17;     // lower metadata band
-constexpr int kSprocketHoleHeight = 8;
+constexpr int kTextPadX = 4;        // text inset from photo/content edges
 
 constexpr int kDefaultColumns = 5;
 constexpr int kColumnOptions[4] = {4, 5, 6, 8};
@@ -105,33 +106,45 @@ int snapColumns(int columns)
     return 8;
 }
 
-int perfBandHeightForColumns(int columns)
+int frameGapForColumns(int columns)
 {
     switch (columns) {
-    case 4: return 15;
-    case 5: return 14;
-    case 6: return 13;
-    default: return 11; // 8 columns compact
+    case 4: return 14;
+    case 5: return 12;
+    case 6: return 10;
+    default: return 8;
     }
 }
 
-int sprocketHolesPerCell(int columns)
+int perfBandHeightForColumns(int columns)
 {
-    switch (columns) {
-    case 4: return 8;
-    case 5: return 7;
-    case 6: return 6;
-    default: return 6;
-    }
+    return columns >= 8 ? 15 : 16;
 }
 
 int sprocketHoleWidth(int columns)
 {
-    if (columns >= 8)
-        return 9;
-    if (columns == 6)
-        return 10;
-    return 11;
+    return columns >= 8 ? 7 : 8;
+}
+
+int sprocketHoleHeight(int columns)
+{
+    return columns >= 8 ? 9 : 10;
+}
+
+// Coarse aspect class for the folder's film-slot preference: 1 = 4:3,
+// 2 = 3:2, 0 = unknown/extreme. Portrait images keep the same long/short ratio.
+int aspectClassForSize(int width, int height)
+{
+    if (width <= 0 || height <= 0)
+        return 0;
+    const double longSide = std::max(width, height);
+    const double shortSide = std::min(width, height);
+    if (shortSide <= 0.0)
+        return 0;
+    const double ratio = longSide / shortSide;
+    if (ratio < 1.15 || ratio > 2.1)
+        return 0;
+    return ratio <= 1.40 ? 1 : 2;
 }
 
 QFont makeMonoFont(int pixelSize, QFont::Weight weight)
@@ -557,6 +570,10 @@ struct ContactSheetImpl {
     int currentRow = -1;
     int hoverRow = -1;
     int columns = kDefaultColumns;
+    // Preferred film-slot aspect chosen asynchronously from decoded frames
+    // (4:3 default; switches to 3:2 only when 3:2 is the clear folder majority).
+    double slotAspect = 4.0 / 3.0;
+    QHash<QString, int> aspectByKey;
     ContactSheetWidget::FilterMode filterMode = ContactSheetWidget::FilterMode::All;
     ContactSheetWidget::SheetMode sheetMode = ContactSheetWidget::SheetMode::Color;
 
@@ -565,7 +582,7 @@ struct ContactSheetImpl {
     int stripWidth = 0;
     int gateH = 1;
     int stripH = 2 * kFilmEdge + 2 * perfBandHeightForColumns(kDefaultColumns)
-                 + kIndexLine + kGateGap + 1 + kRebateLine;
+                 + kIndexLine + kGateGap + 1 + kRebateGap + kRebateLine;
     int rowPitch = stripH + kRowGap;
 
     // Cached sprocket strip for the current width / COLS / DPR. Regenerated
@@ -738,6 +755,52 @@ struct ContactSheetImpl {
         width = std::max(1, right - left);
     }
 
+    void cellContentBounds(int column, int& left, int& width) const
+    {
+        int slotLeft = 0;
+        int slotW = 1;
+        cellBounds(column, slotLeft, slotW);
+        const int gap = frameGapForColumns(columns);
+        left = slotLeft + gap / 2;
+        width = std::max(1, slotW - gap);
+    }
+
+    void recomputeSlotAspect(bool allowRelayout)
+    {
+        int c43 = 0;
+        int c32 = 0;
+        for (const QString& k : keys) {
+            const int cls = aspectByKey.value(k, 0);
+            if (cls == 1)
+                ++c43;
+            else if (cls == 2)
+                ++c32;
+        }
+        // Wait for a tiny batch of decoded frames so a single mixed-aspect
+        // frame cannot flip the whole sheet while the first row is loading.
+        if (c43 + c32 < 3)
+            return;
+        const double want = c32 > c43 ? 1.5 : 4.0 / 3.0;
+        if (std::abs(want - slotAspect) <= 1e-6)
+            return;
+        slotAspect = want;
+        if (allowRelayout) {
+            updateLayout();
+            if (previewActive)
+                previewBackdropDirty = true;
+            q->viewport()->update();
+        }
+    }
+
+    void recordItemAspect(const QString& key, int fullWidth, int fullHeight)
+    {
+        const int cls = aspectClassForSize(fullWidth, fullHeight);
+        if (cls == 0 || aspectByKey.value(key, 0) == cls)
+            return;
+        aspectByKey.insert(key, cls);
+        recomputeSlotAspect(true);
+    }
+
     void updateLayout()
     {
         if (inUpdateLayout)
@@ -750,10 +813,10 @@ struct ContactSheetImpl {
             stripX = kPadX;
             stripWidth = std::max(0, vw - 2 * kPadX);
             const int baseCellW = columns > 0 ? stripWidth / columns : stripWidth;
-            const int baseGateW = std::max(1, baseCellW - 2 * kSideMargin);
-            gateH = std::max(1, static_cast<int>(std::lround(baseGateW * (2.0 / 3.0))));
+            const int baseGateW = std::max(1, baseCellW - frameGapForColumns(columns));
+            gateH = std::max(1, static_cast<int>(std::lround(baseGateW / slotAspect)));
             const int perfH = perfHeight();
-            stripH = 2 * kFilmEdge + 2 * perfH + kIndexLine + kGateGap + gateH + kRebateLine;
+            stripH = 2 * kFilmEdge + 2 * perfH + kIndexLine + kGateGap + gateH + kRebateGap + kRebateLine;
             rowPitch = stripH + kRowGap;
 
             const int rows = rowCount();
@@ -972,6 +1035,7 @@ struct ContactSheetImpl {
                              + static_cast<qint64>(entry->bw.sizeInBytes());
         entry->costKb = static_cast<int>(bytes / 1024) + 1;
         insertEntry(entry);
+        recordItemAspect(key, entry->fullWidth, entry->fullHeight);
     }
 
     void storeFailure(const QString& key, const QString& error)
@@ -1112,6 +1176,7 @@ struct ContactSheetImpl {
                 cache.erase(cit);
             }
             requestedKeys.remove(key);
+            aspectByKey.remove(key);
             QStringList pkeys;
             for (auto it = previewCache.constBegin(); it != previewCache.constEnd(); ++it) {
                 if (it.key().startsWith(key + QLatin1Char('|')))
@@ -1850,27 +1915,23 @@ struct ContactSheetImpl {
         pp.setRenderHint(QPainter::Antialiasing, true);
         pp.fillRect(QRect(0, 0, w, h), QColor(0x16, 0x16, 0x16));
 
+        // Calm, classic 35 mm sprocket rhythm: modest rounded holes with a
+        // pitch ~2.35x hole width (about 43% opening, 57% solid film).
         const int holeW = sprocketHoleWidth(columns);
-        const int holeH = kSprocketHoleHeight;
-        const int holeY = (h - holeH) / 2;
-        const int holes = sprocketHolesPerCell(columns);
-        const QColor holeFill(0x48, 0x48, 0x48);
-        const QColor holeBorder(0x2A, 0x2A, 0x2A);
-        const QColor holeHighlight(0x5A, 0x5A, 0x5A);
-        for (int c = 0; c < columns; ++c) {
-            int left = 0;
-            int width = 0;
-            cellBounds(c, left, width);
-            for (int k = 0; k < holes; ++k) {
-                const double cx = left + (k + 0.5) * width / static_cast<double>(holes);
-                const int x = qRound(cx - holeW / 2.0);
-                const QRectF hole(x + 0.5, holeY + 0.5, holeW - 1.0, holeH - 1.0);
-                pp.setPen(QPen(holeBorder, 1.0));
-                pp.setBrush(holeFill);
-                pp.drawRoundedRect(hole, 2.0, 2.0);
-                if (holeW > 4)
-                    pp.fillRect(QRect(x + 2, holeY + 1, holeW - 4, 1), holeHighlight);
-            }
+        const int holeH = sprocketHoleHeight(columns);
+        const int holeY = qRound((h - holeH) / 2.0);
+        const double desiredPitch = holeW * 2.35;
+        const int holeCount = std::max(1, qRound(static_cast<double>(w) / desiredPitch));
+        const double step = static_cast<double>(w) / static_cast<double>(holeCount);
+        const QColor holeFill(0x2C, 0x2C, 0x2C);
+        const QColor holeBorder(0x1F, 0x1F, 0x1F);
+        for (int i = 0; i < holeCount; ++i) {
+            const double cx = (i + 0.5) * step;
+            const int x = qRound(cx - holeW / 2.0);
+            const QRectF hole(x + 0.5, holeY + 0.5, holeW - 1.0, holeH - 1.0);
+            pp.setPen(QPen(holeBorder, 1.0));
+            pp.setBrush(holeFill);
+            pp.drawRoundedRect(hole, 2.0, 2.0);
         }
         pp.end();
         perfBandCache = pm;
@@ -1900,7 +1961,7 @@ struct ContactSheetImpl {
                 p.drawPixmap(stripX, topPerfY, perfBandCache);
                 p.drawPixmap(stripX, bottomPerfY, perfBandCache);
             } else {
-                // Incomplete last row: truncate the strip at the last frame
+                // Incomplete last row: truncate the strip after the last frame
                 // slot and leave clean #000000 table to the right.
                 p.save();
                 p.setClipRect(strip);
@@ -1910,13 +1971,13 @@ struct ContactSheetImpl {
             }
         }
 
-        // Crisp 1 px film edges (top #424242, bottom #3C3C3C, sides #3E3E3E).
-        p.fillRect(stripX, rowTop, rowWidth, kFilmEdge, QColor(0x42, 0x42, 0x42));
-        p.fillRect(stripX, rowTop + stripH - kFilmEdge, rowWidth, kFilmEdge, QColor(0x3C, 0x3C, 0x3C));
-        p.fillRect(stripX, rowTop, kFilmEdge, stripH, QColor(0x3E, 0x3E, 0x3E));
-        p.fillRect(stripX + rowWidth - kFilmEdge, rowTop, kFilmEdge, stripH, QColor(0x3E, 0x3E, 0x3E));
+        // Understated 1 px film edges: top #2E2E2E, bottom #2C2C2C, sides #2E2E2E.
+        p.fillRect(stripX, rowTop, rowWidth, kFilmEdge, QColor(0x2E, 0x2E, 0x2E));
+        p.fillRect(stripX, rowTop + stripH - kFilmEdge, rowWidth, kFilmEdge, QColor(0x2C, 0x2C, 0x2C));
+        p.fillRect(stripX, rowTop, kFilmEdge, stripH, QColor(0x2E, 0x2E, 0x2E));
+        p.fillRect(stripX + rowWidth - kFilmEdge, rowTop, kFilmEdge, stripH, QColor(0x2E, 0x2E, 0x2E));
 
-        // Subtle dividers between neighbouring frames, clear of perforations.
+        // Subtle dividers in the middle of the frame gap, clear of perforations.
         const int divTop = rowTop + kFilmEdge + perfH;
         const int divH = stripH - 2 * kFilmEdge - 2 * perfH;
         for (int c = 1; c < cellCount; ++c) {
@@ -1938,13 +1999,15 @@ struct ContactSheetImpl {
         const int turns = rotations.value(item.path, 0);
         const bool isDng = item.path.endsWith(QStringLiteral(".dng"), Qt::CaseInsensitive);
 
-        int cellLeft = 0;
-        int cellW = 0;
-        cellBounds(col, cellLeft, cellW);
-        const int gateW = std::max(1, cellW - 2 * kSideMargin);
-        const int gateX = cellLeft + std::max(0, (cellW - gateW) / 2);
-        const QRect gate(gateX, gateY, gateW, gateH);
-        p.fillRect(gate, QColor(0x00, 0x00, 0x00));
+        int slotLeft = 0;
+        int slotW = 1;
+        cellBounds(col, slotLeft, slotW);
+        const int gap = frameGapForColumns(columns);
+        const int contentX = slotLeft + gap / 2;
+        const int contentW = std::max(1, slotW - gap);
+        const QRect gate(contentX, gateY, contentW, gateH);
+        // Film body (#161616) shows directly around photos of other aspects —
+        // never a pure-black backing rectangle.
 
         QRect imgRect = gate;
         if (entry && !entry->failed && !entry->color.isNull()) {
@@ -1980,32 +2043,38 @@ struct ContactSheetImpl {
             const int availW = std::max(1, gate.width() - 2 * inset);
             const int availH = std::max(1, gate.height() - 2 * inset);
             int pw = availW;
-            int ph = std::max(1, static_cast<int>(std::lround(pw * 2.0 / 3.0)));
+            int ph = std::max(1, static_cast<int>(std::lround(pw / slotAspect)));
             if (ph > availH) {
                 ph = availH;
-                pw = std::max(1, static_cast<int>(std::lround(ph * 1.5)));
+                pw = std::max(1, static_cast<int>(std::lround(ph * slotAspect)));
             }
             imgRect = QRect(gate.x() + (gate.width() - pw) / 2, gate.y() + (gate.height() - ph) / 2, pw, ph);
-            p.fillRect(imgRect, QColor(0x06, 0x06, 0x06));
-            p.setPen(QPen(QColor(0x1F, 0x1F, 0x1F), 1.0));
+            p.fillRect(imgRect, QColor(0x13, 0x13, 0x13));
+            p.setPen(QPen(QColor(0x2A, 0x2A, 0x2A), 1.0));
             p.setBrush(Qt::NoBrush);
             p.drawRect(imgRect.adjusted(0, 0, -1, -1));
             p.setFont(indexFont.font);
             drawTextCenterVC(p, imgRect, indexFont.metrics, QColor(0x8A, 0x8A, 0x8A), QStringLiteral("!"));
         }
 
-        // Frame number + shortened filename in the upper metadata band.
         const int indexTop = rowTop + kFilmEdge + perfHeight();
+        const int rebateTop = gateY + gateH + kRebateGap;
+        const int textX = contentX + kTextPadX;
+        const int textW = std::max(1, contentW - 2 * kTextPadX);
+        const int textRight = textX + textW;
+        const int cy = indexTop + kIndexLine / 2;
+
+        // ---- Upper metadata band: clipped to this frame's own content ----
+        p.save();
+        p.setClipRect(QRect(contentX, indexTop, contentW, kIndexLine));
         const QString num = QStringLiteral("%1").arg(orig + 1, 2, 10, QLatin1Char('0'));
         p.setFont(indexFont.font);
-        const QRect indexRect(gate.x(), indexTop, gate.width(), kIndexLine);
-        drawTextLeftVC(p, indexRect, indexFont.metrics, QColor(0xF0, 0xF0, 0xF0), num);
+        drawTextLeftVC(p, QRect(textX, indexTop, textW, kIndexLine),
+                       indexFont.metrics, QColor(0xF0, 0xF0, 0xF0), num);
         const int numW = indexFont.metrics.horizontalAdvance(num);
 
         const bool saved = savedStates.contains(item.path);
-        const int dotReserve = (item.edited ? 12 : 0) + (saved ? 12 : 0);
-        const int cy = indexTop + kIndexLine / 2;
-        const int rightDotX = gate.x() + gate.width() - 4;
+        const int rightDotX = textRight - 2;
         const int editedDotX = saved ? rightDotX - 12 : rightDotX;
         p.setRenderHint(QPainter::Antialiasing, true);
         if (item.edited) {
@@ -2022,22 +2091,26 @@ struct ContactSheetImpl {
         }
         p.setRenderHint(QPainter::Antialiasing, false);
 
-        int fnLeft = gate.x() + numW + 10;
+        const int dotReserve = (item.edited ? 12 : 0) + (saved ? 12 : 0) + 4;
+        const int fnRight = textRight - dotReserve;
+        // Guarantee at least 8 px between the frame number and the filename.
+        int fnLeft = textX + numW + 8;
         if (isDng) {
-            const QRect dbadge(fnLeft, indexTop + 2, 26, 14);
-            p.fillRect(dbadge, QColor(0x18, 0x18, 0x18));
-            p.setPen(QPen(QColor(0x4E, 0x4E, 0x4E), 1.0));
-            p.setBrush(Qt::NoBrush);
-            p.drawRect(dbadge.adjusted(0, 0, -1, -1));
-            QFont dbFont = fileFont.font;
-            dbFont.setPixelSize(8);
-            dbFont.setWeight(QFont::Bold);
-            p.setFont(dbFont);
-            p.setPen(QColor(0xD8, 0xD8, 0xD8));
-            p.drawText(dbadge, Qt::AlignCenter, QStringLiteral("DNG"));
-            fnLeft += 30;
+            if (fnRight - fnLeft > 42) {
+                const QRect dbadge(fnLeft, indexTop + 2, 26, 14);
+                p.fillRect(dbadge, QColor(0x18, 0x18, 0x18));
+                p.setPen(QPen(QColor(0x4E, 0x4E, 0x4E), 1.0));
+                p.setBrush(Qt::NoBrush);
+                p.drawRect(dbadge.adjusted(0, 0, -1, -1));
+                QFont dbFont = fileFont.font;
+                dbFont.setPixelSize(8);
+                dbFont.setWeight(QFont::Bold);
+                p.setFont(dbFont);
+                p.setPen(QColor(0xD8, 0xD8, 0xD8));
+                p.drawText(dbadge, Qt::AlignCenter, QStringLiteral("DNG"));
+                fnLeft += 26 + 5;
+            }
         }
-        const int fnRight = gate.x() + gate.width() - dotReserve;
         if (fnRight - fnLeft > 8) {
             const QString fileName = item.fileName.isEmpty() ? item.path : item.fileName;
             const QString elided = fileFont.metrics.elidedText(fileName, Qt::ElideMiddle, fnRight - fnLeft);
@@ -2045,17 +2118,22 @@ struct ContactSheetImpl {
             drawTextRightVC(p, QRect(fnLeft, indexTop, fnRight - fnLeft, kIndexLine),
                             fileFont.metrics, QColor(0xD6, 0xD6, 0xD6), elided);
         }
+        p.restore();
 
-        // Rebate text below the gate: camera model in Kodak yellow, ISO and
-        // the separator in neutral light grey, sharing one baseline.
-        const int rebateTop = gateY + gateH;
+        // ---- Lower metadata band: clipped to this frame's own content ----
+        p.save();
+        p.setClipRect(QRect(contentX, rebateTop, contentW, kRebateLine));
         const FontSet& rebateFs = (columns >= 8 ? rebateCompactFont : rebateFont);
         const QString camera = (entry && !entry->failed) ? shortenCamera(entry->camera) : QString();
         const QString iso = (entry && !entry->failed) ? entry->iso.trimmed() : QString();
-        const QString rightMark = gate.width() < 190 ? QStringLiteral("400") : rightRebate;
-        const int rightMarkW = rightRebateFont.metrics.horizontalAdvance(rightMark);
-        const int rebateGap = 12;
-        const int leftMax = gate.width() - rightMarkW - rebateGap;
+        const bool showRightMark = columns <= 5;
+        const int rightMarkW = showRightMark ? rightRebateFont.metrics.horizontalAdvance(rightRebate) : 0;
+        int leftMax = textW - (showRightMark ? rightMarkW + 12 : 0);
+        if (leftMax < 48) {
+            // Not enough room for CF 400 with a 12 px clearance: drop it.
+            leftMax = textW;
+        }
+        const bool drawRightMark = showRightMark && leftMax == textW - (rightMarkW + 12);
         if (leftMax > 8) {
             p.setFont(rebateFs.font);
             QList<TextPiece> pieces;
@@ -2075,39 +2153,42 @@ struct ContactSheetImpl {
                     }
                 }
             }
-            drawPiecesLeftVC(p, QRect(gate.x(), rebateTop, leftMax, kRebateLine),
+            drawPiecesLeftVC(p, QRect(textX, rebateTop, leftMax, kRebateLine),
                              rebateFs.metrics, pieces);
         }
-        if (gate.width() > rightMarkW + 8) {
+        if (drawRightMark) {
             p.setFont(rightRebateFont.font);
-            drawTextRightVC(p, QRect(gate.x(), rebateTop, gate.width(), kRebateLine),
-                            rightRebateFont.metrics, QColor(0xAE, 0xAE, 0xAE), rightMark);
+            drawTextRightVC(p, QRect(textX, rebateTop, textW, kRebateLine),
+                            rightRebateFont.metrics, QColor(0xAE, 0xAE, 0xAE), rightRebate);
         }
+        p.restore();
 
-        // Wax-pencil pick ring (drawn after print so it overlays the rebate).
+        // Wax-pencil pick ring: hugs the actual photo, fits inside frameGap.
         if (picks.contains(item.path))
             drawWaxRing(p, imgRect, item.path.isEmpty() ? item.fileName : item.path);
 
-        // Focus / hover brackets on top of everything.
+        // Focus / hover brackets sit strictly around the actual imageRect.
         if (orig == currentRow) {
-            drawBrackets(p, gate, QColor(0xEA, 0xEA, 0xEA), 2.0, 11.0);
+            drawBrackets(p, imgRect, QColor(0xEA, 0xEA, 0xEA), 2.0, 11.0);
         } else if (orig == hoverRow) {
-            drawBrackets(p, gate, QColor(0x5E, 0x5E, 0x5E), 1.0, 11.0);
+            drawBrackets(p, imgRect, QColor(0x5E, 0x5E, 0x5E), 1.0, 11.0);
         }
     }
 
     void drawImageFrame(QPainter& p, const QRect& r)
     {
         const QColor c(0x2A, 0x2A, 0x2A);
-        p.fillRect(r.x(), r.y(), r.width(), 1, c);
-        p.fillRect(r.x(), r.y() + r.height() - 1, r.width(), 1, c);
-        p.fillRect(r.x(), r.y(), 1, r.height(), c);
-        p.fillRect(r.x() + r.width() - 1, r.y(), 1, r.height(), c);
+        // Thin 1 px frame 1 px outside the photo itself.
+        const QRect fr = r.adjusted(-1, -1, 1, 1);
+        p.fillRect(fr.x(), fr.y(), fr.width(), 1, c);
+        p.fillRect(fr.x(), fr.y() + fr.height() - 1, fr.width(), 1, c);
+        p.fillRect(fr.x(), fr.y(), 1, fr.height(), c);
+        p.fillRect(fr.x() + fr.width() - 1, fr.y(), 1, fr.height(), c);
     }
 
-    void drawBrackets(QPainter& p, const QRect& gate, const QColor& color, double penWidth, double len)
+    void drawBrackets(QPainter& p, const QRect& photoRect, const QColor& color, double penWidth, double len)
     {
-        QRectF br = QRectF(gate).adjusted(-2.0, -2.0, 2.0, 2.0);
+        QRectF br = QRectF(photoRect).adjusted(-2.0, -2.0, 2.0, 2.0);
         const double l = br.left();
         const double t = br.top();
         const double r = br.right();
@@ -2136,8 +2217,8 @@ struct ContactSheetImpl {
             rng = 0x9E3779B97F4A7C15ULL;
         const double cx = imgRect.x() + imgRect.width() * 0.5;
         const double cy = imgRect.y() + imgRect.height() * 0.5;
-        const double baseExpand = nextRange(rng, 4.2, 6.2);
-        const double globalAngle = nextRange(rng, -0.012, 0.012);
+        const double baseExpand = nextRange(rng, 1.6, 2.0);
+        const double globalAngle = nextRange(rng, -0.008, 0.008);
         static const QColor colors[3] = {
             QColor(0xC9, 0x28, 0x20),
             QColor(0xD0, 0x2C, 0x22),
@@ -2148,14 +2229,14 @@ struct ContactSheetImpl {
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setBrush(Qt::NoBrush);
         for (int stroke = 0; stroke < 3; ++stroke) {
-            double ex = baseExpand + nextRange(rng, -1.0, 1.1);
-            if (ex < 3.0)
-                ex = 3.0;
-            const double l = imgRect.x() - ex + nextRange(rng, -0.7, 0.7);
-            const double t = imgRect.y() - ex + nextRange(rng, -0.7, 0.7);
-            const double r = imgRect.x() + imgRect.width() + ex + nextRange(rng, -0.7, 0.7);
-            const double b = imgRect.y() + imgRect.height() + ex + nextRange(rng, -0.7, 0.7);
-            const double angle = globalAngle + nextRange(rng, -0.012, 0.012);
+            double ex = baseExpand + nextRange(rng, -0.25, 0.25);
+            if (ex < 1.0)
+                ex = 1.0;
+            const double l = imgRect.x() - ex + nextRange(rng, -0.25, 0.25);
+            const double t = imgRect.y() - ex + nextRange(rng, -0.25, 0.25);
+            const double r = imgRect.x() + imgRect.width() + ex + nextRange(rng, -0.25, 0.25);
+            const double b = imgRect.y() + imgRect.height() + ex + nextRange(rng, -0.25, 0.25);
+            const double angle = globalAngle + nextRange(rng, -0.008, 0.008);
             const double ca = std::cos(angle);
             const double sa = std::sin(angle);
             QPointF corners[4] = {QPointF(l, t), QPointF(r, t), QPointF(r, b), QPointF(l, b)};
@@ -2193,7 +2274,7 @@ struct ContactSheetImpl {
                     path.lineTo(pt + perp * off);
                 }
             }
-            const double width = nextRange(rng, 2.2, 2.8);
+            const double width = nextRange(rng, 1.8, 2.2);
             const int alpha = static_cast<int>(std::lround(nextRange(rng, 190.0, 235.0)));
             QColor col = colors[static_cast<int>(next01(rng) * 3.0) % 3];
             col.setAlpha(std::clamp(alpha, 190, 235));
@@ -3008,6 +3089,17 @@ void ContactSheetWidget::setItems(const QList<ContactSheetItem>& items, int curr
     d->keys.reserve(d->items.size());
     for (const ContactSheetItem& item : d->items)
         d->keys.append(makeThumbKey(item.path));
+    d->aspectByKey.clear();
+    for (const QString& key : d->keys) {
+        const auto cit = d->cache.find(key);
+        if (cit != d->cache.end() && !cit.value()->failed) {
+            const int cls = aspectClassForSize(cit.value()->fullWidth, cit.value()->fullHeight);
+            if (cls > 0)
+                d->aspectByKey.insert(key, cls);
+        }
+    }
+    d->slotAspect = 4.0 / 3.0;
+    d->recomputeSlotAspect(false);
 
     d->rebuildVisible();
     int row = currentRow;
@@ -3287,12 +3379,10 @@ QPoint ContactSheetWidget::cellCenterGlobal(int row) const
         const int c = vis % d->columns;
         int left = 0;
         int width = 0;
-        d->cellBounds(c, left, width);
-        const int gateW = std::max(1, width - 2 * kSideMargin);
-        const int gateX = left + std::max(0, (width - gateW) / 2);
+        d->cellContentBounds(c, left, width);
         const int rowTop = kPadTop + r * d->rowPitch - d->scrollY();
         const int gateY = rowTop + d->gateTopOffset();
-        return viewport()->mapToGlobal(QPoint(gateX + gateW / 2, gateY + d->gateH / 2));
+        return viewport()->mapToGlobal(QPoint(left + width / 2, gateY + d->gateH / 2));
     }
     return viewport()->mapToGlobal(viewport()->rect().center());
 }
