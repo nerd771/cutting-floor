@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           cutting-floor
-Version:        1.12.0
+Version:        1.12.1
 Release:        1%{?dist}
 Summary:        Fast frameless darkroom photo editor for JPEG/DNG with Canon SELPHY printing, touch gestures, 35 mm TABLE film and six presets
 
@@ -170,6 +170,11 @@ letter-spacing, which snapped advances to whole pixels and produced a visible
 2 px hole between S and O in "LENS / SENSOR". Section headers now use
 PreferVerticalHinting with minimal 0.0625 px tracking and a single kerning-
 enabled drawText(TextSingleLine); S-E, S-O and O-R gaps are all 1 px at 1920x1080.
+Cutting Floor 1.12.1 replaces the application icon with a dark rounded
+tile featuring a white line-art camera, Kodak-orange lens ring and viewfinder
+frame brackets. The new artwork is shipped as the embedded runtime SVG for the
+window/header icon, installed hicolor scalable SVG and 48/128/256 px PNGs, and
+updated assets/cutting-floor.svg + assets/cutting-floor-{48,128,256}.png.
 Cutting Floor 1.12 replaces the retired legacy B&W preset with six
 non-destructive presets in a compact 2x3 PRESETS grid (RICOH POS, EMERALD CCD,
 WARM SNAP, INDOOR, SOFT SILVER, RICOH GRIT) sharing one Intensity 0-100 slider;
@@ -304,6 +309,13 @@ fi
 %{_udevrulesdir}/99-cutting-floor-selphy.rules
 
 %changelog
+* Sat Jan 02 2027 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.12.1-1
+- Replace the application icon with the new dark rounded-tile camera artwork
+  (white line-art camera, Kodak-orange lens ring, viewfinder brackets):
+  update assets/cutting-floor.svg, assets/cutting-floor-48/128/256.png and
+  src/resources/icons/cutting-floor.svg (window/header runtime icon); update
+  README and version to 1.12.1; rebuild Release, tests and RPM
+
 * Thu Dec 31 2026 nerd771 <327482679+nerd771@users.noreply.github.com> - 1.12.0-1
 - Replace the retired legacy B&W preset and its render path with six
   non-destructive presets in a compact 2x3 PRESETS grid: RICOH POS, EMERALD CCD,
